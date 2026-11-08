@@ -12,8 +12,8 @@ from .collect import (
 # Every ``.. arachne::`` block Sphinx renders, in docstrings and in docs/source.
 EXPECTED_BLOCKS = 461
 EXPECTED_STILL = 281
-EXPECTED_EXCLUDED = 2
-# The blocks whose scene is a ThreeDScene, the excluded hull among them.
+EXPECTED_EXCLUDED = 1
+# The blocks whose scene is a ThreeDScene; each also runs on the core.
 EXPECTED_THREE_D = 33
 
 
