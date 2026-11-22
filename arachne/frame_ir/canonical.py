@@ -1130,8 +1130,9 @@ point_equality_disagreements: list[tuple[int, int, int]] = []
 #: the test session turns it on.
 MEASURE: bool = False
 
-#: The path shapes snapped, measured and not, since the tests last cleared
-#: it: their guard that every shape a test snaps was measured.
+#: The path shapes snapped, measured and not, counted from the module's
+#: import and never reset: the tests' guard that every shape a test snaps was
+#: measured reads how they grow.
 point_equality_counts: dict[str, int] = {"measured": 0, "unmeasured": 0}
 
 
