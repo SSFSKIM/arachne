@@ -551,21 +551,44 @@ def _circles() -> list[Shape]:
     ]
 
 
-def _family_and_twin():
-    """Records of :func:`_circles` and an ordinary record whose shape is their
-    canonical shape, as emitted.
+def _shafts() -> list[Shape]:
+    """Ten straight cubic shafts, one shape at ten places: a canonical shape
+    on every grid (its points whole numbers).
+    """
+    shaft = np.array([[0.0, 0, 0], [0.25, 0, 0], [0.75, 0, 0], [1.0, 0, 0]])
+    return [
+        Shape("path", shaft + np.array([0.55 * i - 3.0, 0.3 * i - 1.4, 0.0]))
+        for i in range(10)
+    ]
+
+
+def _family_and_twin(kind: str):
+    """Records of a family that factors and an ordinary record whose shape the
+    core holds under the family's prototype's key: ``"raw"``, the prototype's
+    points as emitted (circles); ``"snapped"``, other points the frame's snap
+    takes to them (shafts, the prototype off by an eighth of a grid step).
     """
     from arachne.frame_ir.affine import factor
+    from arachne.frame_ir.canonical import input_grid, snap
 
-    circles = _circles()
-    twin = Shape("path", factor(circles[0].data).shape)
+    if kind == "raw":
+        members = _circles()
+        twin = Shape("path", factor(members[0].data).shape)
+    else:
+        members = _shafts()
+        prototype = factor(members[0].data).shape
+        grid = input_grid([_VIEW])
+        assert np.array_equal(snap(prototype, grid), prototype)
+        twin = Shape("path", prototype + grid / 8)
+        assert twin.key != Shape("path", prototype).key
+        assert Shape("path", snap(twin.data, grid)).key == Shape("path", prototype).key
     family = [
         (i + 1, Record("path", _leaf_fields(c, fill=None)))
-        for i, c in enumerate(circles)
+        for i, c in enumerate(members)
     ]
     # Apart from the family's run: under it, and filled.
     ordinary = (100, Record("path", _leaf_fields(twin, z_index=-1.0)))
-    return circles, twin, family, ordinary
+    return members, twin, family, ordinary
 
 
 def _frame(circles, twin, family, ordinary, *, has_family, has_twin, held):
@@ -589,25 +612,30 @@ def _frame(circles, twin, family, ordinary, *, has_family, has_twin, held):
     return delta
 
 
+@pytest.mark.parametrize("kind", ["raw", "snapped"])
 @pytest.mark.parametrize(
     "frames",
     [
-        # Both in one delta; the family first; the twin first, then without it.
+        # Both in one delta; the family first; the twin first; each, then the
+        # family without it.
         [(True, True), (True, False)],
         [(True, False), (True, True), (True, False)],
         [(False, True), (True, True), (True, False)],
     ],
     ids=["together", "family-first", "twin-first"],
 )
-def test_a_prototype_equal_to_an_ordinary_shape_leaves_the_ordinary_on_the_grid(frames):
+def test_a_prototype_equal_to_an_ordinary_shape_leaves_the_ordinary_on_the_grid(
+    frames, kind
+):
     """A factored prototype is its own grid's; an ordinary record of the same
-    points is the frame's, snapped: whichever reaches the stream first, the
-    core holds the twin snapped, and nothing it no longer draws.
+    points, or of points snapped to them, is the frame's, snapped: whichever
+    reaches the stream first, the core holds the twin snapped, uploads each
+    key once and holds every key a record draws, and nothing else.
     """
     pytest.importorskip("arachne_core")
     from arachne.frame_ir.core_painter import CorePainter
 
-    parts = _family_and_twin()
+    parts = _family_and_twin(kind)
     painter = CorePainter(instancing=True)
     held = {"shapes": set(), "slots": set()}
     for has_family, has_twin in frames:
@@ -621,3 +649,8 @@ def test_a_prototype_equal_to_an_ordinary_shape_leaves_the_ordinary_on_the_grid(
         if has_twin:
             points = state.shapes[state.records[parts[3][0]].fields["shape"]].data
             assert np.array_equal(points, np.round(points / grid) * grid)
+        if kind == "snapped" and has_family:
+            # The family batched, the twin (where held) under its prototype's key.
+            (run,) = [r for r in state.records.values() if r.kind == "instances"]
+            if has_twin:
+                assert state.records[parts[3][0]].fields["shape"] == run.fields["shape"]
