@@ -661,3 +661,37 @@ def test_a_prototype_equal_to_an_ordinary_shape_leaves_the_ordinary_on_the_grid(
                 if run.fields["shape"] not in held_keys:
                     # Both reach the core in this frame: the key, uploaded once.
                     assert uploads.count(run.fields["shape"]) == 1
+
+
+def test_while_nothing_batches_each_delta_is_handed_on_as_made():
+    """A stream that batches nothing reaches the core as it was made, delta
+    for delta; once a run stops batching, the core is brought back to the
+    stream as made, and from there handed it as made again.
+    """
+    with tempconfig(SMALL):
+        camera = Camera()
+        lone = VGroup(Square(), Triangle().shift(RIGHT))
+        # One shape four times over: an exact run.
+        run = VGroup(*(Square(0.5, fill_opacity=0.5, color=c) for c in (RED, BLUE) * 2))
+        stream, batched = FrameStream(), Instancing()
+        made_state, sent_state = StreamState(), StreamState()
+        frames = [[lone], [lone, run], [lone], [lone.copy().shift(UP)]]
+        for index, mobjects in enumerate(frames):
+            made = stream.frame(camera, [("moving", mobjects)], t=Fraction(index, 15))
+            sent = batched(made)
+            made_state.apply(made)
+            sent_state.apply(sent)
+            instances = [
+                r for r in sent_state.records.values() if r.kind == "instances"
+            ]
+            if index == 1:
+                assert instances
+                continue
+            assert not instances
+            # The core holds the stream as made.
+            assert sent_state.records == made_state.records
+            assert sent_state.order == made_state.order
+            assert set(sent_state.shapes) == set(made_state.shapes)
+            assert set(sent_state.paints) == set(made_state.paints)
+            if index != 2:
+                assert sent is made
