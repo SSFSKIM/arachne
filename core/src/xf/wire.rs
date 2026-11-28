@@ -524,7 +524,11 @@ pub fn encode_delta(d: &Delta) -> Vec<u8> {
 
 /// Whether a record the delta sets carries XF 1.6's corner normals.
 fn carries_corner_normals(d: &Delta) -> bool {
-    !corner_normal_rows(d).is_empty()
+    // Most deltas carry none: they are answered without building the rows.
+    d.set
+        .iter()
+        .any(|r| r.corner_normals.as_ref().is_some_and(|n| !n.is_empty()))
+        && !corner_normal_rows(d).is_empty()
 }
 
 /// The rows XF 1.6's section holds, in the order the delta sets them: each slot's last record, where
