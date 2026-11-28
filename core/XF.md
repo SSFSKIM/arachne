@@ -57,12 +57,14 @@ record's shape and paint block and prototype `j` part `j`'s (a path shape and a 
 own), so a run of leaves that alternate shapes (an arrow's shaft and tip) is one record. Its
 *widths* give each member its own stroke width (one per placement, finite and at least 0) in place
 of its prototype's. A prototype's paints are read as a path record's are: a paint table of one
-stop is that stop; a gradient is refused. The bit is set exactly when the record carries parts or
-widths; a decoder refuses a disagreement (`XfError`), and applying refuses parts on a mesh
+stop is that stop, one of none paints nothing; a gradient is refused. The bit is set exactly when
+the record carries parts or widths, and on no record of another kind; a decoder refuses a
+disagreement (`XfError`), and applying refuses parts on a mesh
 prototype, a part that is not a path, and placements that are not whole groups of `k`. The parts
 and widths travel in the delta's members section, after XF 1.6's corner-normals section, not in
-the record's bytes: an XF 1.6 reader (or an older one) skips that section under its newer-minor
-rule and reads the record
+the record's bytes. Of a slot the delta sets more than once, only the last record's are written,
+and an earlier record is written without the bit. An XF 1.6 reader (or an older one) skips that
+section under its newer-minor rule and reads the record
 as a plain instances record with a bit it does not know, which its drawer refuses rather than
 drawing every member as the first prototype.
 
