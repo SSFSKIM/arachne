@@ -42,11 +42,12 @@ pub fn points<'a>(
     }
 }
 
-/// The colour a paint resolves to, when it is one colour (other paints are refused before
-/// drawing).
-pub fn one(paint: &Paint) -> Option<[f64; 4]> {
-    match paint {
-        Paint::One(c) => Some(*c),
+/// The colour a mesh's fill resolves to, its table found by `table`, when it is one colour: given
+/// inline or as a table of one stop. None for no fill or a table of none; a gradient is refused
+/// before drawing.
+pub fn one<'t>(paint: &Paint, table: impl Fn(&Key) -> &'t Stops) -> Option<[f64; 4]> {
+    match rows(paint, table)?.as_slice() {
+        [c] => Some(*c),
         _ => None,
     }
 }
@@ -257,9 +258,8 @@ pub fn mesh_members<'a, 't>(
     order: u32,
     out: &mut Vec<MeshDraw<'a>>,
 ) {
-    // Filled where the prototype fills, its paint read through `table` (a table of one stop; one
-    // of none fills nothing).
-    if rows(&record.paint.fill, table).is_none_or(|r| r.is_empty()) {
+    // Filled where the prototype fills, its paint read as a mesh record's is ([`one`]).
+    if one(&record.paint.fill, table).is_none() {
         return;
     }
     let per = triangles.len() as u32;

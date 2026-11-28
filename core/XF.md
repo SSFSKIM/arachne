@@ -199,9 +199,10 @@ is the delta's refusal only when nothing else in it is refused. A refused delta 
 A newer minor that appends after the section writes it, empty, when no record carries either.
 
 This build draws the background (a colour, or an image cropped to the frame as CE crops it); `mesh`
-records filled with one colour; `path` records, their paints one colour or a linear gradient between
-the record's ends (coloured as Cairo and pixman colour it), lit by the view's light model where a
-camera shades a `shade_in_3d` path (see Light, under Drawing), and drawn through a reveal, a blend and a paint blend as CE's
+records filled with one colour (inline, or a paint table of one stop); `path` records, their paints
+one colour or a linear gradient between the record's ends (coloured as Cairo and pixman colour it),
+lit by the view's light model where a camera shades a `shade_in_3d` path (see Light, under
+Drawing), and drawn through a reveal, a blend and a paint blend as CE's
 interpolation makes them; `face_group` records, each face as the path of that face; `points`
 records; and `instances` records of a path or a mesh. It refuses a clip on any of them; a blend,
 reveal or paint blend on any kind but a path, a blend of shapes of different lengths and a paint
