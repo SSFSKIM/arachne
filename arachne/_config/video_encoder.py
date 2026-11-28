@@ -5,8 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 
 import av
@@ -18,6 +19,7 @@ __all__ = [
     "resolve_video_encoder",
     "to_av_frame_rate",
     "video_encoder_fingerprint",
+    "with_thread_share",
 ]
 
 _CONFLICTING_OPTION_KEYS = frozenset(
@@ -42,7 +44,12 @@ _DEFAULT_OPTIONS = {
 
 @dataclass(frozen=True, slots=True)
 class VideoEncoderSpec:
-    """Complete byte-affecting settings for one cached video segment."""
+    """Complete byte-affecting settings for one cached video segment.
+
+    With ``gaps``, a run of equal frames is written as one frame that lasts
+    the run (a variable frame rate on the frame grid); without, every frame
+    of the grid is written.
+    """
 
     container_format: str
     codec: str
@@ -51,13 +58,14 @@ class VideoEncoderSpec:
     height: int
     frame_rate: Fraction
     options: tuple[tuple[str, str], ...]
+    gaps: bool = False
 
 
 def video_encoder_fingerprint(spec: VideoEncoderSpec | None) -> str:
     """Return the stable cache-identity token for resolved encoder settings."""
     if spec is None:
         return "none"
-    payload = {
+    payload: dict[str, object] = {
         "schema": "manim-video-segment-v1",
         "container_format": spec.container_format,
         "codec": spec.codec,
@@ -72,6 +80,9 @@ def video_encoder_fingerprint(spec: VideoEncoderSpec | None) -> str:
             {"name": name, "value": value} for name, value in sorted(spec.options)
         ],
     }
+    if spec.gaps:
+        # Only when set: a segment written without gaps keeps its identity.
+        payload["gaps"] = True
     serialized = json.dumps(
         payload,
         ensure_ascii=False,
@@ -187,8 +198,20 @@ def resolve_video_encoder(
     codec: str = "auto",
     pixel_format: str = "auto",
     options: Mapping[str, str] | None = None,
+    gaps: bool = False,
 ) -> VideoEncoderSpec | None:
-    """Resolve and validate cached-segment encoder settings."""
+    """Resolve and validate cached-segment encoder settings.
+
+    ``gaps`` asks for a run of equal frames to be written as one frame that
+    lasts the run. A GIF's segments are decoded and renumbered frame by
+    frame, so they are written without. With gaps the encoder is asked for no
+    B-frames (``bf=0``, unless the options set ``bf``): with them, libx264's
+    segments with gaps in MP4 can come out with a stream duration short of
+    their last frame's end, losing part of a trailing hold. The opened
+    encoder refuses B-frames asked for in any spelling (see
+    :class:`.VideoSegmentEncoder`); an encoder that may reorder frames
+    without saying so when opened is refused here.
+    """
     if not output.is_video:
         return None
 
@@ -217,6 +240,9 @@ def resolve_video_encoder(
         dict(_DEFAULT_OPTIONS[default_codec]) if resolved_codec == default_codec else {}
     )
     resolved_options.update(supplied_options)
+    gaps = gaps and not output.is_gif
+    if gaps:
+        resolved_options.setdefault("bf", "0")
 
     _validate_profile(
         container_format=container_format,
@@ -224,6 +250,12 @@ def resolve_video_encoder(
         pixel_format=resolved_pixel_format,
         transparent=output.transparent,
     )
+    if gaps and not _says_when_it_reorders(resolved_codec):
+        raise ValueError(
+            f"hold_gaps cannot be written by {resolved_codec}: it may reorder "
+            "frames without saying so. Choose another encoder, or turn "
+            "hold_gaps off.",
+        )
     return VideoEncoderSpec(
         container_format=container_format,
         codec=resolved_codec,
@@ -232,4 +264,102 @@ def resolve_video_encoder(
         height=height,
         frame_rate=resolved_rate,
         options=tuple(sorted(resolved_options.items())),
+        gaps=gaps,
     )
+
+
+#: The libx264 options that carry a list of x264's own settings
+#: (``name=value``, joined by ``:``). FFmpeg applies them after the generic
+#: options, so a setting there overrides ``bf`` or ``threads``.
+_X264_LISTS = ("x264-params", "x264opts")
+
+
+def _x264_items(text: str) -> list[tuple[str, str | None]]:
+    """The settings of an x264 option list: ``(name, value)``, ``None`` for a
+    setting given without a value.
+    """
+    items: list[tuple[str, str | None]] = []
+    for part in text.split(":"):
+        if part:
+            name, equals, value = part.partition("=")
+            items.append((name, value if equals else None))
+    return items
+
+
+def _x264_name(name: str) -> str:
+    """An x264 setting's name as x264 reads it (``_`` and ``-`` alike)."""
+    return name.strip().replace("_", "-")
+
+
+#: Encoders of formats that may reorder frames, each seen either to report
+#: it when opened (``has_b_frames``) or never to reorder. Not here: libx265,
+#: which reorders with ``has_b_frames`` false, and h264_videotoolbox, which
+#: could not be seen writing B-frames.
+_REPORTS_REORDERING = frozenset(
+    {
+        "h263",
+        "h263p",
+        "hevc_videotoolbox",
+        "libopenh264",
+        "libx264",
+        "libx264rgb",
+        "mpeg1video",
+        "mpeg2video",
+        "mpeg4",
+    },
+)
+
+
+def _says_when_it_reorders(codec_name: str) -> bool:
+    """Whether the encoder's packets come in presentation order unless its
+    opened encoder says otherwise.
+    """
+    codec = av.codec.Codec(codec_name, "w")
+    reorders = bool(codec.properties & av.codec.codec.Properties.REORDER.value)
+    return not reorders or codec.name in _REPORTS_REORDERING
+
+
+def with_thread_share(
+    spec: VideoEncoderSpec,
+    workers: int,
+    cores: int | None = None,
+) -> VideoEncoderSpec:
+    """The settings for one of ``workers`` encoders running at once on
+    ``cores`` processors (by default, those this process may run on): its
+    encoder's threads capped at its share of them, at least one.
+
+    Threads asked for in the options, generic (``threads``) or x264's own,
+    are capped too: a count above the share, or ``0`` or ``auto`` (one per
+    processor, or more), becomes the share; a count within it is kept. One
+    encoder keeps the settings.
+    """
+    if workers <= 1:
+        return spec
+    if cores is None:
+        cores = (
+            len(os.sched_getaffinity(0))
+            if hasattr(os, "sched_getaffinity")
+            else os.cpu_count() or 1
+        )
+    share = max(1, cores // workers)
+
+    def capped(value: str | None) -> str:
+        try:
+            count = int((value or "").strip())
+        except ValueError:
+            count = 0  # auto
+        return str(share) if count <= 0 or count > share else str(count)
+
+    options = dict(spec.options)
+    options["threads"] = capped(options.get("threads"))
+    for key in _X264_LISTS:
+        if key in options:
+            options[key] = ":".join(
+                f"{name}={capped(value)}"
+                if _x264_name(name) == "threads"
+                else name
+                if value is None
+                else f"{name}={value}"
+                for name, value in _x264_items(options[key])
+            )
+    return replace(spec, options=tuple(sorted(options.items())))

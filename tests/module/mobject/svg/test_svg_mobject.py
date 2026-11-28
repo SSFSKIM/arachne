@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import gc
+import weakref
 from pathlib import Path
 
 import numpy as np
+import pytest
 import svgelements as se
 
 from arachne import *
-from arachne.mobject.svg.svg_mobject import VMobjectFromSVGPath
+from arachne.mobject.construction_caches import forget_construction_caches
+from arachne.mobject.svg.svg_mobject import SVG_HASH_TO_MOB_MAP, VMobjectFromSVGPath
 from tests.helpers.path_utils import get_svg_resource
 
 
@@ -265,3 +269,151 @@ def test_opengl_path_flags_leave_points_untouched():
         should_remove_null_curves=True,
     )
     assert np.array_equal(flagged.points, plain.points)
+
+
+# The image cache keys an image by the class that parsed it: a class of the
+# scene's own that shares an engine class's name, and parses otherwise, makes
+# another image than the engine class does.
+
+
+def _stretching(base: type, factor: float = 2) -> type:
+    """A class named as ``base`` is, whose parse stretches the image by
+    ``factor``.
+    """
+
+    def generate_mobject(self):
+        base.generate_mobject(self)
+        self.stretch(factor, 0)
+        return self
+
+    return type(base.__name__, (base,), {"generate_mobject": generate_mobject})
+
+
+def _fresh_width(build) -> float:
+    forget_construction_caches()
+    return build().width
+
+
+def test_a_same_named_class_s_image_is_not_the_engine_class_s():
+    heart = get_svg_resource("heart.svg")
+    expected = _fresh_width(lambda: SVGMobject(heart, height=None))
+    stretched = _stretching(SVGMobject)
+    forget_construction_caches()
+    assert stretched(heart, height=None).width == pytest.approx(expected * 2)
+    assert SVGMobject(heart, height=None).width == pytest.approx(expected)
+
+
+def test_the_engine_class_s_image_is_not_a_same_named_class_s():
+    heart = get_svg_resource("heart.svg")
+    expected = _fresh_width(lambda: SVGMobject(heart, height=None))
+    stretched = _stretching(SVGMobject)
+    forget_construction_caches()
+    SVGMobject(heart, height=None)
+    assert stretched(heart, height=None).width == pytest.approx(expected * 2)
+
+
+def test_a_same_named_formula_class_s_image_is_not_the_engine_s():
+    expected = _fresh_width(lambda: MathTex("x"))
+    stretched = _stretching(MathTex)
+    forget_construction_caches()
+    stretched("x")
+    assert MathTex("x").width == pytest.approx(expected)
+
+
+def test_a_class_named_again_with_another_parse_parses_again():
+    heart = get_svg_resource("heart.svg")
+    expected = _fresh_width(lambda: SVGMobject(heart, height=None))
+    forget_construction_caches()
+    _stretching(SVGMobject)(heart, height=None)
+    again = _stretching(SVGMobject, 3)
+    assert again(heart, height=None).width == pytest.approx(expected * 3)
+
+
+def test_the_cache_keeps_alive_every_class_it_holds_an_image_of():
+    """Its entry is an instance of the class that parsed it, so the class
+    lives as long as the entry, and no class made later takes its key.
+    """
+    heart = get_svg_resource("heart.svg")
+    stretched = _stretching(SVGMobject)
+    alive = weakref.ref(stretched)
+    forget_construction_caches()
+    stretched(heart, height=None)
+    assert [type(entry) for entry in SVG_HASH_TO_MOB_MAP.values()] == [stretched]
+    del stretched
+    gc.collect()
+    assert alive() is not None
+
+
+def test_the_cache_key_of_a_class_that_cannot_be_hashed_is_made():
+    """The class is told by its identity, not hashed: a metaclass that makes
+    its classes unhashable stops no key being made.
+    """
+    from arachne.utils.iterables import hash_obj
+
+    class Unhashable(type(SVGMobject)):
+        __hash__ = None
+
+    class Hashless(SVGMobject, metaclass=Unhashable):
+        pass
+
+    made = object.__new__(Hashless)
+    made.svg_default, made.path_string_config, made.file_name = {}, {}, "heart.svg"
+    assert hash_obj(made.hash_seed) == hash_obj(made.hash_seed)
+
+
+def test_the_construction_cache_key_reaches_no_disk_cache():
+    """The key tells a class by its ``id()``, which means nothing in another
+    process: nothing that names the cache or its key (``SVG_HASH_TO_MOB_MAP``,
+    ``hash_seed``) may also serialize.
+    """
+    root = Path(__import__("arachne").__file__).parent
+    named = [
+        path
+        for path in root.rglob("*.py")
+        if "SVG_HASH_TO_MOB_MAP" in (text := path.read_text()) or "hash_seed" in text
+    ]
+    assert {path.name for path in named} == {
+        "svg_mobject.py",
+        "construction_caches.py",
+        "typst_mobject.py",
+    }
+    for path in named:
+        text = path.read_text()
+        for writer in ("pickle", "shelve", "marshal", "json.dump", "write_bytes"):
+            assert writer not in text, (path.name, writer)
+
+
+_HEARTS = """
+from arachne import Scene, SVGMobject
+
+
+class SVGMobject(SVGMobject):
+    def generate_mobject(self):
+        super().generate_mobject()
+        self.stretch({factor}, 0)
+        return self
+
+
+class Hearts(Scene):
+    def construct(self):
+        self.add(SVGMobject({heart!r}, height=None))
+"""
+
+
+def test_a_session_reload_parses_a_class_its_edit_redefined(tmp_path):
+    from arachne.session import Session
+
+    heart = get_svg_resource("heart.svg")
+    expected = _fresh_width(lambda: SVGMobject(heart, height=None))
+    scene = tmp_path / "hearts.py"
+    scene.write_text(_HEARTS.format(factor=2, heart=heart))
+    session = Session.open(
+        scene, "Hearts", config={"pixel_width": 96, "pixel_height": 54}
+    )
+    try:
+        assert session.scene.mobjects[0].width == pytest.approx(expected * 2)
+        scene.write_text(_HEARTS.format(factor=3, heart=heart))
+        assert session.reload()
+        assert session.scene.mobjects[0].width == pytest.approx(expected * 3)
+    finally:
+        session.close()
