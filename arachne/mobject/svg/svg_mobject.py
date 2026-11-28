@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 from pathlib import Path
 from typing import Any, Self
@@ -13,7 +14,8 @@ import svgelements as se
 from arachne import logger
 from arachne.utils.color import ManimColor, ParsableManimColor
 
-from ...constants import RIGHT
+from ...constants import RIGHT, TAU
+from ...utils import typeset_cache
 from ...utils.images import get_full_vector_image_path
 from ...utils.iterables import hash_obj
 from ..geometry.arc import Circle
@@ -162,6 +164,12 @@ class SVGMobject(VMobject):
         """Checks whether the SVG has already been imported and
         generates it if not.
 
+        An image found in the cache is the image parsing builds: it takes
+        copies of the cached parts, which parsing flipped, and its own sheen
+        direction is turned as parsing's flip turns it. (Manim Community
+        Edition leaves a cached image's own direction unflipped, so its first
+        image of a file differs from its later ones.)
+
         See also
         --------
         :meth:`.SVGMobject.generate_mobject`
@@ -172,6 +180,9 @@ class SVGMobject(VMobject):
                 mob = SVG_HASH_TO_MOB_MAP[hash_val].copy()
                 self.add(*mob)
                 self.id_to_vgroup_dict = mob.id_to_vgroup_dict
+                # The image's own share of the flip in generate_mobject
+                # (flip is a half turn, which turns the sheen direction).
+                self.rotate_sheen_direction(TAU / 2, RIGHT, family=False)
                 return self
 
         self.generate_mobject()
@@ -184,10 +195,23 @@ class SVGMobject(VMobject):
         """A unique hash representing the result of the generated
         mobject points.
 
-        Used as keys in the ``SVG_HASH_TO_MOB_MAP`` caching dictionary.
+        Used as keys in the ``SVG_HASH_TO_MOB_MAP`` caching dictionary. The
+        class is told by its identity, not its name: a class of the scene's
+        own named as an engine class is, which parses otherwise, makes
+        another image. (An entry is an instance of the class that parsed it,
+        so the class lives as long as the entry, and its identity is never
+        another class's. The class itself is not hashed: its metaclass can
+        make it unhashable.)
+
+        The class is told by ``id()``, which holds only inside one process:
+        ``SVG_HASH_TO_MOB_MAP`` is in memory alone, and each entry holds an
+        instance of the class that parsed it, so the class cannot be
+        collected, and its id reused, while the entry lives. A cache kept
+        beyond the process must not key by this seed.
         """
         return (
-            self.__class__.__name__,
+            # In-memory only: see above. An id is no key to persist.
+            id(type(self)),
             self.svg_default,
             self.path_string_config,
             self.file_name,
@@ -198,12 +222,22 @@ class SVGMobject(VMobject):
         file_path = self.get_file_path()
         element_tree = ET.parse(file_path)
         new_tree = self.modify_xml_tree(element_tree)  # type: ignore[arg-type]
-        # Create a temporary svg file to dump modified svg to be parsed
-        modified_file_path = file_path.with_name(f"{file_path.stem}_{file_path.suffix}")
-        new_tree.write(modified_file_path)
-
-        svg = se.SVG.parse(modified_file_path)
-        modified_file_path.unlink()
+        if typeset_cache.directory() is None:
+            # CE's: through a file beside the SVG, which two processes
+            # loading one SVG share (see the tech-debt tracker).
+            modified_file_path = file_path.with_name(
+                f"{file_path.stem}_{file_path.suffix}"
+            )
+            new_tree.write(modified_file_path)
+            svg = se.SVG.parse(modified_file_path)
+            modified_file_path.unlink()
+        else:
+            # With a typesetting directory, whose SVGs processes share, the
+            # same bytes are parsed from memory.
+            modified = io.BytesIO()
+            new_tree.write(modified)
+            modified.seek(0)
+            svg = se.SVG.parse(modified)
 
         mobjects, mobject_dict = self.get_mobjects_from(svg)
         self.add(*mobjects)

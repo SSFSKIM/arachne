@@ -27,7 +27,6 @@ from __future__ import annotations
 
 __all__ = ["Session"]
 
-import contextlib
 import functools
 import importlib.util
 import itertools
@@ -52,13 +51,14 @@ from .timeline.admission import (
     whole_line,
 )
 from .timeline.clock import exact
-from .timeline.draw import Drawing
+from .timeline.draw import Drawing, DrawReuse
 from .timeline.execution import (
     Divergence,
     ExecutionSummary,
     Incomparable,
     changed_inputs,
     compare,
+    not_known_to_agree,
     summarize,
 )
 from .timeline.fallback import Answer, ForwardRun, answer_instants
@@ -89,6 +89,8 @@ if TYPE_CHECKING:
 
 _MODULE_NUMBERS = itertools.count()
 _T = TypeVar("_T")
+#: How many drawn frames a session keeps for reuse.
+SESSION_DRAWS = 4
 
 
 def _under_its_settings(method: Callable[..., _T]) -> Callable[..., _T]:
@@ -153,6 +155,9 @@ class Session:
         self._recorder = recorder
         self._quality: str | None = None
         self._static: tuple[int, str | None, PixelArray | None] | None = None
+        #: The frames it drew last, which a frame drawn from the same
+        #: recorded state reuses (``draw_reuse``): of this execution only.
+        self.draws = DrawReuse(SESSION_DRAWS)
         camera = scene.renderer.camera
         self._executed_shape = (camera.pixel_height, camera.pixel_width)
         #: Where the session's execution was found to differ from another of
@@ -222,7 +227,9 @@ class Session:
         every session of the source from then on: the scene is recorded
         again with it on route 3, as a new execution compared with the
         first, and the probe's ``replay.diverged`` is kept in
-        :attr:`divergences`, with any the comparison finds. The scene is
+        :attr:`divergences`, with any the comparison finds (one of the
+        whole scene where it can't compare them, as for executions made
+        by different interpreters: they are not known to agree). The scene is
         recorded again until the probe demotes nothing more, unless an
         execution plays other plays than the one before it (another count,
         or another kind or line at an index): that is kept as a divergence
@@ -362,8 +369,13 @@ class Session:
                     *_execute(path, scene, effective, options, demotions, named)
                 )
                 executions += 1
-                with contextlib.suppress(Incomparable):
+                try:
                     session.compare(first)
+                except Incomparable as refused:
+                    # One source that can't be compared (another source is
+                    # stale, below) is not known to agree.
+                    if _same_source(record, session.record):
+                        session._keep(not_known_to_agree(refused))
                 if not _same_source(record, session.record):
                     # Another source is stale, never a divergence, whether or not
                     # the probe still runs.
@@ -432,11 +444,19 @@ class Session:
         size), and what a restore's callbacks read, are the session's.
         """
         freeze_mapping_centre(record)
-        with Drawing(record, draw_path=self.draw_path) as drawing:
+        reuse = self.draws if global_config.draw_reuse else None
+        with Drawing(record, draw_path=self.draw_path, reuse=reuse) as drawing:
             return [
                 _draw(drawing, found, lambda play: static(drawing, play))
                 for found in answers
             ]
+
+    @_under_its_settings
+    def clear_draws(self) -> None:
+        """Keep none of the frames drawn so far: the next frame asked at any
+        instant is drawn, not reused (a timing that asks for drawing).
+        """
+        self.draws.clear()
 
     @_under_its_settings
     def answers(
@@ -566,6 +586,7 @@ class Session:
         self._executed_shape = (camera.pixel_height, camera.pixel_width)
         self._quality = None
         self._static = None
+        self.draws = DrawReuse(SESSION_DRAWS)
 
     def _static_picture(self, drawing: Drawing, play: Any) -> PixelArray | None:
         """The play's static picture, kept for the next frame of the same play."""
@@ -677,6 +698,7 @@ class Session:
         sys.modules.pop(self.module.__name__, None)
         del self.scene, self.record, self.module, self._recorder
         self._summary = self._static = None
+        self.draws.clear()
 
 
 def resize(camera: Any, height: int, width: int) -> None:
@@ -760,6 +782,9 @@ def execute(
     with imports(path):
         with tempconfig(settings):
             ORIGINS.start(base_dir, str(path))
+            # The pixel shape configured before the scene's file runs: what a
+            # frame its record draws is drawn at.
+            configured = (global_config.pixel_width, global_config.pixel_height)
             try:
                 module = _import(path)
                 try:
@@ -770,6 +795,7 @@ def execute(
                         )
                     instance: Scene = scene_class()
                     instance._arachne_timeline = recorder(instance)
+                    instance._arachne_timeline.configured_pixel_shape = configured
                     instance.render()
                 except BaseException:
                     sys.modules.pop(module.__name__, None)

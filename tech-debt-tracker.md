@@ -180,24 +180,75 @@ lifted.
   path for equality. Reproducer:
   `tests/timeline/test_sample_keys.py::test_a_sample_key_rounds_numbers_so_nearness_does_not_decide_equality`
   (it asserts today's behaviour).
-- **A content key does not tell a re-pointed shared child apart.** The
-  walk a key digests visits each mobject once, in the order it first
-  meets it, and keys each node by its type, its number of submobjects and
-  its values; which mobjects its children are is not in it. In
-  `Group(Group(a, b), Group(a))`, pointing the second group at `b` keeps
-  every count and value, so the key stays the same though the tree
-  changed. That deduplicated first-occurrence order is also the draw
-  order, so for a tree with shared children equal keys do not imply an
-  equal draw order. Every comparison by key inherits the limit:
-  `RegisteredState.content_key`, `PlayRecord.sample_keys`, and an
-  execution summary's state key (`execution.py`), which the comparison of
-  two executions trusts when keys are equal. So would any reuse of draws
-  by key, and until the fix lands nothing may reuse draws by content key.
-  The probe compares each node's children by their positions in the walk
-  (`probe._tree_difference`), so it is not affected. The change to the
-  record's content key now in progress closes it: each node's children
-  digested as positions in the walk. The shape it misses:
-  `tests/timeline/test_probe.py::test_a_re_pointed_shared_child_is_a_tree_difference`.
+- **A set holding several mobjects of one type keys which they are in the
+  set's own order.** A field's key (`arachne/timeline/keys.py`) stands a
+  mobject in as its type, and the consumer keys which mobject each is by
+  its place in the walk, in the order the key met them. A set's parts are
+  sorted by their keys, and mobjects of one type tie, so they keep the
+  set's iteration order, which follows their identities. Two executions
+  holding the same mobjects in such a set can key apart; never alike where
+  they differ. No mobject the engine exports holds one. The fix: order the
+  tied references by their places in the walk before keying them.
+- **A key over its budget or depth names only the outermost value's type,
+  and data-heavy fields become markers.** A field holding more than
+  `BUDGET` parts (a list of 100,000 numbers, say) or values nested deeper
+  than `DEPTH` keys as a marker naming the field's own type, not the part
+  that made it large or deep. Such a field is a difference in every
+  comparison, so its scene diverges from itself and its state plays are
+  demoted: conservative, at the cost of speed. The fix, if a scene needs
+  it: key long runs of numbers as one array, and name the deepest type met.
+- **A dict built from a set's iteration keys apart across processes.** A
+  dict keys its items in the order it holds them, since code iterating it
+  reads that order (a colour map applied in order, where substrings
+  overlap). Where the order comes from iterating a set of strings, it
+  follows the process's string hash seed, so such a dict keys apart in two
+  processes, and a render checked against a kept summary diverges. That
+  is honest: the scene can draw differently in the two. It only costs a
+  demotion or a divergence, never a stale answer. The fix, if a scene
+  needs it: build the dict from a sorted sequence.
+- **A scene's own cache is a marker.** CPython's `functools` caches expose
+  no entries, and a call returns them. A cache of an engine function of its
+  arguments alone keys as that function; every other cache (a scene's own,
+  and the engine's few that read the fonts installed or files) is a marker
+  naming it, so a play holding one is demoted and its scene diverges from
+  itself. The fix, if a scene needs it: key a cache whose function the
+  admission proves reads its arguments alone as that function.
+- **Standard-library values whose state lives in C are markers.** A
+  `decimal.Decimal`, a `datetime.date` or a `datetime.datetime` on a field
+  keys as the marker (its layout is not `object`'s), so its scene diverges
+  from itself. The fix: key each by its exact value (`repr`, or its fields),
+  as `Fraction` and `range` already are.
+- **An object whose `__slots__` names `"__dict__"` is a marker.** The slot
+  count the layout check subtracts includes `__dict__`, which holds no slot
+  pointer of its own, so the object reads as holding state outside Python.
+  The fix: leave `__dict__` and `__weakref__` out of that count.
+- **The engine-cache inventory test reads decorators only.** It finds
+  `@cache` and `@lru_cache` on module and class functions; a cache made in a
+  nested function, by calling `functools.cache(f)`, or a `cached_property`
+  would escape it (the engine has none of the first two today). The fix:
+  walk every function body, and calls, as well as decorators.
+- **Two caches read engine source but are classed pure.** The dispatch
+  reader caches (`_reads`, `_protocols`) parse the engine's own source,
+  which is fixed for a process; only engine-private names reach them, so no
+  scene can hold one on a field. Reclass them as reading if that changes.
+- **Keying every field costs time at each capture.** Against the engine
+  before full key coverage, `play_keys` and `summarize` take a median 2.19x
+  per scene, p95 6.95 s and max 9.90 s, over a run of real scenes;
+  `Session.open` is unchanged. Candidate: reuse the key of every node whose
+  version has not changed since the last play, so a capture keys only what
+  moved.
+
+## Convex hulls (`arachne/utils/qhull.py`)
+
+- **A convex hull's points come out in an order that differs between
+  processes.** The hull walks sets of points and facets; a point hashes by
+  its coordinates' bytes, so the sets iterate in an order that follows the
+  process's string hash seed, and `ConvexHull` and `ConvexHull3D` build
+  their points in that order. Two processes of one scene with a hull never
+  key it alike (one process, or a fixed `PYTHONHASHSEED`, does). The fix:
+  iterate the facets in a sorted order. The comparison across processes
+  leaves the two classes out for it:
+  `tests/timeline/key_scenes.py` (`UNSTABLE_ACROSS_PROCESSES`).
 
 ## The draw route (`arachne/timeline/dispatch.py`)
 
@@ -211,6 +262,18 @@ lifted.
   (`execution.number == 2`). The fix is to keep the first execution's
   plays up to the refusal, or to know the refusal before the first run
   (the class's definitions are readable once the scene module is loaded).
+
+## Trusted admission (`arachne/timeline/rates.py`)
+
+- **An admitted closure is checked once, when its play begins.** `engine_rate`
+  and `admitted_path` read a factory closure's code and cells at admission;
+  the trusted snapshot then keeps `rate_func` by reference
+  (`routes.snapshot_animations`), so a scene that reassigns the closure's
+  `__code__` or a cell's `cell_contents` after admission is evaluated
+  through code admission never saw. That is surgery on an engine-made
+  object, outside what the proof covers. Direction, if it is ever wanted:
+  snapshot the validated code and cell contents at admission and check
+  them again when a trusted instant is evaluated.
 
 ## Execution summaries (`arachne/timeline/execution.py`)
 
@@ -302,6 +365,12 @@ lifted.
   when the camera is made). Narrow it to the display path's methods only
   if a case is ever refused over a member that does not affect drawing
   (the refusal names the member).
+- **Lint reads a camera's replaced display entries from the live camera at
+  query time.** A scene that rewires a display entry during some plays and
+  restores it before the end gets no `CameraReplaced` mark, and the leaf
+  memo does not refuse. The draw is unaffected, because each frame's
+  detector falls back to Cairo. Closing it means lint accumulating the
+  detector per play.
 
 ## Restored frames on a described path (`arachne/timeline/draw.py`)
 
@@ -313,15 +382,172 @@ lifted.
   uploads across restores (they are immutable), or give the restore a
   copy-on-write view of the record's stream.
 
-## The image cache (`arachne/mobject/svg/svg_mobject.py`)
+## Draw reuse (`arachne/timeline/draw.py`)
 
-- **An image built from the cache is not the image parsing built.** Inherited from Manim Community Edition: a
+- **Whether a drawing reuses frames is decided when it is made.** `Drawing` checks its camera's class and replaced
+  methods once, as it is constructed. A caller that replaces a camera method while it still holds that drawing
+  can be given a frame drawn before the change. The engine makes a new drawing for every play and every session
+  operation, so none of its paths does this, and it is not a supported use. Direction: none unless a caller
+  needs to patch a camera mid-drawing; then the check moves to each frame.
+- **A write through a frozen value's owning array is not supported.** A camera's background, a mobject's points
+  and an image's pixels are read-only arrays that refuse writes and refuse being made writable, and draw reuse
+  keys them by identity: a change makes a new array. The plain array that owns their memory (`.base`) can still
+  be made writable and written; a frame reused after such a write shows the value before it, as would anything
+  else that shares the value. Direction: none; a change goes through the setters.
+
+## Video output (`arachne/scene/scene_file_writer.py`, `arachne/scene/video_segment_encoder.py`)
+
+- **A video with gaps declares no frame rate a frame-rate probe reads.** MP4 and MOV store each frame's time, not a
+  rate, so a probe's rate is a guess from the times (ffprobe's `r_frame_rate` is their greatest common step: a
+  scene whose runs all last two frames reads as half its rate, a title held for 2 s as 1/2). H.264 declares the
+  scene's rate in its stream header, and that stays exact; other codecs declare none. Every frame's time is on the
+  frame grid, the time base one frame. `hold_gaps` is off by default
+  (`tests/test_scene_rendering/test_hold_gaps.py::test_the_default_encoder_writes_gaps_without_b_frames`).
+  Direction: whoever reads a video with gaps reads H.264's declared rate, or the scene's.
+- **An encoder's thread share misses a thread count spelled with quotes or escapes.** `with_thread_share`
+  (`arachne/_config/video_encoder.py`) caps `threads` in x264's own option lists as plainly written
+  (`threads=8`); FFmpeg also reads a quoted or escaped name or value there (`'threads'=8`, `thr\eads=8`), which
+  the cap leaves as asked. What it costs is processors oversubscribed while encoders run at once, not a wrong
+  frame, and only for options written that way by hand. Direction: read the count the opened encoder applies,
+  or decode the lists as FFmpeg does before capping
+  (`tests/test_scene_rendering/test_hold_gaps.py::test_threads_asked_for_are_capped_at_the_share`).
+
+## What a frame drawn from the record reads (`arachne/timeline/record.py`)
+
+- **A display of another camera costs one picture a play.** A display of a camera the scene's camera does not draw
+  into keeps that camera's picture once a play (`Capture.pictures`), shared with the play before while it is the
+  same: a picture that changes only between plays costs one copy a play, 7.9 MiB at 1920x1080 and 1.6 MiB at
+  854x480, kept for the execution. A picture that changes during a play refuses the record from that play
+  (`camera.display_redrawn`), so the scene is executed again and drawn as it runs from there, rather than keep a
+  copy at each capture (7.9 MiB each at 1920x1080, about 4.7 GB for ten seconds at 60 fps). Each capture compares
+  the picture with the last one kept: 0.6 to 0.7 ms at 1920x1080, 0.1 ms at 854x480. Reproducers:
+  `tests/timeline/test_cameras.py::test_a_display_repainted_between_plays_keeps_a_picture_a_play` and
+  `::test_a_display_repainted_during_a_play_draws_that_play_live`.
+- **An execution summary does not cover a capture's depth references or pictures.** `summarize` digests each
+  capture's mobject states, lists and camera inputs, not `Capture.references` (a depth reference point the scene
+  may not hold) nor `Capture.pictures` (another camera's picture). Two executions that differ only there summarise
+  alike, so a comparison of them reports no divergence where there is one: the probe's (`Session.compare`), a
+  forward run's (`fallback.py`) and a render's self-check (`server/render.py`). No frame is wrong for it: a
+  summary selects no frame and no answer (each run draws from its own record, and kept answers are keyed by
+  manifest, not by summary), so what is lost is a report. A summary needs, per capture, each reference's mobject
+  position and point, and each picture's display position and a digest of its pixels (one per kept array, by
+  identity, as the background's should be). A content key (`RegisteredState.content_key`,
+  `PlayRecord.sample_keys`) is a state's, and neither is part of one.
+- **Not debt: an image painted in place at its size keeps showing the pixels first read.** A camera keeps its
+  read of a fill's image per name (`str(image)`, `BackgroundColoredVMobjectDisplayer.get_background_array`),
+  so a scene that paints into the image without changing its name (its mode, size or identity) goes on showing
+  the pixels that camera read first; drawing from the record does the same (`Record.image_read`). A renamed
+  image (shrunk in place) is read anew, and each camera keeps its own reads. Reproducers:
+  `tests/timeline/test_cameras.py::test_an_image_painted_in_place_is_drawn_as_the_camera_first_read_it`,
+  `::test_an_image_renamed_in_place_is_read_anew`, `::test_each_camera_keeps_its_own_first_read_of_an_image`.
+- **On `ir_cairo`, a path filled from an image can't be drawn inside a display.** A frame is one description,
+  one record per mobject, and a display's camera reads the image at its own pixel shape, so a path both cameras
+  draw is `render.unable` ("drawn two ways in one frame"); before, the display's drawer, which is given no
+  images, failed to open the image's name as a file. `cairo` draws it. Remedy: a record per camera for a path
+  with a fill image, or a display's images seeded as the main camera's are (`CairoDrawer._seed_images`).
+  Reproducer: `camera_scenes.ImageFillZoomedAfterPainting` rendered with `draw_path="ir_cairo"`.
+- **`ir_cairo` raises `render.unable` in cases `cairo` draws.** Among them: a path filled from an image that
+  also appears inside a display (above), and a camera with a non-default `rgb_max_val` or pixel dtype. That is
+  the path's contract: a frame it can't describe is named, never drawn wrong. Whether such a frame should
+  instead fall back to `cairo`, frame by frame, is an open design question for `ir_cairo`.
+- **Replacing an engine module's function is not traced.** The draw-reads test sees reads of mobjects, cameras, the
+  configuration, the camera's display functions and the files a drawing opens, not which module function a draw
+  calls. A scene that replaces one (`camera.py`'s, `vectorized_mobject.py`'s helpers) runs its own code where the
+  engine's ran; drawing from the record does not vouch for it, as it does not for a replaced class member.
+
+## The construction caches (`arachne/mobject/construction_caches.py`)
+
+- **An image built from the cache is the image parsing built; CE's is not.** In Manim Community Edition a
   cache hit adds copies of the cached parts, but the image itself never gets parsing's `flip(RIGHT)`, so its
-  own `sheen_direction` stays unflipped (its parts match). Invisible unless a sheen is set on the image, and
-  within one process the first of two equal images differs from the second, as in CE. Each execution now
-  finds the construction caches (`arachne/mobject/construction_caches.py`: this one and a number's glyph
-  cache, which fills it) as a fresh process (a session) or as the scene's first execution (a render executed again)
-  found it, so two executions of one source agree. Direction: none while CE's behaviour is the reference.
+  own `sheen_direction` stays unflipped, and within one process the first of two equal images differs from the
+  second. A scene that reads the image's direction (`set_sheen(f, image.get_sheen_direction())`) then draws
+  its first render otherwise than its later ones, and a restore that finds the image cached differs from the
+  forward run that parsed it. Direction (decided 2026-11-08): a cache must not change what a construction
+  builds, and parsing is the documented construction, so a hit turns the image's own direction as parsing's
+  flip does: a deliberate break from CE's image cache (`SVGMobject.init_svg_mobject`;
+  `tests/timeline/test_image_cache.py`). Frames change only where a scene reads a cached image's own
+  direction.
+- **The glyph cache is keyed by a number's string alone.** `DecimalNumber._string_to_mob` builds a glyph as
+  the first number in the process to need it asked (its class, the `\dots` colour) and hands that out to
+  every later one, as CE does. Each execution therefore still finds the construction caches as a fresh process
+  (a session) or as the scene's first execution (a render executed again) found them, so two executions of
+  one source agree. Remedy, if a scene ever needs it: key the cache by the class and arguments too.
+- **Fixed: a class named as another shared its images.** Manim Community Edition keys a cached image by the name of
+  the class that parsed it (`SVGMobject.hash_seed`), so a scene's own `class MathTex(MathTex)` whose parse differs
+  (an overridden `generate_mobject`) handed its image to the engine's `MathTex` built after it from the same file,
+  and took the engine's image when built after that. The key now holds the class itself
+  (`arachne/mobject/svg/svg_mobject.py`, tests `tests/module/mobject/svg/test_svg_mobject.py`, the "same-named"
+  ones). No two engine classes share a name, so a scene that defines no such class finds every image it found
+  before.
+
+## The typesetting cache (`arachne/utils/typeset_cache.py`, `arachne/utils/typeset_fonts.py`)
+
+- **A Tex key knows the files a compile may read only from the outside.** It covers:
+  - the whole source, the compilers with their `--version` output, and `dvisvgm --version=yes` (its libraries);
+  - for PDF output, `mutool` and `gs`;
+  - the digest of the distribution's package database (`tlpkg/texlive.tlpdb` under `kpsewhich`'s
+    `TEXMFROOT`);
+  - the environment's TeX search variables (`TEXINPUTS` and the other `TEX*`, `*INPUTS` and `*FONTS` names);
+  - for XeLaTeX and LuaLaTeX, the system fonts `fontspec` can load: the digest of fontconfig's list (`fc-list`,
+    each font's file, index and version, sorted, asked once per process) and `OSFONTDIR`;
+  - the working directory, with these files there:
+    - every file of a suffix only TeX reads (`.sty .cls .clo .fd .def .ltx .tfm .vf .pfb .pfa .afm .enc .map`),
+      whatever its name, so a package loaded in turn (a local `amsbsy.sty` under `amsmath`) or a size option
+      file (`size12.clo`) counts;
+    - under XeLaTeX and LuaLaTeX, every `.otf`, `.ttf` and `.ttc` (fonts loaded by file name);
+    - the `.cfg` of each package and class the source loads (`\usepackage`, `\RequirePackage`,
+      `\documentclass`, `\LoadClass`), by name, since `.cfg` names are common outside TeX;
+    - each file the source reads through `\input`, `\include`, `\import`/`\subimport` (directory and file),
+      `\inputminted` (its file argument), `\includegraphics` (an extensionless name with the usual graphics
+      suffixes), `\includesvg`, `\includepdf`, `\includestandalone`, `\lstinputlisting`, `\verbatiminput`,
+      `\InputIfFileExists` and `\IfFileExists`.
+
+  Known misses, each a file the compile reads that the key does not cover:
+  - a file reached through a directory those variables name, or in the trees `TEXMFHOME` and `TEXMFLOCAL`
+    (packages installed outside the distribution's database);
+  - a `.cfg`, `.tex` or `.bib` beside the process that a package reads in turn under a name the source does not
+    use;
+  - `\usepackage`, `\documentclass` and `\RequirePackage` naming a path in a subdirectory;
+  - a stream opened for `\read`, and the packages that read data files that way (`datatool`, `pgfplotstable`,
+    `csvsimple`);
+  - fontspec's `Path=` option, and fonts a process installs after its first XeLaTeX or LuaLaTeX key;
+  - `\special{psfile=…}` and other driver specials naming a file;
+  - `\graphicspath`, which moves where `\includegraphics` and `\includesvg` look;
+  - a brace-less `\input file`, and any file named through a macro rather than a literal argument.
+
+  Where the key cannot see what a compile reads, it names the host (its hostname, `/etc/machine-id` and boot id,
+  where it has them; on macOS only the hostname): a distribution with no `texlive.tlpdb`, and XeLaTeX or LuaLaTeX
+  where `fc-list` is missing or, on macOS, is not what they load fonts through (XeTeX asks CoreText there).
+  Direction: compile with `-recorder` and key each file by the files its `.fls` lists, read on the next lookup (a
+  file is kept with the list of what it read). That removes every miss above at once, and is the fix if hosts with
+  local TeX trees, or sources that read files beside the process, ever share one directory.
+- **The fonts a Text is shaped with are read through Pango's public structs by `ctypes`.** Each span is laid out
+  as ManimPango lays it out, and each run's font is read from `PangoItem.analysis.font`. The digest covers the
+  font's data as HarfBuzz holds it (the font file, else its tables), cached by description, `head` table and
+  size.
+  - The field offsets are Pango's public ABI, checked at load on a one-character English layout: its one run's
+    item, then its language (an interned pointer, compared with the layout's without following it), before its
+    font is followed. Where that check fails, or ManimPango exports none of the symbols, Text keys by the host and
+    is not shared across hosts. Each font is held by a reference while its layout is read, so a freed font's
+    address never names another.
+  - The first Text in a process pays for loading and for hashing each font it uses: about 0.8 s on macOS for
+    Latin plus a CJK fallback font, then about 0.1 ms per Text.
+- **Contended strings are typeset more than once, and failed compiles leave scratch.**
+  - Writers take no lock. Two processes that miss one string at once both compile it, and the later rename
+    replaces the earlier file with the same bytes
+    (`tests/utils/test_typeset_cache.py::test_a_process_never_reads_an_svg_another_is_still_writing`).
+  - A compile that fails keeps its scratch directory, with its log, under `scratch/`, and nothing removes it.
+
+  Owner: the cache's maintainer, before a shared directory is relied on. Direction: remove scratch
+  directories older than a day as a directory is opened, and take a lock file per key around a miss if contended
+  starts ever cost.
+- **Without a typesetting directory, SVGs are parsed as CE parses them, racing.** `SVGMobject.generate_mobject`
+  writes the modified SVG to `<name>_.svg` beside the file, parses it and removes it. Two processes loading one
+  SVG (an asset shared by renders running at once) remove each other's copy, giving `FileNotFoundError`, or parse
+  it half written. A directory the process cannot write to fails too. With `typeset_dir` named, the same bytes
+  are parsed from memory
+  (`tests/utils/test_typeset_cache.py::test_an_svg_is_parsed_through_no_file_another_process_shares`).
+  Direction: parse from memory always, once CE's behaviour stops being the reference for this.
 
 ## The session server (`arachne/server/`)
 
@@ -368,6 +594,12 @@ lifted.
   entry until the child ends. Direction: end the scene's children on the way out, and check the entry's pid against
   the lock's holder (or take the lock in a process the scene can't fork from), if a scene that forks long-lived
   children turns up.
+- **A session render drawn by workers outlives a server killed outright.** A render with `workers` above 1 runs in
+  a process the server starts in a session of its own (`server/render.py`), so its workers are forked away from the
+  server's threads and locks. A deadline ends that process's group with the server (`Dispatcher.abandon`), but a
+  server killed outright (`SIGKILL`, the host's memory budget) leaves the render running to its end, and its
+  directory beside `out` stays. Direction: the render's process checks that its parent is still the server between
+  plays and while it waits on its workers, and ends its group when it is not.
 - **The reading thread's queue has no bound.** `serve._reading` queues every line read while a request runs, so a
   client flooding lines grows the server's memory without limit. Direction: bound the queue and stop reading a
   channel while it is full, so the flood waits in the socket instead.
@@ -404,3 +636,94 @@ lifted.
   belongs with giving the core canonical float inputs, the same bits on
   every machine, after which the test can be exact again; short of that,
   a tolerance against each axis's own extent.
+
+## Configuration (`arachne/_config/utils.py`)
+
+- **A misspelt key in a config file is ignored.** Setting an unknown option from code raises (deliberate break 7:
+  as an attribute, an item, in `tempconfig` or a session's configuration), but an unknown key in a `.cfg` file's
+  `[CLI]` section is read by nothing and passes silently, as in Manim Community Edition: `vectorise_trusted = False`
+  leaves `vectorize_trusted` on. Only the removed options are refused there (`tests/test_config_removed.py`).
+  Direction: refuse an unknown `[CLI]` key, naming the nearest option, once the keys that sections legitimately carry
+  beside the options (plugins' among them) are listed.
+
+## Vectorized trusted plays (`arachne/timeline/vectorized.py`)
+
+- **A trusted play with a `Succession` is evaluated frame by frame.** A part that begins while the play runs may
+  run the scene's code as it begins (`ApplyFunction`'s function, the scene's own `add`), which can change what any
+  other part interpolates from then on, so no value of the play is computed ahead. Direction: compute each part's
+  values from its own begin, and every other part's again from each event, if the share of render time such plays
+  take justifies it.
+- **Only straight-path blends and reveals are computed ahead.** Arc and circle paths (`ClockwiseTransform`,
+  `CyclicReplace`, `Swap`, `SpinInFromNothing`, any `path_arc`), `Rotate`, `Rotating`, `Write`, `Unwrite`,
+  `DrawBorderThenFill`, and mobjects that interpolate their own way (images, point clouds, `ValueTracker`) keep the
+  whole play on the frame-by-frame path. An instant between kept ones (a session's `frame(t)`) and the painter's
+  terms (`PlayRecord.leaf_terms`) are evaluated by the animations themselves, as without the lever. Direction: the
+  same treatment for arc paths, whose formula is CE's `path_along_arc`, once the share they take is measured.
+
+## Render workers (`arachne/renderer/cairo_renderer.py`)
+
+- **A frame the script reads from the camera itself while plays wait for the workers is not one process's.** With
+  `render_workers` above 1, a drawn play's frames wait until the scene has run. A frame read through the renderer
+  (`update_frame`, `show_frame`, `render`, `get_frame`, `freeze_current_frame`), whenever it comes, draws the render
+  in this process from then on, the waiting plays first. A read from the camera does not reach the renderer:
+  `camera.get_image()`, `camera.pixel_array`, a mobject drawn into the scene's camera (`capture_mobject`,
+  `Mobject.get_image(camera)`) read or draw over a pixel array the waiting plays have not been drawn into, mapped
+  around the frame centre of that moment. Reproduced by `CameraImageGot` (`tests/renderer/test_workers.py`, an expected failure). Direction: a
+  camera told by its renderer that plays wait, which hands the read to it first, and leaves the record's own draws
+  alone.
+
+## Test output
+
+- **The macOS lane's test run prints warnings nobody acts on.** Dependencies' deprecations and invalid escape
+  sequences, a measuring test's reports and a graphical test's within-tolerance pixel mismatch fill its warnings
+  summary, so a new warning there is easy to miss. Direction: filter or fix the known ones, then fail on new ones.
+
+## Speed: measured and not built
+
+Measured on a sample of scenes, each opened in a session, edited to make its last play 0.5 s longer, and executed
+again; "the floor" is the time from the edit to the new record.
+
+- **The deep copies in a play's `begin`.** Taken across every route (`Transform.begin`, `create_starting_mobject`,
+  fades, `Write`'s outlines), they are about 11–14% of the floor by the per-scene median, under the bar for a lever of
+  their own. Every deep copy, whoever asks for it, is about 20% by the median. Direction: fewer copies, not faster
+  ones (see "A faster `Mobject.copy`" below): share values a play only reads instead of copying them.
+- **`DrawBorderThenFill` builds its outline twice.** `__init__` builds it (`arachne/animation/creation.py:243`) and
+  `begin` builds it again (`:252`), which wastes about 1% of the floor. Direction: build it once, in `begin`, once
+  nothing reads the first.
+- **Fast-forward of trusted plays.** After their values are vectorized, evaluating trusted plays is about 19% of the
+  floor by the per-scene median and 12% pooled. About half of that is the play's `begin`, so a fast-forward that
+  still runs `begin` saves little. Not built.
+- **A memo of formula construction (`MathTex`, `Tex`) surviving executions.** Formula construction is about 17% of a
+  reload; the parse and the layout a memo would skip are about 8% of it, and its net is about 5–6% of the floor
+  before the cost of a hit. A hit must hand out a deep copy of what it keeps, and the copy is about 92% of a hit, so
+  a hit is only 1.2–1.6x faster than a construction whose image the image cache already holds: about 1.3–3% of the
+  floor realized. Not built; a reference implementation exists on a branch. What it found a memo's key must cover,
+  beyond the arguments, the template and the image file's content:
+  - module constants a construction reads at call time (`SCALE_FACTOR_PER_FONT_POINT`);
+  - engine functions changed in place (`__defaults__`, `__code__`), which a check of class members by identity
+    misses;
+  - which image the image cache holds, not only whether it holds one (see "The image cache");
+  - file reads a hit skips that the input watcher may record (the parser's temporary `<stem>_.svg`, through a
+    symlink outside the excluded directories);
+  - every raw configuration value construction reads (the settings `get_dir` resolves directories from), not only
+    the resolved paths.
+
+  A hit also skips the constructor's diagnostics (a parse warning is logged on a miss only), and every mobject a
+  construction makes advances its line's origin numbering, temporaries included, so a hit must replay that count.
+  Revisit if mobject copies become substantially cheaper.
+- **A faster `Mobject.copy` with exactly `copy.deepcopy`'s semantics.** Measured with the copier on and off, as the
+  saving on the floor (per-scene median, then pooled):
+
+  | copier | all scenes | narrated scenes | teaching scenes |
+  |---|---|---|---|
+  | first cut, not fully equivalent | 6.9%, 7.7% | 6.9%, 7.7% | 7.0%, 7.8% |
+  | equivalent to `deepcopy` step for step | -0.1%, -0.9% | 0.2%, 0.3% | -1.5%, -1.6% |
+
+  The first cut skipped steps `deepcopy` takes: it did not read the memo before an atomic value, ignored hooks set on
+  an instance or changed on a class after its first copy, copied a dict's key before its value, and made the
+  keep-alive list eagerly. Restoring every step took the saving to nothing. Reading the memo before every value alone
+  is about a third of the first cut's saving; the rest is per-container and per-object call overhead. The equivalent
+  copier hands about 0.14% of copied objects to `copy.deepcopy` (paths only), so its narrowed domain is not what cost
+  the gain. Ceiling: about 7% of the floor without full equivalence, about 0% with it. Not built; the equivalent
+  copier is at commit `5133121a`, unmerged. It would also read private `copy` and `copyreg` internals. Direction:
+  fewer copies. A play's `begin` copies (about 11–15% of the floor, above) are where to start.
