@@ -204,6 +204,9 @@ class Instancing:
         #: What was sent: records by slot, keys held, the order.
         self._out: dict[int, Record] = {}
         self._out_keys: set[bytes] = set()
+        #: Of those, the prototypes made here (:mod:`.affine`), which the snap
+        #: hands on as they are.
+        self._out_emitted: set[bytes] = set()
         self._out_order: list[tuple[str, int, int]] | None = None
         #: The grid the held runs were found at.
         self._grid: float | None = None
@@ -278,10 +281,20 @@ class Instancing:
             used.add(view["background"])
         for record in records.values():
             used.update(record.keys)
-        for key in sorted(used - self._out_keys):
-            item = self._made.get(key)
+        # A key the stream holds is its shape's, never a prototype made here
+        # (:meth:`_batched` factors to none): a key sent as a prototype that
+        # the stream's own shape now takes is uploaded again as that shape,
+        # which the snap then holds as one of the stream's.
+        emitted: set[bytes] = set()
+        for key in used:
+            made = self._made.get(key)
+            if key not in self._in.shapes and isinstance(made, Shape) and made.emitted:
+                emitted.add(key)
+        taken = (self._out_emitted & used) - emitted
+        for key in sorted((used - self._out_keys) | taken):
+            item: Shape | PaintTable | None = self._in.shapes.get(key)
             if item is None:
-                item = self._in.shapes.get(key)
+                item = self._made.get(key)
             if item is None:
                 item = self._in.paints[key]
             if isinstance(item, Shape):
@@ -316,6 +329,7 @@ class Instancing:
             found.order = order
         self._out = records
         self._out_keys = used
+        self._out_emitted = emitted
         self._out_order = order
         self._made = {k: v for k, v in self._made.items() if k in used}
         return found
@@ -383,7 +397,7 @@ class Instancing:
             state.records[slot].fields.get("facing_group") for _, slot, _ in entries
         )
         joined: set[int] = set()
-        for layer, slot, part in entries:
+        for _, slot, part in entries:
             record = state.records[slot]
             leaf = self._reading(record) if part == 0 else None
             if leaf is not None and self._needs_joins(record):
@@ -392,10 +406,33 @@ class Instancing:
             if slot in named:
                 leaf = None
             leaves.append(leaf)
+        self._joined = joined
+        # A shape some leaf places batches as its own key at every leaf of it,
+        # the identity's among them: an exact repeat is not factored.
+        placed = {
+            leaf.shape for leaf in leaves if leaf is not None and leaf.place is not None
+        }
+        # What a run's record carries once, for all its members: their space
+        # and depth, and in a labelled frame their source.
+        once: list[Any] = []
+        for (layer, _, _), leaf in zip(entries, leaves, strict=True):
             if leaf is None:
                 signatures.append(-1 - len(signatures))
+                once.append(None)
                 continue
-            factoring = None if leaf.place is not None else self._factoring(leaf.shape)
+            factoring = None if leaf.shape in placed else self._factoring(leaf.shape)
+            if factoring is not None and (
+                factoring[1] in state.shapes
+                or (
+                    factoring[1] in self._out_keys
+                    and factoring[1] not in self._out_emitted
+                )
+            ):
+                # Its canonical shape is the stream's own shape too, or was
+                # sent as that: the snap holds one key one way, and an ordinary
+                # record of it is snapped to the frame's grid, which a prototype
+                # is not. The leaf is not factored.
+                factoring = None
             # A leaf that factors batches with those whose canonical shapes are
             # its own; one that does not (or one placed), with those of its own
             # shape.
@@ -406,7 +443,9 @@ class Instancing:
             )
             name = (layer, prototype, leaf.block, leaf.source if labelled else None)
             signatures.append(names.setdefault(name, len(names)))
-        self._joined = joined
+            once.append(
+                (leaf.block[3], leaf.block[4], leaf.source if labelled else None)
+            )
         records: dict[int, Record] = {}
         batched: set[int] = set()
         order: list[tuple[str, int, int]] = []
@@ -415,7 +454,7 @@ class Instancing:
         ] = {}
         at = 0
         while at < len(entries):
-            period, groups = _run_at(signatures, at)
+            period, groups = _run_at(signatures, once, at)
             run = leaves[at : at + period * groups]
             factored = any(
                 len({leaf.shape for leaf in run[j::period] if leaf is not None}) > 1
@@ -562,10 +601,12 @@ def _prototype(fields: Mapping[str, Any], shape: bytes) -> dict[str, Any]:
     return found
 
 
-def _run_at(signatures: Sequence[int], at: int) -> tuple[int, int]:
+def _run_at(signatures: Sequence[int], once: Sequence[Any], at: int) -> tuple[int, int]:
     """The run starting at ``at``: its period and how many whole groups of
     it repeat there, the most leaves covered, the shortest period among
-    those; a period of 1 and one group where no run starts.
+    those; a period of 1 and one group where no run starts. A group's leaves
+    share what the run's record carries once (``once``, by leaf): a
+    signature stands for it, so the run's do.
     """
     best = (1, 1)
     covered = 1
@@ -574,6 +615,8 @@ def _run_at(signatures: Sequence[int], at: int) -> tuple[int, int]:
     for period in range(1, MOST_PARTS + 1):
         group = signatures[at : at + period]
         if len(group) < period or any(s < 0 for s in group):
+            break
+        if len(set(once[at : at + period])) > 1:
             break
         groups = 1
         while signatures[at + groups * period : at + (groups + 1) * period] == group:
