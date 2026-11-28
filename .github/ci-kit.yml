@@ -48,7 +48,7 @@ gates:
   # both draw paths here too (tests/frame_ir/test_units.py inherits the variable).
   - name: draw-reads
     run: uv run python -m pytest --ignore=tests/test_docs_examples
-    env: {UV_PYTHON: "3.14", ARACHNE_DRAW_READS: "1"}
+    env: {UV_PYTHON: "3.14", PYTHONHASHSEED: "0", ARACHNE_DRAW_READS: "1"}
     timeout: 60
   # Traced as draw-reads is (its workers inherit the variable), in its own lane: the
   # examples' frames are still compared with their control data, which tracing does not
