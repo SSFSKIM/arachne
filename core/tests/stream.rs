@@ -376,6 +376,8 @@ fn a_shaded_path_is_lit_by_the_views_light_model() {
                     fill: colours.key(),
                     stroke: colours.key(),
                     objects: vec![7],
+                    parts: Vec::new(),
+                    widths: Vec::new(),
                 });
             }
             r.depth.space = Space::World;
