@@ -457,3 +457,167 @@ def test_placed_leaves_batched_draw_their_records_bytes():
     ]
     assert np.array_equal(*frames)
     assert (frames[0] != frames[0][0, 0]).any(axis=-1).sum() > 500
+
+
+def _leaf_fields(shape: Shape, **more) -> dict:
+    fields = {
+        "shape": shape.key,
+        "fill": np.array([[0.2, 0.5, 0.9, 0.7]]),
+        "stroke": np.array([[1.0, 1.0, 1.0, 1.0]]),
+        "stroke_width": 4.0,
+        "joint": "auto",
+        "cap": "auto",
+        "space": "screen",
+        "z_index": 0.0,
+        "shade_in_3d": False,
+    }
+    fields.update(more)
+    return fields
+
+
+def _source(token: int) -> tuple:
+    return (((token, "Square"),),)
+
+
+def _sourced_leaves(shapes, sources) -> Delta:
+    """A path record per shape, of the source beside it, and a record kept
+    facing the camera after them: a frame whose sources the core reads.
+    """
+    uploads = {s.key: s for s in shapes}
+    label = Shape("path", Triangle().points)
+    uploads[label.key] = label
+    delta = Delta(view=dict(_VIEW), upload=list(uploads.values()))
+    for i, (shape, source) in enumerate(zip(shapes, sources, strict=True)):
+        delta.set.append((i + 1, Record("path", _leaf_fields(shape, source=source))))
+    facing = _leaf_fields(label, source=_source(99), facing_group=1)
+    delta.set.append((len(shapes) + 1, Record("path", facing)))
+    delta.order = [("moving", slot, 0) for slot, _ in delta.set]
+    return delta
+
+
+def _batch_sources(made: Delta, sent: Delta):
+    records = dict(made.set)
+    return [
+        (
+            run.fields.get("source"),
+            [records[s].fields["source"] for s in run.fields["objects"]],
+        )
+        for _, run in _instances(sent)
+    ]
+
+
+def test_in_a_labelled_frame_a_batch_s_members_share_its_source_across_its_parts():
+    """A run's record carries one source: a period whose parts are of other
+    sources (``A, B, A, B``) is no run there, though each part repeats its own.
+    """
+    square = Shape("path", Square(0.6).points)
+    delta = _sourced_leaves([square] * 8, [_source(1), _source(2)] * 4)
+    sent = Instancing()(delta)
+    for source, members in _batch_sources(delta, sent):
+        assert all(m == source for m in members)
+    # Parts of one source still batch as a period of two.
+    circle = Shape("path", Circle(0.4).points)
+    delta = _sourced_leaves([square, circle] * 4, [_source(1)] * 8)
+    sent = Instancing()(delta)
+    ((_, run),) = _instances(sent)
+    assert len(run.fields["parts"]) == 1
+
+
+def test_one_shape_at_identity_and_placed_batches_as_its_own_key():
+    """Leaves of one shape batch at their placements, the identity among
+    them, before factoring is considered.
+    """
+    shape = Shape("path", Square(0.6).points)
+    shift = np.hstack([np.eye(3), np.array([[1.5], [0.5], [0.0]])])
+    delta = Delta(view=dict(_VIEW), upload=[shape])
+    delta.set = [
+        (1, Record("path", _leaf_fields(shape))),
+        (2, Record("path", _leaf_fields(shape, place=shift))),
+    ]
+    delta.order = [("moving", 1, 0), ("moving", 2, 0)]
+    with batching() as tally:
+        sent = Instancing()(delta)
+    assert tally == {"instances": 1, "factored": 0}
+    ((_, run),) = _instances(sent)
+    assert run.fields["shape"] == shape.key
+    assert np.array_equal(run.fields["placements"], np.stack([np.eye(3, 4), shift]))
+
+
+def _circles() -> list[Shape]:
+    """Ten circles of several sizes, at several places: one canonical shape."""
+    return [
+        Shape("path", Circle(radius=0.2 + 0.05 * i).shift(0.6 * i * RIGHT).points)
+        for i in range(10)
+    ]
+
+
+def _family_and_twin():
+    """Records of :func:`_circles` and an ordinary record whose shape is their
+    canonical shape, as emitted.
+    """
+    from arachne.frame_ir.affine import factor
+
+    circles = _circles()
+    twin = Shape("path", factor(circles[0].data).shape)
+    family = [
+        (i + 1, Record("path", _leaf_fields(c, fill=None)))
+        for i, c in enumerate(circles)
+    ]
+    # Apart from the family's run: under it, and filled.
+    ordinary = (100, Record("path", _leaf_fields(twin, z_index=-1.0)))
+    return circles, twin, family, ordinary
+
+
+def _frame(circles, twin, family, ordinary, *, has_family, has_twin, held):
+    """The delta from ``held`` (what the stream holds: shapes and slots) to the
+    frame holding the family and the twin as asked.
+    """
+    shapes = {s.key: s for s in circles} if has_family else {}
+    records = dict(family) if has_family else {}
+    if has_twin:
+        shapes[twin.key] = twin
+        records[ordinary[0]] = ordinary[1]
+    delta = Delta(view=dict(_VIEW) if not held["slots"] else None)
+    delta.upload = [s for k, s in shapes.items() if k not in held["shapes"]]
+    delta.release = sorted(k for k in held["shapes"] if k not in shapes)
+    delta.set = [(slot, r) for slot, r in records.items() if slot not in held["slots"]]
+    delta.remove = sorted(s for s in held["slots"] if s not in records)
+    delta.order = [("moving", ordinary[0], 0)] * has_twin + [
+        ("moving", slot, 0) for slot, _ in family if has_family
+    ]
+    held["shapes"], held["slots"] = set(shapes), set(records)
+    return delta
+
+
+@pytest.mark.parametrize(
+    "frames",
+    [
+        # Both in one delta; the family first; the twin first, then without it.
+        [(True, True), (True, False)],
+        [(True, False), (True, True), (True, False)],
+        [(False, True), (True, True), (True, False)],
+    ],
+    ids=["together", "family-first", "twin-first"],
+)
+def test_a_prototype_equal_to_an_ordinary_shape_leaves_the_ordinary_on_the_grid(frames):
+    """A factored prototype is its own grid's; an ordinary record of the same
+    points is the frame's, snapped: whichever reaches the stream first, the
+    core holds the twin snapped, and nothing it no longer draws.
+    """
+    pytest.importorskip("arachne_core")
+    from arachne.frame_ir.core_painter import CorePainter
+
+    parts = _family_and_twin()
+    painter = CorePainter(instancing=True)
+    held = {"shapes": set(), "slots": set()}
+    for has_family, has_twin in frames:
+        painter.draw(
+            _frame(*parts, has_family=has_family, has_twin=has_twin, held=held)
+        )
+        state = painter.state
+        grid = painter.canonical.grid
+        used = {k for r in state.records.values() for k in r.keys}
+        assert set(state.shapes) | set(state.paints) == used
+        if has_twin:
+            points = state.shapes[state.records[parts[3][0]].fields["shape"]].data
+            assert np.array_equal(points, np.round(points / grid) * grid)
