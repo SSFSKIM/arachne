@@ -194,7 +194,9 @@ class Instancing:
     a core drawer is handed, its runs batched (module docstring), keeping
     what it sent. Make one per core drawer, with its stream.
 
-    ``enabled`` false hands every delta on as it is.
+    While nothing batches, the core is handed each delta as it was made, byte
+    for byte: the stream it holds is then the stream as made. ``enabled``
+    false hands every delta on as it is.
     """
 
     def __init__(self, *, enabled: bool = True) -> None:
@@ -208,6 +210,10 @@ class Instancing:
         #: hands on as they are.
         self._out_emitted: set[bytes] = set()
         self._out_order: list[tuple[str, int, int]] | None = None
+        #: Whether what was sent is the stream as made: every delta handed on
+        #: as it is since the stream began, or since a delta brought the core
+        #: back to it.
+        self._mirrors = True
         #: The grid the held runs were found at.
         self._grid: float | None = None
         #: Each leaf record's reading, by its id (the record held beside).
@@ -272,15 +278,29 @@ class Instancing:
                 and self._needs_joins(self._in.records[slot])
             }
         if held:
-            return found
+            return delta if self._mirrors else found
         self._grid = grid
         records, order = self._batched(grid)
+        batched = any(record.kind == "instances" for record in records.values())
+        if not batched and self._mirrors:
+            # Nothing batches, and the core holds the stream as made: it is
+            # handed the delta as made.
+            self._out = records
+            self._out_keys = set(self._in.shapes) | set(self._in.paints)
+            self._out_emitted = set()
+            self._out_order = list(self._in.order)
+            self._made = {}
+            return delta
         used: set[bytes] = set()
         view = self._in.view
         if view is not None and isinstance(view.get("background"), bytes):
             used.add(view["background"])
         for record in records.values():
             used.update(record.keys)
+        if not batched:
+            # Nothing batches any longer: the core is brought back to the
+            # stream as made, every shape and table it holds.
+            used = set(self._in.shapes) | set(self._in.paints)
         # A key the stream holds is its shape's, never a prototype made here
         # (:meth:`_batched` factors to none): a key sent as a prototype that
         # the stream's own shape now takes is uploaded again as that shape,
@@ -332,6 +352,7 @@ class Instancing:
         self._out_emitted = emitted
         self._out_order = order
         self._made = {k: v for k, v in self._made.items() if k in used}
+        self._mirrors = not batched
         return found
 
     # Runs
