@@ -9,7 +9,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from arachne import DEGREES, RED, Sphere, tempconfig
+from arachne import BLUE, DEGREES, RED, Sphere, Text, tempconfig
 from arachne._config.utils import ManimConfig, make_config_parser
 from arachne.camera.three_d_camera import ThreeDCamera
 from arachne.frame_ir.canonical import RATIO_GRID
@@ -107,3 +107,44 @@ def test_a_higher_ambient_share_lightens_the_side_away_from_the_light():
 def test_an_ambient_share_outside_its_range_is_refused_by_the_core():
     with pytest.raises(arachne_core.XfError, match=r"ambient share in 0\.\.=1"):
         _painted(core_light_ambient=1.5)
+
+
+def _interior(frame: np.ndarray, margin: int = 2) -> np.ndarray:
+    """The pixels a glyph covers, ``margin`` pixels in from any edge: those at
+    least half as bright as the frame's brightest, eroded (an antialiased
+    edge, its notches included, is not the light's to judge).
+    """
+    level = frame[..., :3].max(-1).astype(int)
+    inside = level * 2 >= level.max()
+    for _ in range(margin):
+        inside &= np.roll(inside, 1, 0) & np.roll(inside, -1, 0)
+        inside &= np.roll(inside, 1, 1) & np.roll(inside, -1, 1)
+    return inside
+
+
+@pytest.mark.parametrize("light", ["soft", "ce"])
+def test_shaded_text_on_the_core_is_one_colour_inside_each_glyph(light):
+    """Shaded ``Text``, made by its constructor and drawn on the core through
+    the scene's extraction and the snapped writer, is lit flat by the soft
+    light: one colour inside each glyph, a single contour (L, S) or several
+    (B, 8), whichever way each winds, however near the light. CE's light runs
+    a gradient across them.
+    """
+    text = Text("LSB8", font_size=160, color=BLUE).set_shade_in_3d(True)
+    camera_settings = {"pixel_width": 1280, "pixel_height": 720, "core_light": light}
+    flat = []
+    for glyph in text:
+        with tempconfig(camera_settings):
+            camera = ThreeDCamera()
+            camera.set_phi(60 * DEGREES)
+            camera.set_theta(-60 * DEGREES)
+            # A light near the text, so a glyph lit at its corners runs a
+            # gradient the eye sees.
+            camera.light_source.move_to(np.array([-3.0, -1.0, 1.5]))
+            painter = CorePainter()
+            frame = painter.paint(camera, [("moving", [glyph])], roots=[glyph])
+        inside = _interior(frame)
+        assert inside.sum() > 500, inside.sum()
+        rgb = frame[inside][:, :3].astype(int)
+        flat.append(int((rgb.max(0) - rgb.min(0)).max()) <= 1)
+    assert all(flat) == (light == "soft"), flat
