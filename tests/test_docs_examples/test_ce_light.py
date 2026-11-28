@@ -12,7 +12,10 @@ moved since then. The frames are the same bytes on every machine. A few
 examples' deltas are not: they carry values the engine computes in floating
 point whose last bits depend on the processor, and 07b24b12 hands the core
 different bytes for them on different runners. Their deltas are recorded as
-``null`` and not compared.
+``null`` and not compared. Where runs of like leaves reach the core as
+instances records (:mod:`~arachne.frame_ir.instancing`, which that revision
+did not have), its frames are still compared as drawn, and its deltas as the
+stream hands them on unbatched.
 """
 
 from __future__ import annotations
@@ -49,25 +52,43 @@ def test_a_3d_example_lit_by_ce_is_handed_and_draws_what_it_did(
         return made
 
     monkeypatch.setattr(docs, "_config_test", lit)
-    sent = hashlib.sha256()
-    drawn = hashlib.sha256()
-    frames = 0
     draw = CorePainter.draw
 
-    def digested(self, delta, **kwargs):
-        nonlocal frames
-        frame = draw(self, delta, **kwargs)
-        made = self.last.to_core().to_bytes()
-        sent.update(len(made).to_bytes(8, "little"))
-        sent.update(made)
-        drawn.update(frame.tobytes())
-        frames += 1
-        return frame
+    def run(instancing: bool) -> tuple[dict, bool]:
+        sent = hashlib.sha256()
+        drawn = hashlib.sha256()
+        frames = 0
+        batched = False
 
-    monkeypatch.setattr(CorePainter, "draw", digested)
-    docs.render(example, tmp_path, draw_path="core")
-    assert frames, f"{example.name}: the core drew no frame"
-    entry = {"frames": frames, "deltas": sent.hexdigest(), "pixels": drawn.hexdigest()}
+        def digested(self, delta, **kwargs):
+            nonlocal frames, batched
+            frame = draw(self, delta, **kwargs)
+            made = self.last.to_core().to_bytes()
+            sent.update(len(made).to_bytes(8, "little"))
+            sent.update(made)
+            drawn.update(frame.tobytes())
+            frames += 1
+            batched |= any(r.kind == "instances" for _, r in self.last.set)
+            return frame
+
+        monkeypatch.setattr(CorePainter, "draw", digested)
+        monkeypatch.setattr(CorePainter, "instancing", instancing)
+        out = tmp_path / ("batched" if instancing else "unbatched")
+        out.mkdir()
+        docs.render(example, out, draw_path="core")
+        return {
+            "frames": frames,
+            "deltas": sent.hexdigest(),
+            "pixels": drawn.hexdigest(),
+        }, batched
+
+    entry, batched = run(instancing=True)
+    assert entry["frames"], f"{example.name}: the core drew no frame"
+    if batched:
+        # Runs of like leaves reached the core as instances records, which the
+        # revision recorded had not: the frames are still its own, and the
+        # stream as made, handed on unbatched, is still the stream it was.
+        entry["deltas"] = run(instancing=False)[0]["deltas"]
     recorded = json.loads(DIGESTS.read_text())[example.name]
     if recorded["deltas"] is None:
         entry["deltas"] = None
