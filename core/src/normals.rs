@@ -20,6 +20,8 @@
 //! together. A face outside the grid's layout (another number of points, indices outside the grid)
 //! takes its own normal at all four corners: flat.
 
+use std::collections::{BTreeMap, HashMap};
+
 use crate::xf::FaceGroup;
 
 type V3 = [f64; 3];
@@ -113,11 +115,24 @@ impl Sets {
     }
 }
 
+/// A face's corners where it lies in its group's grid: CE's layout for a uv face (16 points,
+/// [`face_corners`]) at indices inside the grid. The one rule for which faces are smooth: such a
+/// face is lit by its four corner normals across it; any other is flat, one share by its own
+/// normal.
+pub fn grid_corners(points: &[V3], uv: [u32; 2], grid: [u32; 2]) -> Option<[V3; 4]> {
+    if uv[0] < grid[0] && uv[1] < grid[1] {
+        face_corners(points)
+    } else {
+        None
+    }
+}
+
 /// The normals the soft light lights each face of a face group by at its four corners, in face
 /// order, four per face (corner `k` at the face's point `4k`), from `world`, the face group's
 /// points placed in the world: smooth across the grid, welded at a closed seam and joined at a
 /// pole (the module's rules). The zero vector where the faces meeting at a corner cancel and the
-/// face has no direction of its own.
+/// face has no direction of its own. Only the grid vertices the faces name are held, so the cost
+/// follows the faces, however large the grid it states.
 pub fn corner_normals(world: &[V3], faces: &FaceGroup) -> Vec<V3> {
     let n = faces.uv.len();
     if n == 0 {
@@ -125,100 +140,97 @@ pub fn corner_normals(world: &[V3], faces: &FaceGroup) -> Vec<V3> {
     }
     let runs: Vec<&[V3]> = (0..n).map(|i| &world[faces.run(world.len(), i)]).collect();
     let areas: Vec<V3> = runs.iter().map(|p| area_vector(p)).collect();
-    let [nu, nv] = faces.grid.map(|g| g as usize);
-    let columns = nu + 1;
-    let vertex = |i: usize, j: usize| j * columns + i;
-    // Each face in the grid's layout: its corners and the grid vertices they name.
+    let [nu, nv] = faces.grid;
+    // The grid vertices the faces name, each once, in the order the faces first name them, and
+    // each one's position: its first face's corner there.
+    let mut index: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut names: Vec<(u32, u32)> = Vec::new();
+    let mut at: Vec<V3> = Vec::new();
+    // Each face in the grid: its corners and the grid vertices they name.
     let gridded: Vec<Option<([V3; 4], [usize; 4])>> = (0..n)
         .map(|f| {
-            let [i, j] = faces.uv[f].map(|v| v as usize);
-            let corners = face_corners(runs[f])?;
-            (i < nu && j < nv).then(|| {
-                (
-                    corners,
-                    [
-                        vertex(i, j),
-                        vertex(i + 1, j),
-                        vertex(i + 1, j + 1),
-                        vertex(i, j + 1),
-                    ],
-                )
-            })
+            let corners = grid_corners(runs[f], faces.uv[f], faces.grid)?;
+            let [i, j] = faces.uv[f];
+            let named = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
+            let ids = std::array::from_fn(|k| {
+                *index.entry(named[k]).or_insert_with(|| {
+                    names.push(named[k]);
+                    at.push(corners[k]);
+                    names.len() - 1
+                })
+            });
+            Some((corners, ids))
         })
         .collect();
     let tol = WELD * extent(world);
-    // Each grid vertex's position: its first face's corner there.
-    let mut at: Vec<Option<V3>> = vec![None; columns * (nv + 1)];
-    for (corners, ids) in gridded.iter().flatten() {
-        for k in 0..4 {
-            at[ids[k]].get_or_insert(corners[k]);
-        }
-    }
     let mut sets = Sets((0..at.len()).collect());
     // The first and last columns (rows) weld where every pair of their corners present lies within
     // the tolerance, and at least one pair is present.
     let weld = |sets: &mut Sets, pairs: Vec<(usize, usize)>| {
-        let present: Vec<(usize, usize, V3, V3)> = pairs
-            .into_iter()
-            .filter_map(|(a, b)| Some((a, b, at[a]?, at[b]?)))
-            .collect();
-        if !present.is_empty() && present.iter().all(|(_, _, p, q)| near(*p, *q, tol)) {
-            for (a, b, _, _) in present {
+        if !pairs.is_empty() && pairs.iter().all(|&(a, b)| near(at[a], at[b], tol)) {
+            for (a, b) in pairs {
                 sets.join(a, b);
             }
         }
     };
+    // Each vertex of the first column (row) and its partner in the last, where both are named.
+    let (mut columns_pairs, mut rows_pairs) = (Vec::new(), Vec::new());
+    for (a, &(i, j)) in names.iter().enumerate() {
+        if i == 0
+            && let Some(&b) = index.get(&(nu, j))
+        {
+            columns_pairs.push((a, b));
+        }
+        if j == 0
+            && let Some(&b) = index.get(&(i, nv))
+        {
+            rows_pairs.push((a, b));
+        }
+    }
     if nu > 0 {
-        weld(
-            &mut sets,
-            (0..=nv).map(|j| (vertex(0, j), vertex(nu, j))).collect(),
-        );
+        weld(&mut sets, columns_pairs);
     }
     if nv > 0 {
-        weld(
-            &mut sets,
-            (0..=nu).map(|i| (vertex(i, 0), vertex(i, nv))).collect(),
-        );
+        weld(&mut sets, rows_pairs);
     }
     // A grid line whose corners present all lie within the tolerance of one another is a pole.
-    let pole = |sets: &mut Sets, line: Vec<usize>| {
-        let present: Vec<(usize, V3)> =
-            line.into_iter().filter_map(|v| Some((v, at[v]?))).collect();
-        if present.len() < 2 {
-            return;
+    let mut rows: BTreeMap<u32, Vec<(u32, usize)>> = BTreeMap::new();
+    let mut columns: BTreeMap<u32, Vec<(u32, usize)>> = BTreeMap::new();
+    for (v, &(i, j)) in names.iter().enumerate() {
+        rows.entry(j).or_default().push((i, v));
+        columns.entry(i).or_default().push((j, v));
+    }
+    for mut line in rows.into_values().chain(columns.into_values()) {
+        if line.len() < 2 {
+            continue;
         }
+        line.sort_unstable();
         let spread_ok = (0..3).all(|k| {
-            let (lo, hi) = present
+            let (lo, hi) = line
                 .iter()
-                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (_, p)| {
-                    (lo.min(p[k]), hi.max(p[k]))
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &(_, v)| {
+                    (lo.min(at[v][k]), hi.max(at[v][k]))
                 });
             hi - lo <= tol
         });
         if spread_ok {
-            for w in present.windows(2) {
-                sets.join(w[0].0, w[1].0);
+            for w in line.windows(2) {
+                sets.join(w[0].1, w[1].1);
             }
         }
-    };
-    for j in 0..=nv {
-        pole(&mut sets, (0..=nu).map(|i| vertex(i, j)).collect());
-    }
-    for i in 0..=nu {
-        pole(&mut sets, (0..=nv).map(|j| vertex(i, j)).collect());
     }
     // Which set each face corner joins, where it lies on its vertex.
     let joined: Vec<[Option<usize>; 4]> = gridded
         .iter()
         .map(|g| match g {
             Some((corners, ids)) => std::array::from_fn(|k| {
-                let first = at[ids[k]].expect("a corner placed its vertex");
-                near(corners[k], first, tol).then(|| sets.root(ids[k]))
+                near(corners[k], at[ids[k]], tol).then(|| sets.root(ids[k]))
             }),
             None => [None; 4],
         })
         .collect();
-    // Each set's sum of the area vectors of the faces meeting there, each face once.
+    // Each set's sum of the area vectors of the faces meeting there, each face once, in face
+    // order.
     let mut sums: Vec<V3> = vec![[0.0; 3]; at.len()];
     for (f, roots) in joined.iter().enumerate() {
         for k in 0..4 {
