@@ -639,11 +639,15 @@ def test_a_prototype_equal_to_an_ordinary_shape_leaves_the_ordinary_on_the_grid(
     painter = CorePainter(instancing=True)
     held = {"shapes": set(), "slots": set()}
     for has_family, has_twin in frames:
+        held_keys = set(painter.state.shapes)
         painter.draw(
             _frame(*parts, has_family=has_family, has_twin=has_twin, held=held)
         )
         state = painter.state
         grid = painter.canonical.grid
+        # What the snap handed the core: no key uploaded twice.
+        uploads = [shape.key for shape in painter.last.upload]
+        assert len(uploads) == len(set(uploads)), uploads
         used = {k for r in state.records.values() for k in r.keys}
         assert set(state.shapes) | set(state.paints) == used
         if has_twin:
@@ -654,3 +658,6 @@ def test_a_prototype_equal_to_an_ordinary_shape_leaves_the_ordinary_on_the_grid(
             (run,) = [r for r in state.records.values() if r.kind == "instances"]
             if has_twin:
                 assert state.records[parts[3][0]].fields["shape"] == run.fields["shape"]
+                if run.fields["shape"] not in held_keys:
+                    # Both reach the core in this frame: the key, uploaded once.
+                    assert uploads.count(run.fields["shape"]) == 1
