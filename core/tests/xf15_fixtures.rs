@@ -661,7 +661,9 @@ fn read(bytes: &[u8]) -> (u16, Vec<Json>) {
         }
         let seq = u64::from_le_bytes(item[20..28].try_into().unwrap()) as i64;
         let refusal = |why: Json| Json::obj(vec![("refused", why), ("at_seq", Json::Num(seq))]);
-        let outcome = match wire::decode_delta(item) {
+        // As XF 1.5's reader reads it: the contract these files state (a later minor's sections
+        // after XF 1.5's, as `06-newer-minor`'s bytes stand, are skipped).
+        let outcome = match wire::decode_delta_as(item, 5) {
             Err(e) => Err(decode_refusal(&e)),
             Ok(d) => match s.apply(&d) {
                 Err(e) => Err(apply_refusal(&e)),
