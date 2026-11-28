@@ -410,6 +410,9 @@ class Canonical:
         #: Each path shape of the stream held, by its own key, as the scene
         #: made it.
         self._shapes: dict[bytes, Shape] = {}
+        #: The canonical prototypes held (:mod:`.affine`), handed on as they
+        #: are, by key.
+        self._passed: set[bytes] = set()
         #: Each stream shape held, by its own key: the ways of drawing it its
         #: point equality was measured for at the grid held (as
         #: :meth:`_hold`'s ``uses``).
@@ -482,12 +485,21 @@ class Canonical:
             if isinstance(key, bytes):
                 uses.setdefault(key, set()).add(_way(record))
         uploaded: set[bytes] = set()
+        # Prototypes held as they are that the stream's own shape of their
+        # key now takes: held snapped from here on, their points as handed
+        # on released where nothing snapped holds their key.
+        taken: list[bytes] = []
         for shape in delta.upload:
             if shape.kind == "image" or shape.emitted:
                 # An image, or a canonical prototype on its own grid already
                 # (:mod:`.affine`): handed on as it is.
                 found.upload.append(shape)
+                if shape.emitted:
+                    self._passed.add(shape.key)
             elif shape.kind == "path":
+                if shape.key in self._passed:
+                    self._passed.discard(shape.key)
+                    taken.append(shape.key)
                 self._shapes[shape.key] = shape
                 self._measured[shape.key] = set(uses.get(shape.key, {1}))
                 self._hold(shape.key, shape.data, found, self._measured[shape.key])
@@ -511,6 +523,7 @@ class Canonical:
                     self._measured[key] |= new
         found.upload_paints = list(delta.upload_paints)
         for key in delta.release:
+            self._passed.discard(key)
             self._measured.pop(key, None)
             if self._shapes.pop(key, None) is None:
                 found.release.append(key)
@@ -555,6 +568,9 @@ class Canonical:
         for slot in delta.remove:
             self._let_go(("slot", slot), found)
         self._settle_shapes(held, found)
+        for key in taken:
+            if key not in self._holders and key not in found.release:
+                found.release.append(key)
         found.remove = list(delta.remove)
         found.order = None if delta.order is None else list(delta.order)
         # A record set again here carries its new source itself.
