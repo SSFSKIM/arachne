@@ -34,6 +34,8 @@ from arachne.frame_ir.xf import Delta, Record
 pytest.importorskip("arachne_core")
 
 SMALL = {"pixel_width": 192, "pixel_height": 108}
+#: A record's fields XF 1.5 adds: what it was drawn from.
+_XF_1_5 = ("source", "facing_group")
 
 
 def _camera():
@@ -45,7 +47,9 @@ def _camera():
 
 def _frame() -> Delta:
     """A surface half created (its faces of different lengths: face ends)
-    beside a stroked path that turns back sharply (a join Cairo decides).
+    beside a stroked path that turns back sharply (a join Cairo decides),
+    without the records' sources: a source (XF 1.5) needs a later version
+    than either tail, and nothing drawn reads it.
     """
     surface = Surface(
         lambda u, v: np.array(
@@ -62,9 +66,14 @@ def _frame() -> Delta:
     create.interpolate(0.5)
     path = Polygon([-3, -1, 0], [1, 0.2, 0], [-3, 0.6, 0], stroke_width=6)
     with tempconfig(SMALL):
-        return FrameStream().frame(
+        delta = FrameStream().frame(
             _camera(), [("moving", [surface, path])], roots=[surface, path]
         )
+    unsourced = [
+        (slot, Record(r.kind, {k: v for k, v in r.fields.items() if k not in _XF_1_5}))
+        for slot, r in delta.set
+    ]
+    return replace(delta, set=unsourced, source=[])
 
 
 def _with_joins(delta: Delta) -> Delta:
