@@ -783,7 +783,9 @@ impl PyFrameDelta {
         record.body = body_of(kind, &fields)?;
         record.planes = fields.get::<Vec<u8>>("planes")?;
         record.normals = fields.get::<Vec<[f64; 3]>>("normals")?;
-        record.corner_normals = fields.get::<Vec<[f64; 3]>>("corner_normals")?;
+        record.corner_normals = fields
+            .get::<Vec<[f64; 3]>>("corner_normals")?
+            .filter(|n| !n.is_empty());
         record.joins = fields.get::<Vec<u8>>("joins")?;
         record.source = source_of(py, fields.or("source", Vec::new())?)?;
         record.facing_group = fields.or("facing_group", 0u32)?;

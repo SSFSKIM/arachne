@@ -196,7 +196,7 @@ fn record<'py>(py: Python<'py>, r: &Record) -> PyResult<Bound<'py, PyDict>> {
             .collect::<PyResult<Vec<_>>>()?;
         out.set_item("normals", PyTuple::new(py, rows)?)?;
     }
-    if let Some(normals) = &r.corner_normals {
+    if let Some(normals) = r.corner_normals.as_ref().filter(|n| !n.is_empty()) {
         let rows = normals
             .iter()
             .map(|n| PyTuple::new(py, n))

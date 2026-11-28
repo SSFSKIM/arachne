@@ -663,3 +663,174 @@ fn the_corner_normals_section_names_each_slot_the_delta_sets_once() {
     let err = decode_delta(&twice).unwrap_err().to_string();
     assert!(err.contains("slot_named_twice"), "{err}");
 }
+
+/// CE's `Cone` (a 45° slant, u from the apex, v around), its apex at `z = 1`.
+fn cone(nu: usize, nv: usize) -> (Vec<V3>, Vec<[u32; 2]>) {
+    let slant = 2.0f64.sqrt();
+    uv_surface(nu, nv, (0.0, slant), (0.0, TAU), |u, v| {
+        let r = u / slant;
+        [r * libm::cos(v), r * libm::sin(v), 1.0 - u / slant]
+    })
+}
+
+/// At a vertex faces share, every face lights the shared normal turned the same way: the way the
+/// vertex itself faces the eye, not the way each face does. A cone seen from a little below its
+/// apex, the light above it, faces the eye on its near side and away from it on its far side; its
+/// apex still takes one share from every face around it, so no star shows there.
+#[test]
+fn a_shared_vertex_is_lit_alike_by_every_face_seen_obliquely() {
+    let (nu, nv) = (6, 20);
+    let (points, uv) = cone(nu, nv);
+    let n = corner_normals(&points, &faces(uv, [nu as u32, nv as u32], Key([0; 16])));
+    let (light, eye) = ([0.0, 0.0, 10.0], [8.0, 0.0, 0.8]);
+    let share = |f: usize, k: usize| {
+        let p = &points[16 * f..16 * f + 16];
+        let corners = [p[0], p[4], p[8], p[12]];
+        let normals = [at(&n, f, 0), at(&n, f, 1), at(&n, f, 2), at(&n, f, 3)];
+        face_corner_shares(&SOFT_DIFFUSE, corners, normals, light, eye)[k]
+    };
+    let apex = share(face(0, 0, nv), 0);
+    for j in 0..nv {
+        for k in [0, 3] {
+            let s = share(face(0, j, nv), k);
+            assert!(
+                (s - apex).abs() < 1e-12,
+                "face {j} corner {k}: {s} against {apex}"
+            );
+        }
+    }
+    // Every vertex the faces share: each face's corner there reads one share.
+    for i in 1..nu {
+        for j in 0..nv {
+            let (left, right) = (share(face(i - 1, j, nv), 1), share(face(i, j, nv), 0));
+            assert!((left - right).abs() < 1e-12, "vertex ({i}, {j})");
+        }
+    }
+}
+
+/// What a face group's normals cost follows the faces it holds, not the grid's stated size: a
+/// patch of four faces far inside a grid of nearly `u32::MAX` a side has the normals it has on a
+/// grid of its own size.
+#[test]
+fn a_sparse_grid_of_vast_size_costs_its_faces_alone() {
+    let (points, uv) = uv_surface(2, 2, (0.0, 1.0), (0.0, 1.0), |u, v| [u, v, 0.3 * u * v]);
+    let own = corner_normals(&points, &faces(uv.clone(), [2, 2], Key([0; 16])));
+    let far: Vec<[u32; 2]> = uv
+        .iter()
+        .map(|[i, j]| [i + 1_000_000, j + 3_000_000])
+        .collect();
+    let vast = corner_normals(
+        &points,
+        &faces(far, [u32::MAX - 1, u32::MAX - 1], Key([0; 16])),
+    );
+    assert_eq!(vast, own);
+    // The stream draws it, at the stream's own cost too.
+    let (w, h) = (96, 54);
+    let mut d = one_face_group(points, uv.clone(), [2, 2], [-7.0, -9.0, 10.0]);
+    let small = {
+        let mut s = Stream::new();
+        s.apply(&d).unwrap();
+        pixels(&s, w, h)
+    };
+    let Body::FaceGroup(group) = &mut d.set[0].body else {
+        unreachable!()
+    };
+    group.uv = uv
+        .iter()
+        .map(|[i, j]| [i + 1_000_000, j + 3_000_000])
+        .collect();
+    group.grid = [u32::MAX - 1, u32::MAX - 1];
+    let mut s = Stream::new();
+    s.apply(&d).unwrap();
+    assert_eq!(pixels(&s, w, h), small);
+}
+
+/// A face group of `points` (one face per 16), each face red, under the soft light from `light`.
+fn one_face_group(points: Vec<V3>, uv: Vec<[u32; 2]>, grid: [u32; 2], light: V3) -> Delta {
+    let count = uv.len();
+    let shape = Shape::new(ShapeData::Path { points });
+    let fills = Stops::new(vec![[0.9, 0.3, 0.2, 1.0]; count]);
+    let mut r = Record::new(RecordKind::FaceGroup, 1, 101);
+    r.geometry.shape_a = Some(shape.key());
+    r.depth.space = Space::World;
+    r.depth.shade_in_3d = true;
+    r.body = Body::FaceGroup(faces(uv, grid, fills.key()));
+    let mut view = soft_view();
+    let Camera::ThreeD(camera) = &mut view.camera else {
+        unreachable!()
+    };
+    camera.light_source = light;
+    let mut d = Delta::new(Time { num: 0, den: 1 }, 0);
+    d.view = Some(view);
+    d.upload = vec![shape];
+    d.upload_paints = vec![fills];
+    d.set = vec![r];
+    d.order = Some(
+        (0..count as u32)
+            .map(|part| OrderEntry {
+                layer: Layer::Moving,
+                slot: 1,
+                part,
+            })
+            .collect(),
+    );
+    d
+}
+
+/// The colours of the pixels a frame covers whole.
+fn opaque_colours(s: &Stream, width: u32, height: u32) -> Vec<[u8; 4]> {
+    let mut found: Vec<[u8; 4]> = pixels(s, width, height)
+        .into_iter()
+        .filter(|p| p[3] == 255)
+        .collect();
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// A face outside its group's grid is flat: one share over it, however near the light, as the
+/// normals' rule makes it (its own normal at its four corners). The same face in the grid takes
+/// the light's run across it.
+#[test]
+fn a_face_outside_the_grid_is_lit_flat_by_a_light_off_its_centre() {
+    let (points, uv) = uv_surface(1, 1, (-1.5, 1.5), (-1.5, 1.5), |u, v| [u, v, 0.0]);
+    let light = [2.5, 0.0, 1.0];
+    let (w, h) = (192, 108);
+    let outside = one_face_group(points.clone(), vec![[5, 5]], [2, 2], light);
+    let mut s = Stream::new();
+    s.apply(&outside).unwrap();
+    let flat = opaque_colours(&s, w, h);
+    assert_eq!(flat.len(), 1, "{} colours over the face", flat.len());
+    let inside = one_face_group(points, uv, [1, 1], light);
+    let mut s = Stream::new();
+    s.apply(&inside).unwrap();
+    assert!(
+        opaque_colours(&s, w, h).len() > 10,
+        "the light runs across a face in the grid"
+    );
+}
+
+/// The writer's version and its section read the same rows: a slot's last record, its normals not
+/// empty. Normals on a record the delta sets again without them, and an empty list, carry nothing
+/// XF 1.6 holds; an empty list is the field omitted everywhere.
+#[test]
+fn only_a_slots_last_record_with_normals_makes_a_delta_xf_1_6() {
+    let d = sphere_delta(soft_view());
+    let plain = encode_delta(&d);
+    // Set twice, the normals on the first record alone.
+    let mut twice = d.clone();
+    let mut first = twice.set[0].clone();
+    first.corner_normals = Some(vec![[0.0, 0.0, 1.0]; 4 * 32]);
+    twice.set.insert(0, first);
+    let back = decode_delta(&encode_delta(&twice)).unwrap();
+    assert_eq!(back.version, decode_delta(&plain).unwrap().version);
+    assert!(back.set.iter().all(|r| r.corner_normals.is_none()));
+    // An empty list: the bytes of none, applied and drawn as none.
+    let mut empty = d.clone();
+    empty.set[0].corner_normals = Some(Vec::new());
+    assert_eq!(encode_delta(&empty), plain);
+    let (mut s, mut t) = (Stream::new(), Stream::new());
+    s.apply(&d).unwrap();
+    t.apply(&empty).expect("an empty list is no list");
+    assert_eq!(pixels(&t, 192, 108), pixels(&s, 192, 108));
+}

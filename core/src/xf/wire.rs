@@ -524,21 +524,28 @@ pub fn encode_delta(d: &Delta) -> Vec<u8> {
 
 /// Whether a record the delta sets carries XF 1.6's corner normals.
 fn carries_corner_normals(d: &Delta) -> bool {
-    d.set.iter().any(|r| r.corner_normals.is_some())
+    !corner_normal_rows(d).is_empty()
+}
+
+/// The rows XF 1.6's section holds, in the order the delta sets them: each slot's last record, where
+/// it carries corner normals (an empty list is none). What the writer's version and its section
+/// both read, so normals on a record the delta sets again carry nothing.
+fn corner_normal_rows(d: &Delta) -> Vec<(u32, &[[f64; 3]])> {
+    let last: HashMap<u32, usize> = d.set.iter().enumerate().map(|(i, r)| (r.slot, i)).collect();
+    d.set
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| last[&r.slot] == *i)
+        .filter_map(|(_, r)| Some((r.slot, r.corner_normals.as_deref()?)))
+        .filter(|(_, normals)| !normals.is_empty())
+        .collect()
 }
 
 /// XF 1.6's section, after XF 1.5's: a row for each record the delta sets carrying corner normals,
 /// in the order it sets them (of a slot set more than once, its last record's alone), each its
 /// slot and its normals.
 fn write_corner_normals(w: &mut W, d: &Delta) {
-    let last: HashMap<u32, usize> = d.set.iter().enumerate().map(|(i, r)| (r.slot, i)).collect();
-    let rows: Vec<(u32, &[[f64; 3]])> = d
-        .set
-        .iter()
-        .enumerate()
-        .filter(|(i, r)| last[&r.slot] == *i)
-        .filter_map(|(_, r)| Some((r.slot, r.corner_normals.as_deref()?)))
-        .collect();
+    let rows = corner_normal_rows(d);
     w.count(rows.len());
     for (slot, normals) in rows {
         w.u32(slot);
