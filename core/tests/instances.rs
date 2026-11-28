@@ -476,6 +476,82 @@ fn parts_travel_on_the_wire_and_are_checked_when_applied() {
     }
 }
 
+/// A slot set twice in one delta is its last record's (as for sources): the first record's parts
+/// and widths are not written, nor the bit that says it carries them, and the delta reads back and
+/// applies, the slot holding the last record with its own. A known kind other than `instances`
+/// carrying the members bit is refused, read or applied.
+#[test]
+fn a_slot_set_twice_carries_the_last_records_parts_and_widths() {
+    let (shaft, tip) = arrow();
+    let (shaft_paint, tip_paint) = arrow_paints();
+    let prototypes = [(shaft.clone(), shaft_paint), (tip.clone(), tip_paint)];
+    let placements = arrow_placements(3);
+    let rows: Vec<[f64; 4]> = (0..6).map(|i| colour(i, 0.0)).collect();
+    let (_, first, paints) = batch(2, &prototypes, &placements, &rows, &[2.0; 6], 300);
+    let (_, last, _) = batch(2, &prototypes, &placements, &rows, &[3.0; 6], 300);
+    let mut d = arachne_core::probes::first_delta(
+        flat_view(W, H, [0.0, 0.0, 0.0, 1.0]),
+        &[(shaft.clone(), first.clone())],
+        &[2],
+    );
+    d.set.push(last.clone());
+    d.upload.push(tip.clone());
+    d.upload_paints = paints;
+    let read = decode_delta(&encode_delta(&d)).expect("the delta reads back");
+    assert_eq!(read.set[1], last);
+    let mut overwritten = first.clone();
+    overwritten.features &= !FEATURE_MEMBERS;
+    if let Body::Instances(i) = &mut overwritten.body {
+        i.parts.clear();
+        i.widths.clear();
+    }
+    assert_eq!(read.set[0], overwritten);
+    let mut s = Stream::new();
+    s.apply(&read).expect("the delta applies");
+    // The last record's alone carries none: the delta is not XF 1.7.
+    let mut plain = last.clone();
+    plain.features &= !FEATURE_MEMBERS;
+    if let Body::Instances(i) = &mut plain.body {
+        i.parts.clear();
+        i.widths.clear();
+    }
+    d.set[1] = plain;
+    assert!(encoded_version(&d).1 < 7);
+    let read = decode_delta(&encode_delta(&d)).expect("the delta reads back");
+    assert!(read.set.iter().all(|r| r.features & FEATURE_MEMBERS == 0));
+
+    // A path record carrying the bit: refused when applied, and when read.
+    let (square, mut path) = ordinary(3, false);
+    let mut d = arachne_core::probes::first_delta(
+        flat_view(W, H, [0.0, 0.0, 0.0, 1.0]),
+        &[(square, path.clone())],
+        &[3],
+    );
+    let bytes = encode_delta(&d);
+    let plain = arachne_core::xf::wire::encode_record(&path);
+    path.features |= FEATURE_MEMBERS;
+    d.set[0] = path.clone();
+    match Stream::new().apply(&d) {
+        Err(StreamError::Invalid(why)) => assert!(why.contains("members feature bit"), "{why}"),
+        other => panic!("applied: {other:?}"),
+    }
+    // The bit set in the bytes: a record's features follow its kind.
+    let at = find(&bytes, &plain).expect("the record's bytes");
+    let mut marked = bytes.clone();
+    marked[at + 1..at + 9].copy_from_slice(&FEATURE_MEMBERS.to_le_bytes());
+    match decode_delta(&marked) {
+        Err(why) => assert!(
+            format!("{why:?}").contains("members feature bit"),
+            "{why:?}"
+        ),
+        Ok(read) => panic!("read: {:?}", read.set[0].features),
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
 /// An XF 1.5 reader (this reader at minor 5: what XF 1.6 and XF 1.7 appended skipped) reads a
 /// delta with parts and widths as one plain instances record carrying a feature bit it does not
 /// know, which its drawer refuses, and reads every other record and section as written: the
@@ -625,6 +701,80 @@ fn a_prototype_s_paint_in_a_table_of_one_stop_draws_as_the_stop() {
     let inline = mesh(Paint::One([1.0; 4]), Vec::new());
     assert!(inline == mesh(Paint::Table(key), vec![white]));
     assert!(drawn_pixels(&inline) > 300);
+}
+
+/// A prototype's paint given as a table of no stops paints nothing, as a path record's does: the
+/// members draw what they draw as records painted from that table, for the record's prototype and
+/// a part's alike; a mesh prototype filled from it draws nothing, as one without a fill.
+#[test]
+fn a_prototype_s_paint_in_a_table_of_no_stops_draws_as_a_record_s() {
+    let (shaft, tip) = arrow();
+    let (shaft_paint, tip_paint) = arrow_paints();
+    let placements = arrow_placements(4);
+    let rows: Vec<[f64; 4]> = (0..placements.len()).map(|i| colour(i, 0.3)).collect();
+    let empty = Stops::new(Vec::new());
+    let mut shaft_empty = shaft_paint;
+    shaft_empty.background_stroke = Paint::Table(empty.key());
+    shaft_empty.background_stroke_width = 14.0;
+    let mut tip_empty = tip_paint;
+    tip_empty.fill = Paint::Table(empty.key());
+    let prototypes = [(shaft, shaft_empty), (tip.clone(), tip_empty)];
+    for view in [flat_view(W, H, [0.0, 0.0, 0.0, 1.0]), looking_down()] {
+        let (shape, record, mut paints) = batch(2, &prototypes, &placements, &rows, &[], 300);
+        paints.push(empty.clone());
+        let batched = Scene {
+            view: view.clone(),
+            items: vec![(shape, record)],
+            paints,
+            parts: vec![tip.clone()],
+        }
+        .draw();
+        let mut items = members(10, &prototypes, &placements, &rows, &[]);
+        for (i, (_, r)) in items.iter_mut().enumerate() {
+            if i % 2 == 1 {
+                r.paint.fill = Paint::Table(empty.key());
+            }
+        }
+        let one_by_one = Scene {
+            view: view.clone(),
+            items,
+            paints: vec![empty.clone()],
+            parts: Vec::new(),
+        }
+        .draw();
+        assert!(batched == one_by_one, "{:?}: drawn otherwise", view.camera);
+        assert!(
+            drawn_pixels(&batched) > 200,
+            "{} pixels",
+            drawn_pixels(&batched)
+        );
+    }
+
+    let ball = common::meshes::sphere([0.0, 0.0, 0.0], 1.0, 6, 10);
+    let mesh = |fill: Paint, paints: Vec<Stops>| {
+        let block = PaintBlock {
+            fill,
+            ..PaintBlock::default()
+        };
+        let (shape, mut record, mut tables) = batch(
+            2,
+            &[(ball.clone(), block)],
+            &[placed(0.0, 0.8, -1.0, 0.0), placed(0.0, 0.8, 1.2, 0.3)],
+            &rows[..2],
+            &[],
+            300,
+        );
+        record.depth.shade_in_3d = true;
+        tables.extend(paints);
+        Scene {
+            view: looking_down(),
+            items: vec![(shape, record)],
+            paints: tables,
+            parts: Vec::new(),
+        }
+        .draw()
+    };
+    assert!(mesh(Paint::Table(empty.key()), vec![empty.clone()]) == mesh(Paint::None, Vec::new()));
 }
 
 /// A thousand coincident points of one cloud, each a 64-pixel block: the frame its last point

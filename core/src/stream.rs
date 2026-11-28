@@ -374,6 +374,14 @@ impl After<'_> {
                 "pre_projected feature bit and tail field disagree".into(),
             ));
         }
+        // The members bit is an instances record's, carrying parts or widths.
+        if (rec.features & FEATURE_MEMBERS != 0)
+            != matches!(&rec.body, Body::Instances(i) if i.carries_member_styles())
+        {
+            return Err(StreamError::Invalid(
+                "members feature bit and an instances record's member styles disagree".into(),
+            ));
+        }
         if let Some(p) = &rec.pre_projected {
             if !matches!(
                 rec.kind,
@@ -465,12 +473,6 @@ impl After<'_> {
                 }
                 self.needs_table(rec, &i.fill, n)?;
                 self.needs_table(rec, &i.stroke, n)?;
-                if (rec.features & FEATURE_MEMBERS != 0) != i.carries_member_styles() {
-                    return Err(StreamError::Invalid(
-                        "members feature bit and an instances record's member styles disagree"
-                            .into(),
-                    ));
-                }
                 if !i.widths.is_empty() {
                     if i.widths.len() != n {
                         return Err(StreamError::Invalid(format!(

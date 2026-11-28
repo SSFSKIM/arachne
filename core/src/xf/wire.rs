@@ -492,7 +492,24 @@ pub fn encode_delta(d: &Delta) -> Vec<u8> {
         w.count(d.release.len());
         d.release.iter().for_each(|k| w.key(k));
         w.count(d.set.len());
-        d.set.iter().for_each(|r| w.item(&encode_record(r)));
+        let last: HashMap<u32, usize> =
+            d.set.iter().enumerate().map(|(i, r)| (r.slot, i)).collect();
+        for (k, r) in d.set.iter().enumerate() {
+            match &r.body {
+                // A slot set twice is its last record's: an earlier one's parts and widths are
+                // not written ([`member_rows`]), nor the bit that says it carries them.
+                Body::Instances(i) if last[&r.slot] != k && i.carries_member_styles() => {
+                    let mut plain = r.clone();
+                    plain.features &= !FEATURE_MEMBERS;
+                    if let Body::Instances(i) = &mut plain.body {
+                        i.parts.clear();
+                        i.widths.clear();
+                    }
+                    w.item(&encode_record(&plain));
+                }
+                _ => w.item(&encode_record(r)),
+            }
+        }
         w.count(d.remove.len());
         d.remove.iter().for_each(|s| w.u32(*s));
         w.bool(d.order.is_some());
@@ -1234,11 +1251,12 @@ pub fn decode_delta_as(bytes: &[u8], minor: u16) -> Result<Delta> {
         if r.at < r.b.len() {
             read_members(&mut r, &mut d)?;
         }
-        if let Some(rec) = d.set.iter().find(|rec| match &rec.body {
-            Body::Instances(i) => {
-                (rec.features & FEATURE_MEMBERS != 0) != i.carries_member_styles()
-            }
-            _ => false,
+        // The bit is an instances record's, carrying parts or widths; a kind this reader does
+        // not know is kept as it came.
+        if let Some(rec) = d.set.iter().find(|rec| {
+            !matches!(rec.kind, RecordKind::Unknown(_))
+                && (rec.features & FEATURE_MEMBERS != 0)
+                    != matches!(&rec.body, Body::Instances(i) if i.carries_member_styles())
         }) {
             return Err(XfError::Invalid(format!(
                 "slot {}: members feature bit and an instances record's member styles disagree",

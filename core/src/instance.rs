@@ -137,33 +137,45 @@ pub fn path_members<'a, 't>(
     let period = body.period();
     debug_assert_eq!(prototypes.len(), period, "one prototype's points per part");
     // Each prototype's paint block, its paints read through `table` as a path record's are: a
-    // table of one stop is that stop (drawing refused a prototype's gradient).
-    let blocks: Vec<(&PaintBlock, [Option<[f64; 4]>; 3])> = (0..period)
+    // table of one stop is that stop, one of none paints nothing (drawing refused a prototype's
+    // gradient).
+    type Rows = Option<Vec<[f64; 4]>>;
+    let blocks: Vec<(&PaintBlock, [Rows; 3])> = (0..period)
         .map(|j| {
             let p = if j == 0 {
                 &record.paint
             } else {
                 &body.parts[j - 1].paint
             };
-            let stop = |paint: &Paint| rows(paint, table).map(|r| r[0]);
+            let read = |paint: &Paint| rows(paint, table);
             (
                 p,
-                [stop(&p.fill), stop(&p.stroke), stop(&p.background_stroke)],
+                [read(&p.fill), read(&p.stroke), read(&p.background_stroke)],
             )
         })
         .collect();
+    // A member's own row where its prototype paints, none where its prototype's paint has none.
+    let own = |paint: &Rows, table: &Stops, i: usize| {
+        paint.as_ref().map(|r| {
+            if r.is_empty() {
+                Vec::new()
+            } else {
+                vec![table.rows()[i]]
+            }
+        })
+    };
     out.reserve(body.placements.len());
     for (i, placement) in body.placements.iter().enumerate() {
         let j = i % period;
-        let (p, [fills, strokes, background]) = blocks[j];
+        let (p, [fills, strokes, background]) = &blocks[j];
         out.push(PathDraw {
             record,
             points: Cow::Borrowed(prototypes[j]),
             place: compose(placement, &record.geometry.place_a),
             places: [*placement, record.geometry.place_a],
-            fill: fills.map(|_| vec![fill.rows()[i]]),
-            stroke: strokes.map(|_| vec![stroke.rows()[i]]),
-            background_stroke: background.map(|c| vec![c]),
+            fill: own(fills, fill, i),
+            stroke: own(strokes, stroke, i),
+            background_stroke: background.clone(),
             ends: None,
             surface: false,
             pre_projected: false,
@@ -245,8 +257,9 @@ pub fn mesh_members<'a, 't>(
     order: u32,
     out: &mut Vec<MeshDraw<'a>>,
 ) {
-    // Filled where the prototype fills, its paint read through `table` (a table of one stop).
-    if rows(&record.paint.fill, table).is_none() {
+    // Filled where the prototype fills, its paint read through `table` (a table of one stop; one
+    // of none fills nothing).
+    if rows(&record.paint.fill, table).is_none_or(|r| r.is_empty()) {
         return;
     }
     let per = triangles.len() as u32;
