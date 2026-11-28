@@ -504,8 +504,10 @@ impl FaceShares {
 }
 
 /// The share of light at each of a face's four corners under the soft light: corner `k` at
-/// `corners[k]` (in the world) facing `normals[k]`, the face's normals turned together toward
-/// `eye` by their sum (so a face is lit on the side the eye sees as one piece).
+/// `corners[k]` (in the world) facing `normals[k]`, turned toward `eye` by the corner's own normal
+/// and place. A vertex the face shares with its neighbours (one normal, one place) is turned the
+/// same way from every face, so the faces around it read one share there: at a cone's apex seen
+/// from below, its near faces and its far ones alike.
 pub fn face_corner_shares(
     model: &SoftDiffuse,
     corners: [V3; 4],
@@ -513,19 +515,8 @@ pub fn face_corner_shares(
     light: V3,
     eye: V3,
 ) -> [f64; 4] {
-    let facing = normals
-        .iter()
-        .fold([0.0; 3], |s, n| [s[0] + n[0], s[1] + n[1], s[2] + n[2]]);
-    let centre = std::array::from_fn(|k| {
-        (corners[0][k] + corners[1][k] + corners[2][k] + corners[3][k]) / 4.0
-    });
-    let flip = dot(facing, sub(eye, centre)) < 0.0;
     std::array::from_fn(|k| {
-        let n = if flip {
-            scale(normals[k], -1.0)
-        } else {
-            normals[k]
-        };
+        let n = toward(normals[k], sub(eye, corners[k]));
         model.share_at(corners[k], n, light)
     })
 }

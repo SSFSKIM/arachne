@@ -1930,6 +1930,7 @@ impl<'v> Lowering<'v> {
             .record
             .corner_normals
             .as_deref()
+            .filter(|n| !n.is_empty())
             .or_else(|| {
                 self.corner_normals
                     .get(&draw.record.slot)
@@ -1940,10 +1941,16 @@ impl<'v> Lowering<'v> {
             Some(n) => [n[0], n[1], n[2], n[3]],
             None => [crate::shade::flat_normal(world).unwrap_or([0.0; 3]); 4],
         };
-        match (
-            crate::normals::face_corners(world),
-            crate::normals::face_corners(shown),
-        ) {
+        // Smooth across the face where it lies in its group's grid, by the rule its normals were
+        // assembled by; flat otherwise.
+        let in_grid = match &draw.record.body {
+            crate::xf::Body::FaceGroup(group) => group
+                .uv
+                .get(draw.which)
+                .and_then(|uv| crate::normals::grid_corners(world, *uv, group.grid)),
+            _ => None,
+        };
+        match (in_grid, crate::normals::face_corners(shown)) {
             (Some(corners), Some(placed)) => {
                 let shares =
                     crate::shade::face_corner_shares(&model, corners, normals, source, eye);

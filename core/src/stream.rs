@@ -468,7 +468,8 @@ impl After<'_> {
             }
             Body::None | Body::Image(_) | Body::Opaque(_) => {}
         }
-        if let Some(normals) = &rec.corner_normals {
+        // An empty list is the field omitted.
+        if let Some(normals) = rec.corner_normals.as_ref().filter(|n| !n.is_empty()) {
             let faces = match &rec.body {
                 Body::FaceGroup(f) => f.uv.len(),
                 _ => {
@@ -1197,7 +1198,7 @@ impl Stream {
             let mut found = HashSet::new();
             for e in self.order.iter().filter(|e| drawn(e)) {
                 let record = &self.records[&e.slot];
-                if record.corner_normals.is_none()
+                if record.corner_normals.as_ref().is_none_or(Vec::is_empty)
                     && found.insert(e.slot)
                     && let Some(normals) = self.found_corner_normals(record)
                 {
