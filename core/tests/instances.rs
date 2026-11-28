@@ -348,7 +348,8 @@ fn a_foreign_record_splits_a_run_into_two_batches_drawing_as_its_members() {
 }
 
 /// Shaded spheres as instances of one mesh, translucent ones among them, around an ordinary
-/// sphere: the bytes the members draw as mesh records, under each light model.
+/// sphere: the bytes the members draw as mesh records, under each light model, each fill given
+/// inline or as a table of one stop alike.
 #[test]
 fn shaded_mesh_instances_draw_what_their_members_draw_under_each_light() {
     let sphere = common::meshes::sphere([0.0; 3], 0.6, 6, 10);
@@ -361,6 +362,7 @@ fn shaded_mesh_instances_draw_what_their_members_draw_under_each_light() {
         })
         .collect();
     let rows: Vec<[f64; 4]> = (0..9).map(|i| colour(i, 2.0)).collect();
+    let white = Stops::new(vec![[1.0; 4]]);
     let fill = PaintBlock {
         fill: Paint::One([1.0; 4]),
         ..PaintBlock::default()
@@ -397,7 +399,7 @@ fn shaded_mesh_instances_draw_what_their_members_draw_under_each_light() {
             items.push((sphere.clone(), m));
         }
         let one_by_one = Scene {
-            view,
+            view: view.clone(),
             items,
             paints: Vec::new(),
             parts: Vec::new(),
@@ -406,6 +408,52 @@ fn shaded_mesh_instances_draw_what_their_members_draw_under_each_light() {
         assert!(batched == one_by_one, "{light:?}");
         let n = drawn_pixels(&batched);
         assert!(n > 600, "{n} pixels drawn");
+
+        // Each fill given as a table of one stop, the prototype's and every member record's: the
+        // same bytes.
+        let (s, mut r, mut paints) = batch(
+            2,
+            &[(
+                sphere.clone(),
+                PaintBlock {
+                    fill: Paint::Table(white.key()),
+                    ..PaintBlock::default()
+                },
+            )],
+            &placements,
+            &rows,
+            &[],
+            300,
+        );
+        r.depth.shade_in_3d = true;
+        paints.push(white.clone());
+        let tabled_batch = Scene {
+            view: view.clone(),
+            items: vec![centre.clone(), (s, r)],
+            paints,
+            parts: Vec::new(),
+        }
+        .draw();
+        let mut items = vec![centre.clone()];
+        let mut tables = Vec::new();
+        for (i, place) in placements.iter().enumerate() {
+            let mut m = common::meshes::mesh_record(10 + i as u32, &sphere, rows[i], Space::World);
+            let table = Stops::new(vec![rows[i]]);
+            m.paint.fill = Paint::Table(table.key());
+            tables.push(table);
+            m.geometry.place_a = *place;
+            m.depth.shade_in_3d = true;
+            items.push((sphere.clone(), m));
+        }
+        let tabled_members = Scene {
+            view: view.clone(),
+            items,
+            paints: tables,
+            parts: Vec::new(),
+        }
+        .draw();
+        assert!(tabled_batch == batched, "{light:?}: the tabled batch");
+        assert!(tabled_members == batched, "{light:?}: the tabled members");
     }
 }
 
