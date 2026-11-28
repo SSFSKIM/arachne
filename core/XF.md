@@ -56,11 +56,15 @@ draw its own prototype at its own stroke width. Its *parts* make the members rep
 record's shape and paint block and prototype `j` part `j`'s (a path shape and a paint block of its
 own), so a run of leaves that alternate shapes (an arrow's shaft and tip) is one record. Its
 *widths* give each member its own stroke width (one per placement, finite and at least 0) in place
-of its prototype's. The bit is set exactly when the record carries parts or widths; a decoder
-refuses a disagreement (`XfError`), parts on a mesh prototype, a part that is not a path, and
-placements that are not whole groups of `k`. An XF 1.5 drawer skips the fields under its
-newer-minor rule but reads the bit, and refuses the record rather than drawing every member as the
-first prototype.
+of its prototype's. A prototype's paints are read as a path record's are: a paint table of one
+stop is that stop; a gradient is refused. The bit is set exactly when the record carries parts or
+widths; a decoder refuses a disagreement (`XfError`), and applying refuses parts on a mesh
+prototype, a part that is not a path, and placements that are not whole groups of `k`. The parts
+and widths travel in the delta's members section, after XF 1.6's corner-normals section, not in
+the record's bytes: an XF 1.6 reader (or an older one) skips that section under its newer-minor
+rule and reads the record
+as a plain instances record with a bit it does not know, which its drawer refuses rather than
+drawing every member as the first prototype.
 
 XF 1.2 carries snapped geometry. A writer may snap a delta's geometry to a grid (so that a scene's
 arithmetic, which differs between machines in its last bits, reaches the drawer as the same bytes
@@ -521,14 +525,24 @@ delta     u16 major  u16 minor  i64 t_num  i64 t_den (> 0)  u64 seq
           [count (u8 layer  u32 slot  u32 part)*]?     (the order; layer 0 static, 1 moving, 2 overlay)
           source                       (XF 1.5, when a record the delta sets carries a source or a
                                         facing group, or a held record is given a new one, or when
-                                        corner normals follow: then, carrying neither, empty)
-          corner normals               (XF 1.6, when a face group the delta sets carries them;
-                                        anything after it belongs to a newer minor)
+                                        a later section follows: then, carrying neither, empty)
+          corner normals               (XF 1.6, when a face group the delta sets carries them, or
+                                        when members follow: then empty)
+          members                      (XF 1.7, when an instances record the delta sets carries
+                                        parts or widths; anything after it belongs to a newer
+                                        minor)
 source    count str*                   (class names: each once, in the order the rows first use them)
           count row*                   (one per record carrying either, in the order set; of a slot
                                         set more than once, its last record's alone; then one per
                                         held record given a new one, for a slot the delta neither
                                         sets nor removes)
+members   count (u32 slot  count part*  count f64*)   (one per instances record carrying parts or
+                                        widths, the last of its slot, in the order set: its parts,
+                                        then its members' stroke widths, an empty list not carried)
+part      key shape  paint fill  paint stroke  paint background  f64 stroke_width
+          f64 background_width  bool gradient [f64 x6]  u8 joint  u8 cap
+          bool paint_b [paint fill  paint stroke  paint background  f64 stroke_width
+          f64 background_width]  f64 mix   (a prototype's shape and paint block)
 row       u32 slot  u32 facing_group (0: none)  count path*
 path      count (u32 token  u32 class)*   (the record's owner first, then the objects containing it;
                                         class indexes the section's class names)
@@ -577,13 +591,6 @@ record    u8 kind  u64 features  u32 slot  u32 object
           joins (XF 1.4), after the planes and normals and a face group's face lists (written,
           empty, when the record carries none of them), when the record carries them:
             count u8*   (one per cubic of the record's points: bit 0 joined, bit 1 mitred)
-          parts and widths (XF 1.7, instances only, bit 2 set), after the joins (written, empty
-          when the record carries none, as the earlier lists are):
-            count (key shape  paint fill  paint stroke  paint background  f64 stroke_width
-              f64 background_width  bool gradient [f64 x6]  u8 joint  u8 cap
-              bool paint_b [paint fill  paint stroke  paint background  f64 stroke_width
-              f64 background_width]  f64 mix)*   (a part: its shape and paint block)
-            count f64*   (per placement, its stroke width; an empty list: not carried)
           (anything after the known fields belongs to a newer minor and is skipped)
 paint     u8 0 (none) | u8 1  f64 x4 | u8 2  f64 x8 | u8 3  key
 view      u32 pixel_width  u32 pixel_height  f64 frame_width  f64 frame_height

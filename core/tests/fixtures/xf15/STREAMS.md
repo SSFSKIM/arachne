@@ -21,6 +21,11 @@ sections no writer would write. Every value in `expected.json` was derived by ha
 this core's reading of the files. Where the core reads a file otherwise, that is a finding against
 the core or the text, and `expected.json` is not edited to match.
 
+They state what a reader of XF 1.5 makes of each delta, and the core's test reads them so
+(`wire::decode_delta_as(_, 5)`). Since XF 1.7 a delta stating minor 7 carries the members section
+after XF 1.6's, so `06-newer-minor`'s eight trailing bytes, read by a reader of XF 1.7, are a
+members section, which they do not make: that reader refuses the delta.
+
 ## expected.json, schema `xf15-fixtures/1`
 
 ```
