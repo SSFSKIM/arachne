@@ -1152,7 +1152,7 @@ impl Stream {
                     }),
                     _,
                 ) => {
-                    if let Some(fill) = instance::one(&record.paint.fill) {
+                    if let Some(fill) = instance::one(&record.paint.fill, table) {
                         meshes.push(MeshDraw {
                             record,
                             positions,
