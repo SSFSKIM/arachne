@@ -81,14 +81,16 @@ a stream holds. An XF 1.1 reader skips these fields under its newer-minor rule.
 
 The first corner of a closed outline whose last cubic returns to its first point with no length (a
 glyph of `Text`: each of its subpaths closes so) is lit by no turn of the outline: the point three
-back from it is the corner itself, CE's normal there is its fixed fallback (`UP`), and a flat glyph
-lit by it takes a gradient its neighbours, closed otherwise, do not. Under CE's light model the
-writer carries that normal and the drawer lights it as CE does. Under soft diffuse light the light
-reads no corner's turn on a flat path: the writer carries, for a path whose points lie in one plane,
-that plane's normal at both corners (`Stream.normals` decides them so under that view), and the
-drawer lights the path once by it, turned toward the eye, so every glyph of a flat label takes one
-colour, whatever its winding. A path on no one plane keeps its two corners' normals, decided as
-above.
+back from it is the corner itself. CE's normal there is its fixed fallback (`UP`). Under CE's light
+model it is a degenerate corner as above: the writer carries the zero vector and the drawer lights
+that corner by the face's Newell normal, while the other corner keeps the normal of the outline's
+turn there; the two need not agree, as the glyph's winding and that turn decide, so the glyphs of
+one flat label can take different colours and gradients. Under soft diffuse
+light the light reads no corner's turn on a flat path: the writer carries, for a path whose points
+lie in one plane, that plane's normal at both corners (`Stream.normals` decides them so under that
+view), and the drawer lights the path once by it, turned toward the eye, so every glyph of a flat
+label takes one colour, whatever its winding. A path on no one plane keeps its two corners'
+normals, decided as above.
 
 XF 1.6 carries a face group's `corner_normals`, the normals the soft light lights each face by at
 its four corners, four per face in face order (corner `k` at the face's point `4k`). They are smooth
@@ -451,11 +453,12 @@ shape's and table's key against its content, except for shape kinds it does not 
   encoded there. Alpha is the fill's times the group opacity. A shaded `path` or face group is lit
   by the view's light model too. Under CE's, as CE lights it: its paint's two stops at its corners,
   each lit by its normal, a linear gradient between them. Under soft diffuse light, in linear light,
-  each normal turned toward the eye: a face group's face in CE's layout by its four corner normals
-  (`corner_normals`), turned together by the sign of their sum against the eye, the share of light
-  at each corner interpolated over the face's triangles (corners 0, 1, 2 and 0, 2, 3) on the pixel
-  plane and each pixel's colour lit from its linear colour by its share and encoded; any other path
-  at its centroid, by the normals its writer decided for its two corners (one colour for a flat
+  each normal turned toward the eye: a face group's face in its grid by its four corner normals
+  (`corner_normals`), each turned by its own direction against the eye from its corner (so every
+  face around a shared vertex lights it alike), the share of light at each corner interpolated over the face's triangles (corners 0, 1, 2 and 0, 2, 3) on the pixel
+  plane and each pixel's colour lit from its linear colour by its share and encoded; a face outside
+  its grid (another number of points than CE's 16, or indices outside the grid), flat, one share at
+  its centroid by its own normal; any other path at its centroid, by the normals its writer decided for its two corners (one colour for a flat
   path), CE's two stops each lit, a linear gradient between them as under CE's model.
 - **Compositing.** Each pixel holds fragments: a depth plane, a premultiplied colour, a coverage (a
   mask over 16 sub-samples for meshes; an exact area for paths) and the draw order. The 16
