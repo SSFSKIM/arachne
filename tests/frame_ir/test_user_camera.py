@@ -22,6 +22,7 @@ from arachne.frame_ir.xf import FEATURE_PRE_PROJECTED
 
 from ..timeline.conftest import render
 from . import camera_scenes, scenes
+from .painters_kept import keep_painters
 
 pytest.importorskip("arachne_core")
 
@@ -94,8 +95,9 @@ def _pre_projected(scene: object) -> int:
     ids=lambda v: getattr(v, "__name__", None),
 )
 def test_a_changed_camera_is_drawn_from_what_it_produced(
-    scene_class, from_record, findings, kept
+    scene_class, from_record, findings, kept, monkeypatch
 ):
+    keep_painters(monkeypatch)
     before = IrCairoPainter.drawn_total
     direct, described, scene = _both(scene_class)
     _same(direct, described)
@@ -258,11 +260,14 @@ def test_a_camera_whose_code_changes_what_it_holds_as_it_draws_draws_on_cairo(
     )
 
 
-def test_a_camera_whose_draw_differs_from_its_description_draws_on_cairo(findings):
+def test_a_camera_whose_draw_differs_from_its_description_draws_on_cairo(
+    findings, monkeypatch
+):
     """State no snapshot of the camera holds (here its Cairo context's dash,
     set by its pre-display code) shows where its real draw and the picture
     drawn from XF differ: from that capture on its own draw stands, named.
     """
+    keep_painters(monkeypatch)
     direct, described, scene = _both(camera_scenes.DashedSolids)
     _same(direct, described)
     [finding] = findings

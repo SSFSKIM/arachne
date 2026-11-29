@@ -49,6 +49,7 @@ from arachne.mobject.three_d.three_dimensions import ThreeDVMobject
 from arachne.timeline.draw import static_list
 
 from ..timeline.conftest import render
+from .painters_kept import keep_painters
 
 pytest.importorskip("arachne_core")
 
@@ -177,6 +178,7 @@ def _drawn(scene_class, monkeypatch):
     """The scene drawn on the core, and each frame the painter drew it with:
     its instant, its records with the mobject each slot is, and its order.
     """
+    keep_painters(monkeypatch)
     monkeypatch.setattr(CorePainter, "keep_all", True)
     scene, _ = render(scene_class, FPS, draw_path="core", **MEDIUM)
     painter = painter_for(scene.timeline.record, "core")
@@ -407,6 +409,7 @@ def _painted(scene_class, monkeypatch, *, live):
     or recorded: its instant, its records as made with the mobject each slot
     is, and its order.
     """
+    keep_painters(monkeypatch)
     made = []
     draw = CorePainter.draw
 

@@ -589,6 +589,29 @@ class LivePainter:
         if canonical is not None:
             canonical.frame_grid = self.grid
 
+    def close(self) -> None:
+        """Draw no more: each camera's painter is closed
+        (``painter.Owner``), and the cameras, the mobjects and the pictures
+        kept from one frame to the next are let go of; its counts stay.
+        """
+        for _, painter in self._painters.values():
+            painter.close()
+        self._painters = {}
+        self._scene = None
+        self._roots = []
+        self._chain = {}
+        self._unders = {}
+        self._statics = {}
+        self._watched = {}
+        self._last = {}
+        self._static_pictures = {}
+        self._kept = {}
+        self._holding = {}
+        self._expected = {}
+        self._reset = {}
+        self._drawn_by = {}
+        self._scratches = {}
+
     def _is_scene_camera(self, camera: Any) -> bool:
         return self._scene is not None and camera is self._scene[0]
 
@@ -1706,6 +1729,9 @@ def _same_drawing(a: Record, b: Record) -> bool:
     return all(_same(a.fields[k], b.fields[k]) for k in drawn)
 
 
+#: Per scene camera: the process its live painter was made in, and the
+#: painter (:func:`live`), kept until the owner it was made under is released
+#: (``painter.Owner``).
 _LIVE: weakref.WeakKeyDictionary[Any, tuple[int, LivePainter]] = (
     weakref.WeakKeyDictionary()
 )
@@ -1731,7 +1757,7 @@ def live(
     families draws its faces as one face group though a capture's list
     holds its faces alone.
     """
-    from .painter import DRAW_PATHS, camera_path
+    from .painter import DRAW_PATHS, camera_path, owned
 
     if draw_path is None:
         from arachne import config
@@ -1748,10 +1774,20 @@ def live(
         # draws the picture (its real draw would only be thrown away).
         found = (pid, LivePainter(draw=path != "core", path=path))
         _LIVE[camera] = found
+        owned(camera, _let_go)
     with found[1].around(
         camera, t, play, draw_path, reset=reset, roots=roots
     ) as painter:
         yield painter
+
+
+def _let_go(camera: Any) -> None:
+    """Drop the live painter of ``camera`` in this process, closed."""
+    found = _LIVE.get(camera)
+    if found is None or found[0] != os.getpid():
+        return
+    del _LIVE[camera]
+    found[1].close()
 
 
 def keep_static_picture(camera: Any, pixels: Any) -> None:
