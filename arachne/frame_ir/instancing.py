@@ -79,24 +79,34 @@ _GATING: list[dict[str, int]] = []
 @contextlib.contextmanager
 def gating() -> Iterator[dict[str, int]]:
     """Within: how the batchings of this process met the gate
-    (:meth:`Instancing._may_batch`), in the dictionary yielded. ``open`` and
-    ``closed`` count batchings by the gate; ``view_only`` the frames that
-    moved the view alone (a moving camera's, a batching unchanged), and
+    (:meth:`Instancing._may_batch`), in the dictionary yielded.
+
+    ``open`` and ``closed`` count batchings by the gate, a view-only frame's
+    batching done again among them; ``view_only`` the input frames that moved
+    the view alone (a moving camera's, a batching unchanged),
     ``view_only_open`` those of them held or not by every leaf's joins (the
-    gate open); ``path_joins`` the leaves projected to decide their
-    joins; ``open_leaves`` and ``open_leaves_most`` the leaves, summed and at
-    most, of the frames that read the gate open (a batching or a view-only
-    frame). Scopes nest as :func:`.extract.batching`'s do. Nothing it counts
-    changes what is batched.
+    gate open), and ``view_only_rebuilt`` those of these whose view moved a
+    leaf's joins, batched again. ``open_frames`` counts the input frames that
+    read the gate open, once each (a batching's or a view-only frame's), and
+    ``open_leaves`` and ``open_leaves_most`` their leaves, summed and at
+    most. ``path_joins_calls`` counts the leaves asked for their joins
+    through a new view (:func:`.canonical.path_joins`), and ``projections``
+    those of them it projected to decide (:func:`.canonical.projects_joins`).
+
+    Scopes nest as :func:`.extract.batching`'s do. Nothing it counts changes
+    what is batched, and with no scope open nothing is counted.
     """
     found = {
         "open": 0,
         "closed": 0,
         "view_only": 0,
         "view_only_open": 0,
-        "path_joins": 0,
+        "view_only_rebuilt": 0,
+        "open_frames": 0,
         "open_leaves": 0,
         "open_leaves_most": 0,
+        "path_joins_calls": 0,
+        "projections": 0,
     }
     _GATING.append(found)
     try:
@@ -110,8 +120,15 @@ def _count_gating(name: str, by: int = 1) -> None:
         tally[name] += by
 
 
-def _count_open_leaves(leaves: int) -> None:
+def _count_open_frame(names: Sequence[Any]) -> None:
+    """Counts an input frame that read the gate open, of the leaves
+    :meth:`Instancing._may_batch` named in ``names``.
+    """
+    if not _GATING:
+        return
+    leaves = sum(name is not None for name in names)
     for tally in _GATING:
+        tally["open_frames"] += 1
         tally["open_leaves"] += leaves
         tally["open_leaves_most"] = max(tally["open_leaves_most"], leaves)
 
@@ -275,8 +292,9 @@ class Instancing:
         #: Whether a run may form in the stream the last batching read
         #: (:meth:`_may_batch`).
         self._gate = False
-        #: The leaves it read, where it found the gate open.
-        self._gate_leaves = 0
+        #: Where it found the gate open, the signature it read at each entry
+        #: (``None`` where no leaf).
+        self._gate_names: list[Any] = []
         #: Each run's record, by its members' records, period and grid.
         self._runs: dict[
             tuple[tuple[int, ...], int, float], tuple[tuple[Record, ...], Record]
@@ -319,14 +337,15 @@ class Instancing:
             and not delta.release
             and grid == self._grid
         )
+        view_only_open = held and delta.view is not None and self._gate
         if held and delta.view is not None:
             _count_gating("view_only")
-        if held and delta.view is not None and self._gate:
+        if view_only_open:
             # A view moves the join decisions of the leaves it strokes. With
             # the gate closed no run forms whatever they are, and the batching
             # done again is the one held (:meth:`_may_batch`).
             _count_gating("view_only_open")
-            _count_open_leaves(self._gate_leaves)
+            _count_open_frame(self._gate_names)
             held = self._joined == {
                 slot
                 for _, slot, part in self._in.order
@@ -340,6 +359,10 @@ class Instancing:
         # A held frame changes no record, shape or order: the gate it reads
         # is the last batching's.
         self._gate = self._may_batch()
+        if view_only_open:
+            _count_gating("view_only_rebuilt")
+        elif self._gate:
+            _count_open_frame(self._gate_names)
         records, order = self._batched(grid, self._gate)
         batched = any(record.kind == "instances" for record in records.values())
         if not batched and self._mirrors:
@@ -443,15 +466,17 @@ class Instancing:
         made (:func:`.canonical.path_joins`, through the view held), which an
         instances record cannot carry: it is then sent as it is.
         """
-        from .canonical import path_joins
+        from .canonical import path_joins, projects_joins
 
         view = self._in.view
         held = self._joins.get(id(record))
         if held is not None and held[0] is record and held[1] is view:
             return held[2]
         points = self._in.shapes[record.fields["shape"]].data
-        if view is not None:
-            _count_gating("path_joins")
+        if _GATING and view is not None:
+            _count_gating("path_joins_calls")
+            if projects_joins(record.fields, view):
+                _count_gating("projections")
         needs = view is not None and path_joins(record.fields, points, view) is not None
         self._joins[id(record)] = (record, view, needs)
         return needs
@@ -483,8 +508,6 @@ class Instancing:
         )
         joined: set[int] = set()
         _count_gating("open" if gate else "closed")
-        if gate:
-            _count_open_leaves(self._gate_leaves)
         for _, slot, part in entries:
             record = state.records[slot]
             leaf = self._reading(record) if part == 0 else None
@@ -649,7 +672,7 @@ class Instancing:
                 else:
                     repeats = exact = 0
                 if exact >= period or repeats >= (FEWEST_FACTORED_GROUPS - 1) * period:
-                    self._gate_leaves = sum(name is not None for name in names)
+                    self._gate_names = names
                     return True
         return False
 
