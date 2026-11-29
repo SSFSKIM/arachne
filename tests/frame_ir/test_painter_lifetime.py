@@ -15,13 +15,14 @@ import gc
 import sys
 import types
 import weakref
+from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from arachne import Scene, tempconfig
+from arachne import Camera, Scene, Square, tempconfig
 from arachne.session import Session
 
 from ..timeline.conftest import SMALL
@@ -38,21 +39,25 @@ def _route(draw_path: str) -> None:
         pytest.importorskip("arachne_core")
 
 
-def _rendered(scene_class: type, **settings: Any) -> weakref.ref[Scene]:
+def _settings(**settings: Any) -> dict[str, Any]:
+    return {
+        **SMALL,
+        "frame_rate": FPS,
+        "dry_run": True,
+        "disable_caching": True,
+        "progress_bar": "none",
+        **settings,
+    }
+
+
+def _rendered(
+    scene_class: type, then: Callable[[Any], object] | None = None, **settings: Any
+) -> weakref.ref[Scene]:
     """A weak reference to a scene of ``scene_class`` once rendered under
-    ``settings``, nothing else of it kept: what it raised is let go of with
-    it.
+    ``settings``, and handed to ``then`` after, nothing else of it kept:
+    what it raised is let go of with it.
     """
-    with tempconfig(
-        {
-            **SMALL,
-            "frame_rate": FPS,
-            "dry_run": True,
-            "disable_caching": True,
-            "progress_bar": "none",
-            **settings,
-        }
-    ):
+    with tempconfig(_settings(**settings)):
         scene = scene_class()
         ref = weakref.ref(scene)
         raised = None
@@ -60,6 +65,8 @@ def _rendered(scene_class: type, **settings: Any) -> weakref.ref[Scene]:
             scene.render()
         except RuntimeError as error:
             raised = str(error)
+        if then is not None:
+            then(scene)
     if scene_class is CounterRaises:
         assert raised == "the scene raises partway"
     else:
@@ -226,3 +233,88 @@ def _session_closed(scene: str, **settings: Any) -> weakref.ref[Scene]:
     finally:
         session.close()
     return ref
+
+
+@pytest.mark.parametrize(
+    "scene_class", [Counter, LiveCounter], ids=lambda c: c.__name__
+)
+@pytest.mark.parametrize("draw_path", ROUTES)
+def test_a_draw_after_its_render_lets_go_of_the_scene(draw_path, scene_class):
+    """A draw outside any render or session (the scene as its script left
+    it, drawn again once its render returned) holds its painters for that
+    draw alone.
+    """
+    _route(draw_path)
+    _let_go(
+        _rendered(
+            scene_class,
+            then=lambda scene: scene.renderer._draw_final(scene),
+            draw_path=draw_path,
+        )
+    )
+
+
+@pytest.mark.parametrize("draw_path", ["ir_cairo", "core"])
+def test_a_closed_session_made_of_a_rendered_scene_lets_go_of_it(draw_path):
+    """A session made of a scene already rendered, opened from no file,
+    owns the painters its frames are drawn with as an opened one does.
+    """
+    _route(draw_path)
+    with tempconfig(_settings(draw_path=draw_path)):
+        ref = _made_session_closed(draw_path)
+    _let_go(ref)
+
+
+def _made_session_closed(draw_path: str) -> weakref.ref[Scene]:
+    """A weak reference to a rendered scene held by a session made of it,
+    once it drew a frame and was closed.
+    """
+    scene = Counter()
+    scene.render()
+    record = scene._arachne_timeline.record
+    assert record is not None
+    session = Session(
+        scene,
+        record,
+        types.ModuleType("rendered_counter"),
+        scene._arachne_timeline,
+        draw_path=draw_path,
+    )
+    ref = weakref.ref(scene)
+    del scene, record
+    try:
+        session.frame(Fraction(1, 10))
+    finally:
+        session.close()
+    return ref
+
+
+@pytest.mark.parametrize("draw_path", ["ir_cairo", "core"])
+def test_a_closed_painter_lets_go_of_what_it_drew(draw_path):
+    """Closed, a painter's stream holds none of what it drew, though the
+    painter itself is kept, whatever registry holds it or not; what it sent
+    stays.
+    """
+    _route(draw_path)
+    painter, square = _painted_square(draw_path)
+    gc.collect()
+    assert square() is not None, "an open stream holds what it drew"
+    painter.close()
+    gc.collect()
+    assert square() is None
+    assert painter.frames == 1
+    assert painter.stream._held
+
+
+def _painted_square(draw_path: str) -> tuple[Any, weakref.ref[Square]]:
+    """A painter of ``draw_path`` that drew one frame of a square, made
+    apart from any registry, and a weak reference to the square.
+    """
+    from arachne.frame_ir.painter import painter_class
+
+    with tempconfig(SMALL):
+        camera = Camera()
+        square = Square()
+        painter = painter_class(draw_path)()
+        painter.paint(camera, [("moving", [square])], roots=[square])
+    return painter, weakref.ref(square)
