@@ -1,0 +1,53 @@
+# Draws the 3D families' fixture references (tests/three_d/fixtures) on the core, in the
+# Python gates' own environment (.github/ci-kit.yml) on a pinned runner image, and uploads
+# a whole fixtures directory (the index and every reference) as the `three-d-fixtures`
+# artifact. Run it on a `fixtures/**` branch (every known fixture), or dispatch it with
+# the names to draw; copy the artifact's index.json and references/ over
+# tests/three_d/fixtures/ and commit them. The pull request's own CI then verifies them.
+name: fixtures
+on:
+  push:
+    branches: ['fixtures/**']
+  workflow_dispatch:
+    inputs:
+      names:
+        description: 'comma list of fixture names; empty = every known fixture'
+        required: false
+        default: ''
+permissions:
+  contents: read
+jobs:
+  regenerate:
+    # The image verify compares bytes on: the runner's ImageOS is the index's `runner`.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      UV_PYTHON: "3.14"
+      # As the Python gates: hash randomization off (the tool refuses to run with it on).
+      PYTHONHASHSEED: "0"
+      # One BLAS and OpenMP thread, whatever the runner's CPU.
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Apply the CI environment
+        uses: SSFSKIM/ci-kit/setup@v1
+      - name: Install
+        run: pipx install uv==0.12.3 && uv sync --all-extras --locked
+      - name: Draw the references
+        env:
+          NAMES: ${{ inputs.names }}
+          OUT: ${{ runner.temp }}/three-d-fixtures
+        run: |
+          grep -m1 "model name" /proc/cpuinfo
+          read -r -a names <<< "${NAMES//,/ }"
+          uv run python -m tests.three_d.fixtures regenerate "${names[@]}" --out "$OUT"
+          uv run python -m tests.three_d.fixtures verify --root "$OUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: three-d-fixtures
+          path: ${{ runner.temp }}/three-d-fixtures/
+          if-no-files-found: error
