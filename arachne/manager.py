@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
@@ -183,14 +183,15 @@ class Manager(Generic[SceneT]):
         # The configuration as the first execution found it, which the scene
         # may change as it runs (and a camera is made from).
         configured = config.copy()
-        from .frame_ir.painter import Owner
+        from .frame_ir.painter import owner_entered, owning
 
         # The painters the render's frames are drawn with, of every
         # execution, are the render's: let go of once it ends, however it
-        # ends, so that nothing drawn keeps the scene.
-        painters = Owner()
+        # ends, so that nothing drawn keeps the scene. A render within a
+        # drawing that goes on after it (an execution's visits after its
+        # script ended, ``session.execute``) leaves them to that drawing.
         try:
-            with painters:
+            with nullcontext() if owner_entered() else owning():
                 while True:
                     try:
                         self.reexecutes = True
@@ -213,7 +214,6 @@ class Manager(Generic[SceneT]):
                         self._renew_scene()
                         self.scene._arachne_timeline.reexecuting(known, earlier)
         finally:
-            painters.release()
             self._undecide()
 
         if open_after_render or presentation.show_in_file_browser:
