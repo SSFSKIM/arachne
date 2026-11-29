@@ -986,7 +986,8 @@ def reported_frame(
     there; the footprint is ``whole`` when the drawable is shown at every
     pixel the report places it at and none of those lies on the frame's
     outermost rows or columns. With ``parts``, each face of a face group
-    is an entry too, named ``"<id>#<part>"``, its ``parent`` the group's id.
+    is an entry too, named ``"<id>/<part>"`` (a stable id ends in ``#<n>``,
+    so no drawable's id has this form), its ``parent`` the group's id.
 
     Raises :class:`ReportUnavailable` with its reason where the frame cannot
     be answered so.
@@ -1169,7 +1170,7 @@ def _report_map(painter: CorePainter, parts: bool) -> tuple[ObjectMap, frozenset
                     held.setdefault(owner, None)
                     names = [owner]
                     if owner in groups:
-                        names.append(f"{owner}#{leaf.part}")
+                        names.append(f"{owner}/{leaf.part}")
                     here.update(names)
                     if leaf.shown:
                         seen_here.update(names)
@@ -1184,7 +1185,7 @@ def _report_map(painter: CorePainter, parts: bool) -> tuple[ObjectMap, frozenset
     for name, source in held.items():
         entries.append((name, None, source))
         entries.extend(
-            (f"{name}#{part}", name, source)
+            (f"{name}/{part}", name, source)
             for part in sorted(set(groups.get(name, ())))
         )
     for name, parent, source in entries:
