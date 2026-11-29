@@ -1,4 +1,4 @@
-//! The soft light, the core's default light for 3D scenes: its terms (an ambient floor, a wrap
+//! The soft light, the core's other light for 3D scenes (`core_light=soft`): its terms (an ambient floor, a wrap
 //! past the terminator, linear light), the smooth normals it lights a surface's grid by (welded at
 //! a closed seam, joined at a pole, an open sheet's edges kept apart), shaded text lit flat, and
 //! the XF 1.6 field that carries the corner normals. Under CE's light nothing of it is decided or
@@ -325,7 +325,7 @@ fn tipped(points: &[V3]) -> Vec<V3> {
         .collect()
 }
 
-/// The tests' 3D view under the default soft light, over a clear background (so a pixel the
+/// The tests' 3D view in the soft light at its default parameters, over a clear background (so a pixel the
 /// drawing covers whole is opaque, and its edge is not).
 fn soft_view() -> View {
     let mut view = common::three_d_view(192, 108);

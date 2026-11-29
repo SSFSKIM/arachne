@@ -334,8 +334,10 @@ shape's and table's key against its content, except for shape kinds it does not 
   facing away from the light keeps, in 0..=1, and how far the light wraps past the terminator, at
   least 0: a surface whose normal, turned toward the eye, makes `cos` with the direction to the
   light keeps the share `ambient + (1 − ambient) · max(0, (cos + wrap) / (1 + wrap))` of its linear
-  colour, never more than all of it; the core's default, `SOFT_DIFFUSE`, is `[0.5, 1]`, which
-  Arachne writes unless told otherwise; `set_view` without a `light_model` gives CE's). A delta whose view gives soft
+  colour, never more than all of it; the core's default parameters, `SOFT_DIFFUSE`, are
+  `[0.5, 1]`, which Arachne writes for the soft light unless told others; Arachne states a light
+  model only for the soft light, CE's being its default, and `set_view` without a `light_model`
+  gives CE's). A delta whose view gives soft
   diffuse light parameters outside those ranges is refused. `mapping_centre` is the centre CE's
   cached Cairo context froze into its frame-to-pixel matrix for the pixel array this view draws
   into. `Camera.get_cairo_context` bakes `frame_center` into that matrix the first time it sees a

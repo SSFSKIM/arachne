@@ -55,9 +55,8 @@ group's faces are lit at their four corners by normals smooth across its
 surface's grid, welded at a closed seam and joined at a pole: decided by the
 core on the values as made (``Stream.corner_normals``), carried as the
 record's ``corner_normals`` (XF 1.6) and snapped to :data:`RATIO_GRID`.
-Under CE's light (``light`` ``None``) the view states none and nothing of the
-soft light is decided or written: the core is handed what it was handed
-before the soft light existed.
+Under CE's light (``light`` ``None``, the default) the view states none and
+nothing of the soft light is decided or written.
 
 Whether a path's cubics join and whether its subpaths close are decided by
 the core on the snapped points, by CE's point-equality rule (each coordinate
