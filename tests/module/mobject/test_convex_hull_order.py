@@ -121,6 +121,8 @@ DEGENERATE = {
             [-FAR, FAR + 1, 0],
         ],
     ),
+    # integer input: an int64 signed area over these offsets wraps to zero
+    "wide integer triangle": ("flat", [[0, 0, 0], [2**32, 0, 0], [0, 2**32, 0]]),
 }
 
 BUILD_DEGENERATE = f"""
@@ -163,7 +165,9 @@ def test_a_degenerate_hull_is_built_alike_whatever_the_hash_seed(
         assert build[name] == first, f"{name} differs at PYTHONHASHSEED={seed}"
 
 
-@pytest.mark.parametrize("name", ["far triangle", "far square"])
+@pytest.mark.parametrize(
+    "name", ["far triangle", "far square", "wide integer triangle"]
+)
 def test_a_flat_hull_far_from_the_origin_runs_counterclockwise(name):
     v = ConvexHull(*DEGENERATE[name][1]).get_vertices()
     assert signed_area(v[:, :2]) > 0
