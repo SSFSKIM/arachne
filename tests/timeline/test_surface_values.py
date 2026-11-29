@@ -22,10 +22,12 @@ from arachne import (
     PI,
     RED,
     RIGHT,
+    UL,
     Cone,
     Cylinder,
     Rotate,
     Sphere,
+    Square,
     Surface,
     ThreeDScene,
     Torus,
@@ -174,14 +176,18 @@ def test_the_function_is_called_once_per_point_in_order_with_the_levers_on():
 
 
 class Surfaces(ThreeDScene):
-    """Two Surfaces of equal values in two places, one of them turning."""
+    """Two Surfaces of equal values in two places, one of them turning, and
+    a mobject fixed in the frame over two plays.
+    """
 
     def construct(self):
         self.set_camera_orientation(phi=60 * DEGREES, theta=-45 * DEGREES)
         still = Surface(_wave, resolution=(6, 4)).shift(2 * LEFT)
         turning = Surface(_wave, resolution=(6, 4)).shift(2 * RIGHT)
         self.add(still, turning, Sphere(resolution=(6, 4)).scale(0.5))
+        self.add_fixed_in_frame_mobjects(Square(0.5).set_fill(RED, 1).to_corner(UL))
         self.play(Rotate(turning, PI / 3), run_time=0.6)
+        self.play(Rotate(still, -PI / 4), run_time=0.4)
         self.wait(0.2)
 
 
