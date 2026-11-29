@@ -90,6 +90,8 @@ def render(**kwargs: Any) -> ClickArgs | dict[str, Any]:
         return click_args
 
     config.digest_args(click_args)
+    # Before the scenes are looked up, which may rename the request.
+    requested = [name for name in config.scene_names if name]
     file = Path(config.input_file)
     try:
         scene_classes = scene_classes_from_file(file)
@@ -105,5 +107,7 @@ def render(**kwargs: Any) -> ClickArgs | dict[str, Any]:
         error_console.print_exception()
         sys.exit(1)
 
-    note_rendered()
+    rendered = {SceneClass.__name__ for SceneClass in scene_classes}
+    if rendered and rendered.issuperset(requested):
+        note_rendered()
     return kwargs
