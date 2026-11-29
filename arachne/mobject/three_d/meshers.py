@@ -24,8 +24,10 @@ from typing import Any
 
 import numpy as np
 
-#: How near, as a share of a grid's extent, two points are to be one point.
-_WELD = 1e-9
+#: How near two points of a grid are to be one point, in units of roundoff
+#: at the grid's largest coordinate: a seam or a pole computed as the same
+#: point differs by roundoff only, and anything farther apart is geometry.
+_WELD = 64 * float(np.finfo(np.float64).eps)
 
 
 def _finite(value: Any, name: str) -> np.ndarray:
@@ -92,9 +94,11 @@ def grid_mesh(
 
     ``closed`` says, for ``u`` and for ``v``, that the grid wraps: its last
     row in that direction repeats its first (as samples over a whole period,
-    ends included, do), and the two are welded. A row of either direction
+    ends included, do), and the two are welded; a wrapping direction takes
+    at least four rows, three of them apart. A row of either direction
     whose points are one point, a pole, is one vertex, and the triangles it
-    collapses are dropped.
+    collapses are dropped. Points are one point when they are equal up to
+    roundoff.
     """
     grid = _finite(points, "points")
     if grid.ndim != 3 or grid.shape[2] != 3 or min(grid.shape[:2]) < 2:
@@ -104,12 +108,18 @@ def grid_mesh(
         )
     nu, nv = grid.shape[:2]
     flat = grid.reshape(-1, 3)
-    near = _WELD * float(np.ptp(flat, axis=0).max())
+    near = _WELD * float(np.abs(flat).max())
     index = np.arange(nu * nv).reshape(nu, nv)
     pairs: list[tuple[np.ndarray, np.ndarray]] = []
     for axis, wraps in enumerate(closed):
         if not wraps:
             continue
+        if grid.shape[axis] < 4:
+            raise ValueError(
+                f"points closed in {'uv'[axis]} must have at least 4 rows in"
+                f" {'uv'[axis]} (the last repeating the first), not"
+                f" {grid.shape[axis]}: fewer close on nothing"
+            )
         first, last = np.take(grid, 0, axis=axis), np.take(grid, -1, axis=axis)
         if np.abs(first - last).max() > near:
             raise ValueError(
@@ -140,7 +150,8 @@ def revolve(
     ``angle`` about the line through the origin along ``axis``, in
     ``segments`` steps, counterclockwise looking down ``axis``.
 
-    A whole turn closes on itself, welding its seam; a point of the curve on
+    A whole turn closes on itself, welding its seam, and takes at least
+    three segments; a point of the curve on
     the axis is one vertex. The normal points away from the axis where the
     curve runs along it.
     """
@@ -158,9 +169,11 @@ def revolve(
     whole = bool(np.isclose(abs(turn), 2 * np.pi, rtol=0, atol=1e-12))
     if not np.isfinite(turn) or turn == 0 or (abs(turn) > 2 * np.pi and not whole):
         raise ValueError(f"angle must be nonzero and at most a whole turn, not {angle}")
-    if int(segments) != segments or segments < 1:
+    least = 3 if whole else 1
+    if int(segments) != segments or segments < least:
         raise ValueError(
-            f"segments must be a whole number of at least 1, not {segments}"
+            f"segments must be a whole number of at least {least}"
+            f"{' for a whole turn' if whole else ''}, not {segments}"
         )
     theta = np.linspace(0.0, turn, int(segments) + 1)[:, None, None]
     along = (curve @ k)[None, :, None] * k
@@ -431,7 +444,12 @@ def marching_cubes(
     then y, then z, each in the grid's order. A cell whose surface runs
     through ambiguous faces in a loop that no fan over the loop's own
     vertices closes against its neighbours adds one vertex at the loop's
-    centre, after all of those. A level set that does not reach the grid's
+    centre, after all of those, so not every vertex is on a grid edge: a
+    second field shown on the surface (a colour by value) is sampled at the
+    vertex positions, not read off the grid's edges. Where the level passes
+    exactly through a sample, the crossings of the edges that meet there are
+    one vertex, at the sample; the triangles that collapse onto it go, and
+    the rest keep their order. A level set that does not reach the grid's
     border gives a closed mesh. Triangles face towards greater values.
     """
     values = _finite(samples, "samples")
@@ -454,6 +472,7 @@ def marching_cubes(
     ids: list[np.ndarray] = []
     places: list[np.ndarray] = []
     total = 0
+    at_sample = False
     for axis in range(3):
         ahead: list[slice] = [slice(None)] * 3
         behind: list[slice] = [slice(None)] * 3
@@ -467,6 +486,7 @@ def marching_cubes(
         ids.append(number)
         at = np.argwhere(cut).astype(np.float64)
         t = ga[cut] / (ga[cut] - gb[cut])
+        at_sample = at_sample or bool(((t == 0) | (t == 1)).any())
         at[:, axis] += t
         places.append(start + at * step)
     if total == 0:
@@ -538,4 +558,37 @@ def marching_cubes(
     triangles = np.concatenate(made)
     # In the order of the cells, each cell's triangles as the table lists them.
     triangles = triangles[np.argsort(np.concatenate(made_cells), kind="stable")]
+    if at_sample:
+        return _welded(vertices, triangles)
     return vertices, triangles.astype(np.uint32)
+
+
+def _welded(
+    vertices: np.ndarray, triangles: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """The surface of marching cubes where the level passes exactly through
+    samples: the crossings on the edges that meet at such a sample are one
+    point, the sample's, and so one vertex (as is a loop's centre that falls
+    on it); the triangles that collapse are dropped, as are two that come to
+    span the same three vertices facing apart (a fold of no area).
+    """
+    _, first, inverse = np.unique(
+        vertices, axis=0, return_index=True, return_inverse=True
+    )
+    triangles = first[inverse.reshape(-1)][triangles]
+    a, b, c = triangles.T
+    triangles = triangles[(a != b) & (b != c) & (c != a)]
+    # Each triangle turned to start at its least vertex: a triangle and its
+    # reverse are then one row read forwards and one with its last two
+    # swapped.
+    shift = (np.argmin(triangles, axis=1)[:, None] + np.arange(3)) % 3
+    turned = triangles[np.arange(len(triangles))[:, None], shift].tolist()
+    open_: dict[tuple[int, ...], list[int]] = {}
+    kept = np.ones(len(triangles), dtype=bool)
+    for n, (p, q, r) in enumerate(turned):
+        partners = open_.get((p, r, q))
+        if partners:
+            kept[partners.pop()] = kept[n] = False
+        else:
+            open_.setdefault((p, q, r), []).append(n)
+    return _compact(vertices, triangles[kept])
