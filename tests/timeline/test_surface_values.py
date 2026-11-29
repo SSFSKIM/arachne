@@ -34,10 +34,12 @@ from arachne import (
     VMobject,
     tempconfig,
 )
+from arachne.camera.three_d_camera import ThreeDCamera
 from arachne.mobject.three_d.three_dimensions import _share_equal_values
 from arachne.mobject.values import FrozenColors, FrozenPoints, FrozenVector, Paint
 from arachne.timeline import origins
 from arachne.timeline.origins import ORIGINS
+from arachne.utils.hashing import get_hash_from_play_call
 
 from .conftest import render
 
@@ -326,3 +328,33 @@ def test_with_the_levers_on_a_surface_finds_its_faces_scene_line_once(
     else:
         # Each face, the Surface and the group its faces are made in.
         assert len(calls) == faces + 2
+
+
+def _segment_key(levers: bool) -> str:
+    """The Cairo segment cache's key of a play over two Surfaces."""
+    with tempconfig({"speed_levers": levers}):
+        surfaces = [
+            Surface(_wave, resolution=(4, 3)),
+            Surface(_wave, resolution=(4, 3)).shift(RIGHT),
+        ]
+        faces = surfaces[0].family_members_with_points()
+        assert (faces[0].paint is faces[2].paint) is levers
+        return get_hash_from_play_call(
+            surfaces[0],
+            ThreeDCamera(),
+            [],
+            surfaces,
+            backend="cairo",
+            encoder_fingerprint="test",
+            renderer_state=None,
+        )
+
+
+def test_the_segment_cache_keys_a_surface_play_the_same_with_the_levers_on_and_off():
+    """The key's memo writes a value it has met before, by hash or by
+    identity, as a placeholder that does not say which value it repeats: a
+    value shared by more owners than before would key two plays that draw
+    differently as one. Shared paints are keyed by their content, as equal
+    paints were, and each face's points are still an array of its own.
+    """
+    assert _segment_key(True) == _segment_key(False)
