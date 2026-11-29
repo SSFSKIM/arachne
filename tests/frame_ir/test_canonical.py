@@ -30,7 +30,7 @@ from arachne import (
     ThreeDAxes,
     ThreeDScene,
 )
-from arachne.frame_ir import canonical
+from arachne.frame_ir import canonical, core_painter
 from arachne.frame_ir.canonical import Canonical
 from arachne.frame_ir.core_painter import CorePainter
 from arachne.frame_ir.xf import Delta, PaintTable, Record, Shape, StreamState
@@ -249,6 +249,10 @@ def test_a_zoom_out_and_back_snaps_each_frame_as_it_would_alone(
     """
     draw = CorePainter.draw
     grids: list[float] = []
+    # The fresh drawer below is built inside a draw, where the configuration is
+    # not the record's to read: its light model is read once, before the render.
+    light = core_painter.light_model()
+    monkeypatch.setattr(core_painter, "light_model", lambda: light)
 
     def checking(self, delta):
         state = vars(self).setdefault("_scene_state", StreamState())
