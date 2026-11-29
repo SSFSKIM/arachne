@@ -1037,8 +1037,10 @@ size and never leaves it unstated.
   `δ_k = (g/2) |R_k|_1` the carried centre's departure along the camera's axis `k`, and
   `s = ds_c(δ_2)`. Then:
   - `ε(q) = hypot(|xx| x_0, |yy| y_0) (1 + 256u)`, infinite for an infinite `σ`. Counted by the
-    rule below from its inputs (`Δ`, `σ`, `f` with them), `ε` passes at most 63 roundings in the
-    order given and 69 in any other, which `(1 + 256u)` covers;
+    rule below from its inputs (`Δ`, `σ`, `f` with them), `ε` of a projected point or a point not
+    projected passes at most 63 roundings in the order given and 69 in any other, which
+    `(1 + 256u)` covers. The count does not reach a fixed-orientation record's `c_k`, the term the
+    oracle applies as stated above, under the same factor;
   - for a record, `ε` is the largest over its points, with `a_k = Δ(R_k)` and
     `σ = ds(Δ(R_2))` (`R_k` the rotation's rows, or the points' own axes for a record not
     projected).
@@ -1125,7 +1127,8 @@ size and never leaves it unstated.
   allows (`g/2` per coordinate) its key stays the behind-the-eye constant and its offset moves
   through that constant factor. @4 takes the centre's share `ds_c`, 0 behind the eye, for the
   facing plane's `S` and for the carried offset of a fixed-orientation record's screen shift. @4
-  also states that offset's term `c_k`, which the oracle took under @3 and @3's text did not name.
+  also states that offset's term `c_k`, which the oracle took under @3 and @3's text did not name;
+  the screen shift's rounding count stays the count of the forms @3 stated, and does not reach it.
 
 ### `R`, the arithmetic bound, by key (`band_arith@4`)
 
