@@ -1,0 +1,187 @@
+"""A Surface built with the speed levers on holds the values it holds with
+them off: every face's points, colours and paint are equal in bytes, dtype,
+flags and order, and its frames are the same. What changes is how many
+values there are: the faces' points are slices of one array, adopted once
+for the whole Surface, rather than one array per face.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from arachne import (
+    DEGREES,
+    LEFT,
+    ORIGIN,
+    PI,
+    RED,
+    RIGHT,
+    Cone,
+    Cylinder,
+    Rotate,
+    Sphere,
+    Surface,
+    ThreeDScene,
+    Torus,
+    VMobject,
+    tempconfig,
+)
+
+from .conftest import render
+
+
+def _array(value: np.ndarray) -> tuple:
+    flags = value.flags
+    return (
+        type(value).__name__,
+        value.dtype.str,
+        value.shape,
+        value.strides,
+        flags.writeable,
+        flags.c_contiguous,
+        flags.f_contiguous,
+        value.tobytes(),
+    )
+
+
+def _value(value: object) -> tuple:
+    if isinstance(value, np.ndarray):
+        return _array(value)
+    return (type(value).__name__, repr(value))
+
+
+def snapshot(mob) -> list[tuple]:
+    """Every family member's points and paint, in family order, exactly."""
+    rows = []
+    for member in mob.get_family():
+        paint = None
+        if isinstance(member, VMobject):
+            paint = tuple(
+                (name, _value(value)) for name, value in member.paint.fields().items()
+            )
+        rows.append((type(member).__name__, _array(member.points), paint))
+    return rows
+
+
+def _wave(u, v):
+    return np.array([u, v, np.sin(u) * np.cos(v)])
+
+
+def _int_at_the_first_sample(u, v):
+    # np.apply_along_axis takes each face's dtype from its first row: the
+    # first face's is an integer one, every other face's a float one.
+    if u == 0 and v == 0:
+        return np.array([0, 0, 0])
+    return np.array([u, v, u * v])
+
+
+class Doubled(Surface):
+    """A Surface whose class maps its points its own way."""
+
+    def apply_function(self, function, **kwargs):
+        return super().apply_function(lambda p: 2 * function(p), **kwargs)
+
+
+SURFACES = {
+    "checkerboard": lambda: Surface(
+        _wave, u_range=(0, 3), v_range=(-1, 2), resolution=(5, 4)
+    ),
+    "one colour": lambda: Surface(
+        _wave, resolution=3, checkerboard_colors=False, fill_color=RED, stroke_width=2
+    ),
+    "jagged": lambda: Surface(_wave, resolution=(3, 2), should_make_jagged=True),
+    "a list": lambda: Surface(lambda u, v: [u, v, 0], resolution=2),
+    "integers": lambda: Surface(
+        lambda u, v: np.array([round(3 * u), round(3 * v), 0]), resolution=3
+    ),
+    "an integer first sample": lambda: Surface(_int_at_the_first_sample, resolution=3),
+    "its own map": lambda: Doubled(_wave, resolution=2),
+    "sphere": lambda: Sphere(resolution=(6, 4)),
+    "moved sphere": lambda: Sphere(center=(1, 2, 0), resolution=(4, 3)),
+    "torus": lambda: Torus(resolution=(5, 4)),
+    "cylinder": lambda: Cylinder(resolution=(5, 3)),
+    "cone": lambda: Cone(resolution=(4, 5)),
+}
+
+
+@pytest.mark.parametrize("build", SURFACES.values(), ids=SURFACES.keys())
+def test_a_surface_holds_the_same_values_with_the_levers_on_and_off(build):
+    with tempconfig({"speed_levers": False}):
+        off = snapshot(build())
+    with tempconfig({"speed_levers": True}):
+        on = snapshot(build())
+    assert len(on) == len(off)
+    for number, (a, b) in enumerate(zip(on, off, strict=True)):
+        assert a == b, f"family member {number} differs"
+
+
+def _root(array: np.ndarray) -> np.ndarray:
+    while isinstance(array.base, np.ndarray):
+        array = array.base
+    return array
+
+
+@pytest.mark.parametrize("levers", [True, False], ids=["on", "off"])
+def test_with_the_levers_on_the_faces_points_are_slices_of_one_array(levers):
+    with tempconfig({"speed_levers": levers}):
+        surface = Surface(_wave, resolution=(4, 3))
+    faces = surface.family_members_with_points()
+    assert len(faces) == 12
+    roots = {id(_root(face.points)) for face in faces}
+    assert len(roots) == (1 if levers else len(faces))
+    for face in faces:
+        assert not face.points.flags.writeable
+        assert not _root(face.points).flags.writeable
+
+
+def test_a_surface_whose_function_raises_raises_with_the_levers_on():
+    def fails(u, v):
+        if u > 0.5:
+            raise ArithmeticError("outside the domain")
+        return np.array([u, v, 0.0])
+
+    with (
+        tempconfig({"speed_levers": True}),
+        pytest.raises(ArithmeticError, match="outside the domain"),
+    ):
+        Surface(fails, resolution=2)
+
+
+def test_the_function_is_called_once_per_point_in_order_with_the_levers_on():
+    seen = {}
+    for levers in (True, False):
+        calls = []
+
+        def recorded(u, v, calls=calls):
+            calls.append((float(u), float(v)))
+            return np.array([u, v, 0.0])
+
+        with tempconfig({"speed_levers": levers}):
+            Surface(recorded, resolution=(3, 2))
+        seen[levers] = calls
+    assert seen[True] == seen[False]
+    assert ORIGIN.tolist() == [0.0, 0.0, 0.0]
+
+
+class Surfaces(ThreeDScene):
+    """Two Surfaces of equal values in two places, one of them turning."""
+
+    def construct(self):
+        self.set_camera_orientation(phi=60 * DEGREES, theta=-45 * DEGREES)
+        still = Surface(_wave, resolution=(6, 4)).shift(2 * LEFT)
+        turning = Surface(_wave, resolution=(6, 4)).shift(2 * RIGHT)
+        self.add(still, turning, Sphere(resolution=(6, 4)).scale(0.5))
+        self.play(Rotate(turning, PI / 3), run_time=0.6)
+        self.wait(0.2)
+
+
+@pytest.mark.parametrize("draw_path", ["cairo", "core"])
+def test_surfaces_draw_the_same_frames_with_the_levers_on_and_off(draw_path):
+    if draw_path == "core":
+        pytest.importorskip("arachne_core")
+    _, on = render(Surfaces, 5, draw_path=draw_path)
+    _, off = render(Surfaces, 5, draw_path=draw_path, speed_levers=False)
+    assert len(on) == len(off) > 1
+    for number, (a, b) in enumerate(zip(on, off, strict=True)):
+        assert a.tobytes() == b.tobytes(), f"frame {number} differs"
