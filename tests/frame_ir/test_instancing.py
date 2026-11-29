@@ -17,12 +17,14 @@ import pytest
 from arachne import (
     BLUE,
     DOWN,
+    LEFT,
     RED,
     RIGHT,
     UP,
     ArrowVectorField,
     Circle,
     Dot,
+    RegularPolygon,
     Square,
     Triangle,
     VGroup,
@@ -695,3 +697,246 @@ def test_while_nothing_batches_each_delta_is_handed_on_as_made():
             assert set(sent_state.paints) == set(made_state.paints)
             if index != 2:
                 assert sent is made
+
+
+def _counting_joins(monkeypatch):
+    """Every :func:`.canonical.path_joins` call from here on, by shape key."""
+    from arachne.frame_ir import canonical
+
+    calls: list[bytes] = []
+    real = canonical.path_joins
+
+    def counted(fields, points, view):
+        calls.append(fields.get("shape"))
+        return real(fields, points, view)
+
+    monkeypatch.setattr(canonical, "path_joins", counted)
+    return calls
+
+
+def _no_run_scenes():
+    """Leaves that stand in no run whatever their joins."""
+    return {
+        # No two of one shape up to an affine map (any two triangles are one,
+        # factored), so none recurs.
+        "lone": lambda: VGroup(
+            Circle(),
+            Square().shift(RIGHT),
+            RegularPolygon(5).shift(UP),
+            _spike().shift(DOWN),
+        ),
+        # One canonical shape, but a family too small to batch factored, and
+        # no two of one shape to batch as they are.
+        "short family": lambda: VGroup(Square(), Square(0.5).shift(2 * RIGHT)),
+        "short family of sharp joins": lambda: VGroup(
+            *(_spike().shift(0.4 * k * UP).scale(1 + 0.1 * k) for k in range(7))
+        ),
+        # One shape twice, a period apart, but no second group to repeat.
+        "incomplete period": lambda: VGroup(Square(), Circle().shift(RIGHT), Square()),
+    }
+
+
+@pytest.mark.parametrize("scene", sorted(_no_run_scenes()))
+def test_a_turning_camera_projects_no_leaf_that_stands_in_no_run_for_its_joins(
+    scene, monkeypatch
+):
+    """Under a turning camera every frame is a new view, through which a
+    stroked leaf's joins would be decided again. A leaf that can stand in no
+    run (no signature of its recurring, or recurring in a family too short
+    for a factored run and with no exact repeat) is sent as it is whatever
+    its joins: no frame projects it to decide.
+    """
+    calls = _counting_joins(monkeypatch)
+    with tempconfig(SMALL):
+        camera = ThreeDCamera()
+        lone = _no_run_scenes()[scene]()
+        stream, batched = FrameStream(), Instancing()
+        groups = [("moving", [lone])]
+        for index in range(4):
+            camera.set_theta(-np.pi / 2 + 0.1 * index)
+            sent = batched(stream.frame(camera, groups, t=Fraction(index, 15)))
+            assert not _instances(sent)
+    assert calls == []
+
+
+def test_the_gating_tally_counts_batchings_view_only_frames_and_projections():
+    """Under a turning camera an arrow field reads the gate open and decides
+    its leaves' joins every frame; leaves that repeat nowhere read it closed
+    and decide none.
+    """
+    with tempconfig(SMALL):
+        counts = {}
+        for name, mobject in [
+            ("field", _field(3)),
+            ("lone", _no_run_scenes()["lone"]()),
+        ]:
+            camera = ThreeDCamera()
+            stream, batched = FrameStream(), Instancing()
+            with instancing.gating() as counts[name]:
+                for index in range(4):
+                    camera.set_theta(-np.pi / 2 + 0.1 * index)
+                    batched(stream.frame(camera, [("moving", [mobject])]))
+    leaves = 2 * 9
+    assert counts["field"] == {
+        "open": 1,
+        "closed": 0,
+        "view_only": 3,
+        "view_only_open": 3,
+        "path_joins": 4 * leaves,
+        "open_leaves": 4 * leaves,
+        "open_leaves_most": leaves,
+    }
+    assert counts["lone"] == {
+        "open": 0,
+        "closed": 1,
+        "view_only": 3,
+        "view_only_open": 0,
+        "path_joins": 0,
+        "open_leaves": 0,
+        "open_leaves_most": 0,
+    }
+
+
+class _EveryLeafDecided(Instancing):
+    """The batching that decides every leaf's joins each time its view
+    moves, whatever may repeat: what :class:`Instancing` decided before it
+    read whether a run may form.
+    """
+
+    def _may_batch(self):
+        return True
+
+
+def _digest(value):
+    """``value`` (a delta, or anything one holds) as plain values that
+    compare equal exactly where it does, arrays to the byte.
+    """
+    if isinstance(value, Delta):
+        return tuple(
+            (name, _digest(getattr(value, name)))
+            for name in (
+                "t",
+                "seq",
+                "view",
+                "objects",
+                "upload",
+                "upload_paints",
+                "release",
+                "set",
+                "remove",
+                "order",
+                "source",
+            )
+        )
+    if isinstance(value, Record):
+        return ("record", value.kind, _digest(value.fields))
+    if isinstance(value, Shape):
+        return ("shape", value.kind, value.key, value.emitted, _digest(value.data))
+    if isinstance(value, instancing.PaintTable):
+        return ("paint", value.key, _digest(value.rows))
+    if isinstance(value, np.ndarray):
+        return ("array", value.dtype.str, value.shape, value.tobytes())
+    if isinstance(value, dict):
+        return tuple(sorted((k, _digest(v)) for k, v in value.items()))
+    if isinstance(value, list | tuple):
+        return tuple(_digest(v) for v in value)
+    return value
+
+
+def _decision_scenes():
+    """The instancing tests' scenes, and runs with sharp-joined leaves inside
+    and beside them, as frames of mobjects (one list a frame).
+    """
+    field = _field(4)
+    squares = VGroup(*(Square(fill_opacity=0.5, color=c) for c in (RED, BLUE) * 3))
+    dots = VGroup(*(Dot(0.4 * k * RIGHT + 0.1 * (k % 3) * UP) for k in range(10)))
+    lone = VGroup(Circle(), Square().shift(RIGHT), Triangle().shift(UP))
+    # Sharp joins in the middle of a run of one shape, and a run of them.
+    split = VGroup(
+        *(Square(0.5).shift(0.6 * k * RIGHT) for k in range(3)),
+        _spike(),
+        _spike(),
+        *(Square(0.5).shift(0.6 * k * LEFT) for k in range(3)),
+    )
+    spikes = VGroup(*(_spike().shift(0.3 * k * UP) for k in range(4)))
+    # One broad triangle twice over (an exact pair), then a sharp spike, a
+    # triangle too up to an affine map: a factored run of three, too short,
+    # where the spike is not left out for its joins.
+    triangles = VGroup(Triangle(stroke_width=12), Triangle(stroke_width=12), _spike())
+    return {
+        "triangles and a spike": [[triangles]] * 4,
+        "arrows": [[field]] * 3 + [[field, lone]],
+        "squares": [[squares]] * 3 + [[lone, squares]],
+        "dots": [[dots]] * 4,
+        "lone": [[lone]] * 3 + [[lone, squares]],
+        "split": [[split]] * 4,
+        "spikes": [[spikes]] * 3 + [[spikes, dots]],
+    }
+
+
+def _named_spike():
+    """A sharp-joined path a display's sub-frame names (slot 300), and the
+    display (slot 200), both in the order.
+    """
+    from arachne import Polygon
+
+    shape = Shape("path", Polygon([-3, -0.2, 0], [3, 0, 0], [-3, 0.2, 0]).points)
+    spike = Record("path", _leaf_fields(shape, fill=None))
+    display = Record(
+        "image",
+        {"corners": (0.0,) * 12, "sub_frame": (0, dict(_VIEW), [("moving", 300, 0)])},
+    )
+    return (
+        shape,
+        [(300, spike), (200, display)],
+        [("moving", 300, 0), ("moving", 200, 0)],
+    )
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["plain", "named"])
+@pytest.mark.parametrize("kind", ["raw", "snapped"])
+def test_a_view_only_frame_after_a_twin_leaves_batches_as_deciding_every_leaf_s_joins(
+    kind, named
+):
+    """A factored family whose prototype's key an ordinary record's shape
+    holds stays records; once the twin goes, the family's shapes may batch,
+    but a frame that only moves the view, and moves no leaf's joins, is held
+    as deciding every leaf's joins holds it, a sharp-joined path a display
+    names beside it or not: what the core is handed is the same, frame for
+    frame.
+    """
+    parts = _family_and_twin(kind)
+    batched, every = Instancing(), _EveryLeafDecided()
+    held = {"shapes": set(), "slots": set()}
+    extra = _named_spike() if named else None
+    for index, (has_family, has_twin) in enumerate([(True, True), (True, False)]):
+        made = _frame(*parts, has_family=has_family, has_twin=has_twin, held=held)
+        if extra is not None:
+            shape, records, entries = extra
+            if index == 0:
+                made.upload.append(shape)
+                made.set.extend(records)
+            made.order = [*made.order, *entries]
+        assert _digest(batched(made)) == _digest(every(made))
+    for _ in range(2):
+        # The same view, as a new value: a view the batching reads again.
+        made = Delta(view=dict(_VIEW))
+        assert _digest(batched(made)) == _digest(every(made))
+
+
+@pytest.mark.parametrize("turning", [True, False])
+@pytest.mark.parametrize("scene", sorted(_decision_scenes()))
+def test_each_leaf_is_batched_as_deciding_every_leaf_s_joins_batches_it(scene, turning):
+    """Deciding joins only for the leaves that may stand in a run hands the
+    core the deltas deciding every leaf's makes, frame for frame and byte
+    for byte, under a turning 3D camera and a still 2D one.
+    """
+    with tempconfig(SMALL):
+        camera = ThreeDCamera() if turning else Camera()
+        stream = FrameStream()
+        batched, every = Instancing(), _EveryLeafDecided()
+        for index, mobjects in enumerate(_decision_scenes()[scene]):
+            if turning:
+                camera.set_theta(-np.pi / 2 + 0.15 * index)
+            made = stream.frame(camera, [("moving", mobjects)], t=Fraction(index, 15))
+            assert _digest(batched(made)) == _digest(every(made))
