@@ -257,9 +257,16 @@ def test_a_surface_s_faces_are_parts_when_asked(session_of):
     [("MovingSurface", FOOTPRINT_SCENES), ("Orbited", SCENES)],
 )
 def test_the_changed_set_is_the_same_on_both_paths(session_of, scene, path):
+    """Asked of a session the core draws, the changed set is the one a
+    session of the same scene on Cairo gives, pair for pair.
+    """
     cairo = session_of(scene, path, frame_rate=15)
     core = session_of(scene, path, frame_rate=15, draw_path="core")
     frames = footprint.SessionFrames(cairo)
+    first = footprint.reported_frame(core, frames.instant(0))
+    assert first.provenance["painter"] == "core"
+    with pytest.raises(footprint.ReplayUnsupported, match="core"):
+        footprint.SessionFrames(core)
     found = []
     for i in range(1, len(frames)):
         a, b = frames.instant(i - 1), frames.instant(i)
