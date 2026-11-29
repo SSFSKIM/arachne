@@ -107,17 +107,19 @@ def _under_its_settings(method: Callable[..., _T]) -> Callable[..., _T]:
 
     @functools.wraps(method)
     def run(self: Session, *args: Any, **kwargs: Any) -> _T:
-        source = self._source
-        if source is None or self._settled:
-            # Not opened yet (``open`` runs under its settings itself), or
-            # inside an operation that entered them.
-            return method(self, *args, **kwargs)
-        self._settled = True
-        try:
-            with tempconfig(source.settings), self._painters:
+        # The session's painters, whether it was opened from a file or not.
+        with self._painters:
+            source = self._source
+            if source is None or self._settled:
+                # Not opened yet (``open`` runs under its settings itself), or
+                # inside an operation that entered them.
                 return method(self, *args, **kwargs)
-        finally:
-            self._settled = False
+            self._settled = True
+            try:
+                with tempconfig(source.settings):
+                    return method(self, *args, **kwargs)
+            finally:
+                self._settled = False
 
     run.__session_settings__ = True  # type: ignore[attr-defined]
     return run
