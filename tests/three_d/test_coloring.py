@@ -99,3 +99,15 @@ def test_a_sheet_takes_its_colour_by_index():
     assert found[..., 0].tolist() == [[255, 0], [255, 0]]
     with pytest.raises(TypeError, match="integers"):
         coloring.evaluate([0.5])
+
+
+def test_below_and_at_a_step_on_the_first_stop():
+    scale = ScaleColoring((("#0000FF", 0.0), ("#FF0000", 0.0), ("#00FF00", 1.0)))
+    found = to_bytes(scale.evaluate([-0.5, 0.0, 0.5]))[:, :3]
+    assert found.tolist() == [[0, 0, 255], [255, 0, 0], [128, 128, 0]]
+
+
+def test_at_and_above_a_step_on_the_last_stop():
+    scale = ScaleColoring((("#0000FF", 0.0), ("#FF0000", 1.0), ("#00FF00", 1.0)))
+    found = to_bytes(scale.evaluate([0.5, 1.0, 2.0]))[:, :3]
+    assert found.tolist() == [[128, 0, 128], [0, 255, 0], [0, 255, 0]]

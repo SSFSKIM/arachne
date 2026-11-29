@@ -38,10 +38,10 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
-from isosurfaces import plot_isoline
 
 from arachne.constants import DEFAULT_DOT_RADIUS
 from arachne.mobject.geometry.arc import Dot
+from arachne.mobject.graphing._level_sets import band_loops, level_curves, region_loops
 from arachne.mobject.graphing.coordinate_systems import CoordinateSystem, ThreeDAxes
 from arachne.mobject.three_d.coloring import (
     DomainColoring,
@@ -52,11 +52,6 @@ from arachne.mobject.three_d.coloring import (
 from arachne.mobject.types.image_mobject import ImageMobject
 from arachne.mobject.types.vectorized_mobject import VGroup, VMobject
 from arachne.utils.color import BLUE, WHITE, YELLOW
-
-#: The quadtree ``isosurfaces`` refines a level curve on: ``4**MIN_DEPTH``
-#: cells at least, at most ``MAX_QUADS``, as :class:`~.ImplicitFunction`'s.
-MIN_DEPTH = 5
-MAX_QUADS = 1500
 
 #: The colour scale a density plot and a filled contour plot take by default:
 #: five stops of a perceptually even scale from dark violet to yellow.
@@ -83,6 +78,22 @@ def _frozen(values: Any) -> np.ndarray:
     array = np.array(values, dtype=float)
     array.flags.writeable = False
     return array
+
+
+def _rows(points: Any) -> np.ndarray:
+    """Listed data as rows of 2 or 3 coordinates, read-only: none given is no
+    row, one point given alone is one row.
+    """
+    data = np.asarray(points, dtype=float)
+    if data.size == 0:
+        data = np.zeros((0, 2))
+    elif data.ndim == 1:
+        data = data[np.newaxis]
+    if data.ndim != 2 or data.shape[1] not in (2, 3):
+        raise ValueError(
+            f"Listed data are rows of 2 or 3 coordinates, not of shape {data.shape}."
+        )
+    return _frozen(data)
 
 
 def place(coords: Any, axes: CoordinateSystem | None) -> np.ndarray:
@@ -113,160 +124,13 @@ def _sample(func: Callable[..., Any], xs: np.ndarray, ys: np.ndarray) -> np.ndar
     return np.array([[func(float(x), float(y)) for x in xs] for y in ys])
 
 
-# Level curves and regions
-
-
-def level_curves(
-    func: Callable[[float, float], float],
-    x_range: tuple[float, float],
-    y_range: tuple[float, float],
-    level: float,
-) -> list[np.ndarray]:
-    """The curves where ``func`` equals ``level`` inside the box, each an
-    ``(n, 2)`` polyline; a closed one ends on its first point, an open one
-    ends on the box at both ends.
-    """
-    box = (*x_range, *y_range)
-    found = plot_isoline(
-        fn=lambda u: func(float(u[0]), float(u[1])) - level,
-        pmin=np.array([x_range[0], y_range[0]], dtype=float),
-        pmax=np.array([x_range[1], y_range[1]], dtype=float),
-        min_depth=MIN_DEPTH,
-        max_quads=MAX_QUADS,
-    )
-    curves = []
-    for curve in found:
-        points = np.array(curve, dtype=float).reshape(-1, 2)
-        if len(points) < 2:
-            continue
-        if not _closed(points):
-            # isosurfaces stops a curve inside the last cell it crosses.
-            points[0] = _onto_box(points[0], box)
-            points[-1] = _onto_box(points[-1], box)
-        curves.append(points)
-    return curves
-
-
-def _closed(curve: np.ndarray) -> bool:
-    return len(curve) > 2 and bool(np.array_equal(curve[0], curve[-1]))
-
-
-def _onto_box(point: np.ndarray, box: tuple[float, float, float, float]) -> np.ndarray:
-    """``point`` moved straight onto the nearest side of the box."""
-    x0, x1, y0, y1 = box
-    gaps = (
-        abs(point[0] - x0),
-        abs(point[0] - x1),
-        abs(point[1] - y0),
-        abs(point[1] - y1),
-    )
-    side = int(np.argmin(gaps))
-    moved = point.copy()
-    moved[side // 2] = box[side]
-    moved[0] = min(max(moved[0], x0), x1)
-    moved[1] = min(max(moved[1], y0), y1)
-    return moved
-
-
-def _around(point: np.ndarray, box: tuple[float, float, float, float]) -> float:
-    """How far round the box's boundary ``point`` lies, counterclockwise from
-    its lower left corner.
-    """
-    x0, x1, y0, y1 = box
-    w, h = x1 - x0, y1 - y0
-    x, y = float(point[0]), float(point[1])
-    if y == y0 and x < x1:
-        return x - x0
-    if x == x1 and y < y1:
-        return w + (y - y0)
-    if y == y1 and x > x0:
-        return w + h + (x1 - x)
-    return 2 * w + h + (y1 - y)
-
-
-def _higher_on_left(
-    func: Callable[[float, float], float], curve: np.ndarray, step: float
-) -> bool:
-    """Whether ``func`` grows to the left of ``curve`` as it runs: a vote of
-    its longest segments, each comparing the function a ``step`` to either side.
-    """
-    segments = np.diff(curve, axis=0)
-    lengths = np.hypot(segments[:, 0], segments[:, 1])
-    votes = 0
-    for i in np.argsort(-lengths, kind="stable")[:9]:
-        if lengths[i] == 0:
-            continue
-        middle = (curve[i] + curve[i + 1]) / 2
-        left = np.array([-segments[i, 1], segments[i, 0]]) / lengths[i] * step
-        ahead = func(*(float(v) for v in middle + left))
-        behind = func(*(float(v) for v in middle - left))
-        votes += 1 if ahead > behind else -1 if ahead < behind else 0
-    return votes >= 0
-
-
-def region_loops(
-    func: Callable[[float, float], float],
-    x_range: tuple[float, float],
-    y_range: tuple[float, float],
-    level: float = 0.0,
-) -> list[np.ndarray]:
-    """The boundary of the part of the box where ``func`` is at or above
-    ``level``, as closed ``(n, 2)`` loops with the region on their left: an
-    outer loop counterclockwise, a hole clockwise, so that the nonzero rule
-    fills the region. A level curve that leaves the box is joined to the next
-    one along the box's boundary.
-    """
-    box = (*x_range, *y_range)
-    x0, x1, y0, y1 = box
-    w, h = x1 - x0, y1 - y0
-    step = min(w, h) * 2.0 ** -(MIN_DEPTH + 4)
-    loops: list[np.ndarray] = []
-    pieces: list[np.ndarray] = []
-    for curve in level_curves(func, x_range, y_range, level):
-        if not _higher_on_left(func, curve, step):
-            curve = curve[::-1]
-        (loops if _closed(curve) else pieces).append(curve)
-    if not pieces:
-        if func(x0, y0) >= level:
-            loops.append(np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]))
-        return loops
-    total = 2 * (w + h)
-    corners = [
-        (w, (x1, y0)),
-        (w + h, (x1, y1)),
-        (2 * w + h, (x0, y1)),
-        (total, (x0, y0)),
-    ]
-    corners += [(s + total, corner) for s, corner in corners]
-    starts = [_around(piece[0], box) for piece in pieces]
-    ends = [_around(piece[-1], box) for piece in pieces]
-    unused = set(range(len(pieces)))
-    while unused:
-        first = current = min(unused)
-        parts = []
-        while True:
-            unused.discard(current)
-            parts.append(pieces[current])
-            end = ends[current]
-            following = min(
-                range(len(pieces)), key=lambda k: ((starts[k] - end) % total, k)
-            )
-            gap = (starts[following] - end) % total
-            parts.extend(
-                np.array([corner]) for s, corner in corners if end < s < end + gap
-            )
-            if following == first:
-                break
-            current = following
-        loop = np.concatenate(parts)
-        loops.append(np.concatenate([loop, loop[:1]]))
-    return loops
+# Level curves, regions and bands
 
 
 class LevelPath(VMobject):
     """One path object of a contour plot: the curves at :attr:`level`, or the
-    region at or above it (``None`` for the whole box), from ``loops``
-    (polylines in the plot's coordinates) placed through ``axes``.
+    band above it (``None`` for the band below the lowest level), from
+    ``loops`` (polylines in the plot's coordinates) placed through ``axes``.
     """
 
     def __init__(
@@ -298,17 +162,19 @@ class ContourPlot(VGroup):
         between the least and greatest value the function takes on a grid of
         :data:`LEVEL_SAMPLES` a side, neither end included.
     filled
-        Whether the bands between levels are filled too: each band is drawn as
-        the region at or above its lower level, the lowest first, so that each
-        is covered by the next where the function is higher and no seam opens
-        between neighbours. Their colours run through :data:`DEFAULT_SCALE`.
+        Whether the bands between levels are filled too: band ``i`` is the part
+        of the box between level ``i - 1`` and level ``i`` (the first below the
+        lowest level, the last above the highest), no two overlapping. Their
+        colours run through :data:`DEFAULT_SCALE`. Where neighbouring bands
+        meet, the level curve between them, drawn over both, covers the seam.
     axes
         The coordinate system the plot is placed in; the scene's own if left out.
     kwargs
         The level curves' style.
 
     The levels are :attr:`levels`; the curves :attr:`lines` (each with its
-    :attr:`level`), and the bands :attr:`bands`, empty unless filled.
+    :attr:`level`), and the bands :attr:`bands`, empty unless filled (each
+    with its lower :attr:`level`, ``None`` for the first).
     """
 
     def __init__(
@@ -354,15 +220,9 @@ class ContourPlot(VGroup):
             count = len(self.levels) + 1
             colors = scale.evaluate(np.linspace(0, 1, count))
             floors = (None, *self.levels)
-            for floor, rgba in zip(floors, colors, strict=True):
-                if floor is None:
-                    x0, x1 = self.x_range
-                    y0, y1 = self.y_range
-                    loops = [
-                        np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]])
-                    ]
-                else:
-                    loops = region_loops(func, self.x_range, self.y_range, floor)
+            ceilings = (*self.levels, None)
+            for floor, ceiling, rgba in zip(floors, ceilings, colors, strict=True):
+                loops = band_loops(func, self.x_range, self.y_range, floor, ceiling)
                 bands.append(
                     LevelPath(
                         floor,
@@ -430,7 +290,7 @@ class ScatterPlot(VGroup):
     def __init__(
         self, points: Any, *, axes: CoordinateSystem | None = None, **kwargs: Any
     ) -> None:
-        self.data = _frozen(np.atleast_2d(points))
+        self.data = _rows(points)
         radius = kwargs.pop("radius", DEFAULT_DOT_RADIUS)
         super().__init__(
             *(Dot(point, radius=radius, **kwargs) for point in place(self.data, axes))
@@ -447,11 +307,12 @@ class ListLinePlot(VMobject):
     def __init__(
         self, points: Any, *, axes: CoordinateSystem | None = None, **kwargs: Any
     ) -> None:
-        self.data = _frozen(np.atleast_2d(points))
+        self.data = _rows(points)
         if "color" not in kwargs and "stroke_color" not in kwargs:
             kwargs["stroke_color"] = YELLOW
         super().__init__(**kwargs)
-        self.set_points_as_corners(place(self.data, axes))
+        if len(self.data):
+            self.set_points_as_corners(place(self.data, axes))
 
 
 class Histogram(VGroup):
@@ -518,7 +379,7 @@ class ErrorBars(VGroup):
         axes: CoordinateSystem | None = None,
         **kwargs: Any,
     ) -> None:
-        self.data = _frozen(np.atleast_2d(points))
+        self.data = _rows(points)
         spread = np.asarray(errors, dtype=float)
         if spread.ndim <= 1:
             spread = np.stack([np.broadcast_to(spread, len(self.data))] * 2, axis=1)
@@ -558,9 +419,11 @@ class ErrorBars(VGroup):
 
 class _ColoredPicture(ImageMobject):
     """A function coloured over a grid, held as a picture that fills the plot's
-    box: column ``j`` and row ``i`` of ``resolution = (columns, rows)`` sample
-    the centre of their cell, in scene space, its coordinates read back
-    through the axes; row 0 is the top.
+    box as the axes place it: its corners are the box's corners through the
+    axes, so the picture turns with axes that are turned. Column ``j`` and row
+    ``i`` of ``resolution = (columns, rows)`` sample the centre of their cell
+    in scene space, its coordinates read back through the axes, each along
+    its own axis; row 0 is the top.
     """
 
     def __init__(
@@ -591,16 +454,20 @@ class _ColoredPicture(ImageMobject):
             )
         self.resolution = (columns, rows)
         (x0, x1), (y0, y1) = self.x_range, self.y_range
-        low, high = place([[x0, y0], [x1, y1]], axes)
+        corner, right, up = place([[x0, y0], [x1, y0], [x0, y1]], axes)
+        across, upward = right - corner, up - corner
         fractions_x = (np.arange(columns) + 0.5) / columns
         fractions_y = 1 - (np.arange(rows) + 0.5) / rows
-        scene_x = low[0] + (high[0] - low[0]) * fractions_x
-        scene_y = low[1] + (high[1] - low[1]) * fractions_y
         if axes is None:
-            xs, ys = scene_x, scene_y
+            xs = x0 + (x1 - x0) * fractions_x
+            ys = y0 + (y1 - y0) * fractions_y
         else:
-            xs = np.array([axes.point_to_coords([x, low[1], 0])[0] for x in scene_x])
-            ys = np.array([axes.point_to_coords([low[0], y, 0])[1] for y in scene_y])
+            xs = np.array(
+                [axes.point_to_coords(corner + across * f)[0] for f in fractions_x]
+            )
+            ys = np.array(
+                [axes.point_to_coords(corner + upward * f)[1] for f in fractions_y]
+            )
         if complex_argument:
             values = np.array(
                 [[func(complex(x, y)) for x in xs] for y in ys], dtype=complex
@@ -608,9 +475,9 @@ class _ColoredPicture(ImageMobject):
         else:
             values = _sample(func, xs, ys).astype(float)
         super().__init__(to_bytes(coloring.evaluate(values)), **kwargs)
-        self.stretch_to_fit_width(abs(high[0] - low[0]))
-        self.stretch_to_fit_height(abs(high[1] - low[1]))
-        self.move_to((low + high) / 2)
+        self.points = np.array(
+            [corner + upward, corner + across + upward, corner, corner + across]
+        )
 
 
 class DensityPlot(_ColoredPicture):

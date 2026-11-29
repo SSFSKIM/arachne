@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from arachne import (
+    PI,
     Axes,
     ComplexPlot,
     ContourPlot,
@@ -21,11 +22,14 @@ from arachne import (
     RegionPlot,
     ScaleColoring,
     ScatterPlot,
+    Scene,
     ThreeDAxes,
 )
-from arachne.mobject.graphing.plots import region_loops
+from arachne.mobject.graphing import _level_sets
+from arachne.mobject.graphing._level_sets import region_loops
 
 from ..helpers.declared import keyed
+from ..timeline.conftest import render
 
 
 def _loops(path) -> list[np.ndarray]:
@@ -134,11 +138,11 @@ def test_a_count_of_levels_spreads_them_inside_the_values():
         assert ys.max() == pytest.approx(1.0)
 
 
-def test_filled_bands_are_the_regions_at_or_above_each_level():
+def test_filled_bands_lie_between_levels_and_do_not_overlap():
     plot = ContourPlot(lambda x, y: x, (0, 1), (0, 2), levels=[0.25, 0.75], filled=True)
     assert [band.level for band in plot.bands] == [None, 0.25, 0.75]
     areas = [_area(_loops(band)) for band in plot.bands]
-    assert areas == pytest.approx([2.0, 1.5, 0.5])
+    assert areas == pytest.approx([0.5, 1.0, 0.5])
     assert list(plot.submobjects) == [plot.bands, plot.lines]
 
 
@@ -293,3 +297,103 @@ def test_a_plot_s_levels_and_data_are_keyed(make, field):
     first, second = keyed(make(1.5), field), keyed(make(2.5), field)
     assert first[0] != second[0]
     assert first[1] != second[1]
+
+
+@pytest.mark.parametrize(
+    ("func", "x_range", "y_range"),
+    [
+        (lambda x, y: (y - 0.2) * (y - 0.3) * (y - 0.4), (0, 10000), (0, 1)),
+        (lambda x, y: (x - 0.2) * (x - 0.3) * (x - 0.4), (0, 1), (0, 10000)),
+    ],
+    ids=["wide", "tall"],
+)
+def test_curves_leaving_a_box_far_from_square_end_on_the_sides_they_reach(
+    func, x_range, y_range
+):
+    loops = region_loops(func, x_range, y_range)
+    assert len(loops) == 2
+    assert _area(loops) == pytest.approx(10000 * 0.7, rel=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("func", "area"),
+    [
+        (lambda x, y: -x, 0.0),
+        (lambda x, y: x, 1.0),
+        (lambda x, y: 2.0, 1.0),
+        (lambda x, y: -2.0, 0.0),
+        (lambda x, y: 0.0, 1.0),
+    ],
+    ids=[
+        "zero at one side, negative inside",
+        "zero at one side, positive inside",
+        "positive",
+        "negative",
+        "zero everywhere",
+    ],
+)
+def test_a_box_no_curve_crosses_is_in_the_region_by_its_sides_not_a_corner(func, area):
+    assert _area(region_loops(func, (0, 1), (0, 1))) == pytest.approx(area)
+    assert _area(_loops(RegionPlot(func, (0, 1), (0, 1)))) == pytest.approx(area)
+
+
+def test_curve_ends_that_do_not_alternate_round_the_box_are_refused(monkeypatch):
+    pieces = [
+        np.array([[0.1, 0.0], [0.25, 0.5], [0.4, 0.0]]),
+        np.array([[0.2, 0.0], [0.25, 0.2], [0.3, 0.0]]),
+    ]
+    monkeypatch.setattr(_level_sets, "level_curves", lambda *a: pieces)
+    monkeypatch.setattr(_level_sets, "higher_on_left", lambda *a: True)
+    with pytest.raises(ValueError, match="do not join into loops"):
+        region_loops(lambda x, y: 0.0, (0, 1), (0, 1))
+
+
+class FadedBands(Scene):
+    """Two filled bands of a contour plot, either side of x = 0, faded to half."""
+
+    def construct(self):
+        plot = ContourPlot(
+            lambda x, y: x, (-4, 4), (-2, 2), levels=[0.0], filled=True, stroke_width=0
+        )
+        plot.bands.set_fill(opacity=0.5)
+        self.plot = plot
+        self.add(plot)
+        self.wait(0.25)
+
+
+def test_a_faded_band_shows_its_own_colour_alone():
+    scene, frames = render(FadedBands, 4)
+    height, width = frames[0].shape[:2]
+    scale = height / 8.0  # pixels per unit: the frame is 8 units high
+    for band, x in zip(scene.plot.bands, (-2.0, 2.0), strict=True):
+        column = int(width / 2 + x * scale)
+        found = frames[0][height // 2, column, :3].astype(int)
+        expected = np.round(np.array(band.get_fill_color().to_rgb()) * 255 * 0.5)
+        assert np.abs(found - expected).max() <= 2, (x, found, expected)
+
+
+def test_a_picture_on_turned_axes_turns_with_them():
+    axes = Axes(x_range=[0, 4], y_range=[0, 1], x_length=4, y_length=2).rotate(PI / 6)
+    plot = DensityPlot(
+        lambda x, y: x,
+        (0, 4),
+        (0, 1),
+        coloring=ScaleColoring(("#000000", "#FFFFFF"), range=(0, 4)),
+        resolution=(4, 2),
+        axes=axes,
+    )
+    assert plot.pixel_array[0, :, 0].tolist() == [32, 96, 159, 223]
+    assert plot.pixel_array[1, :, 0].tolist() == [32, 96, 159, 223]
+    corners = [axes.c2p(0, 1), axes.c2p(4, 1), axes.c2p(0, 0), axes.c2p(4, 0)]
+    np.testing.assert_allclose(plot.points, corners, atol=1e-9)
+    assert np.linalg.norm(plot.points[1] - plot.points[0]) == pytest.approx(4.0)
+
+
+def test_empty_listed_data_draw_nothing_and_rows_of_another_width_are_refused():
+    assert len(ScatterPlot([])) == 0
+    assert ScatterPlot([]).data.shape == (0, 2)
+    assert len(ListLinePlot([]).points) == 0
+    assert len(ErrorBars([], [])) == 0
+    with pytest.raises(ValueError, match="rows of 2 or 3 coordinates"):
+        ScatterPlot([(1, 2, 3, 4)])
+    assert ScatterPlot((1, 2)).data.tolist() == [[1.0, 2.0]]

@@ -56,7 +56,7 @@ class ScaleColoring:
     increasing order; two stops at one value make a step there). A value is
     coloured by interpolating the two stops around it, component by component;
     a value below the first stop takes its colour, one above the last takes the
-    last's. ``range`` is ``(low, high)`` for a scale of colours alone; left
+    last's, and a value at a step takes the step's upper colour. ``range`` is ``(low, high)`` for a scale of colours alone; left
     out, it is the least and greatest finite value of each array evaluated.
     ``jumps`` declares the values at which the colouring changes abruptly, so
     that a mesh coloured at its points can be cut there; evaluation does not
@@ -142,7 +142,12 @@ class ScaleColoring:
         with np.errstate(divide="ignore", invalid="ignore"):
             t = np.where(width > 0, (x - low) / np.where(width > 0, width, 1.0), 1.0)
         t = np.clip(t, 0.0, 1.0)[:, None]
-        out[finite] = colors[index] * (1 - t) + colors[index + 1] * t
+        found = colors[index] * (1 - t) + colors[index + 1] * t
+        # Past either end, the end's own stop: below a step at the first
+        # value, the step's lower colour.
+        found[x < pivots[0]] = colors[0]
+        found[x > pivots[-1]] = colors[-1]
+        out[finite] = found
         return out
 
 
