@@ -160,6 +160,33 @@ def test_given_normals_ride_a_rigid_move_and_are_dropped_by_any_other():
     assert tetrahedron()._shape_normals() is None
 
 
+def test_an_explicit_affine_is_placed_keeping_its_shape_and_given_normals():
+    normals = CORNERS / np.linalg.norm(CORNERS, axis=1, keepdims=True)
+    mesh = tetrahedron(normals=normals)
+    shape, _ = mesh._shape()
+    matrix = np.array([[2.0, 1, 0], [0, 1, 0], [0.5, 0, 3]])
+    mesh.apply_matrix(matrix)
+    moved_shape, affine = mesh._shape()
+    assert moved_shape is shape
+    assert np.array_equal(mesh._shape_normals(), normals)
+    assert np.allclose(affine, np.hstack([matrix, np.zeros((3, 1))]))
+    assert np.allclose(mesh.points, CORNERS @ matrix.T)
+    # About a point, and a smaller matrix filled out with the identity, as
+    # any mobject takes them.
+    about = tetrahedron().apply_matrix([[0.0, -1], [1, 0]], about_point=UP)
+    turned = (CORNERS - UP) @ np.array([[0.0, -1, 0], [1, 0, 0], [0, 0, 1]]).T + UP
+    assert np.allclose(about.points, turned)
+    assert about._shape()[1][:, 3].any()
+
+
+def test_an_explicit_affine_maps_any_other_mobject_as_before():
+    matrix = np.array([[2.0, 1, 0], [0, 1, 0], [0.5, 0, 3]])
+    square = Square()
+    expected = square.points @ matrix.T
+    assert type(square).apply_matrix is arachne.Mobject.apply_matrix
+    assert np.allclose(square.apply_matrix(matrix).points, expected)
+
+
 def test_a_copy_moves_apart_from_its_original():
     mesh = tetrahedron(color=RED, opacity=0.5)
     twin = mesh.copy()

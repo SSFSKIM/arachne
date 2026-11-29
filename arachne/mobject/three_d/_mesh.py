@@ -15,7 +15,7 @@ every capture of a frame holding a mesh is refused by the camera, with
 
 from __future__ import annotations
 
-__all__ = ["Mesh"]
+__all__ = ["Mesh", "core_only"]
 
 import hashlib
 from typing import TYPE_CHECKING, Any, ClassVar
@@ -81,6 +81,14 @@ def _opacity(value: float) -> float:
     if not 0.0 <= opacity <= 1.0:
         raise ValueError(f"opacity must be from 0 to 1, not {value}")
     return opacity
+
+
+def core_only(mobject: Mobject) -> bool:
+    """Whether ``mobject`` is an object only the core draws (a mesh, with
+    points or without): the one test the camera and the flattening of a
+    frame's families ask.
+    """
+    return isinstance(mobject, Mesh)
 
 
 class Mesh(Mobject):
@@ -208,6 +216,29 @@ class Mesh(Mobject):
     def align_points_with_larger(self, larger_mobject: Mobject) -> Self:
         # Meshes that align have as many vertices (_morph_key).
         raise morph_refusal(self, larger_mobject)
+
+    def apply_matrix(
+        self,
+        matrix: Any,
+        *,
+        about_point: Any = None,
+        about_edge: Any = None,
+    ) -> Self:
+        """As :meth:`Mobject.apply_matrix`, but placed: the matrix is a
+        linear map, so it composes the placement of the vertices as made
+        (their shape, and any normals given with them, are kept).
+        """
+        if about_point is None and about_edge is None:
+            about_point = np.zeros(self.dim)
+        full = np.identity(self.dim)
+        given = np.array(matrix, dtype=np.float64)
+        full[: given.shape[0], : given.shape[1]] = given
+        linear = np.array(full.T)
+        linear.flags.writeable = False
+        self._map_about_point(
+            lambda points: np.dot(points, full.T), linear, about_point, about_edge
+        )
+        return self
 
     def _placeable(self) -> bool:
         # Placed at any count: the shape a frame uploads stays the same.
