@@ -86,6 +86,17 @@ pub fn depth_share(p: &Projection, delta: f64, zs: impl Iterator<Item = f64>) ->
         .fold(0.0, crate::bound::max)
 }
 
+/// A centre's share `ds_c(δ)` (§6, `band_input@4`): `ds(δ)` at its own rotated depth `z`, but 0
+/// behind the eye, where, with the option off, `z − d − δ > η (|d| + |z| + δ)`: the centre and every
+/// point within `δ` of it along the sight axis take the behind-the-eye factor whatever the move.
+/// Within `δ` of the eye's plane it stays `ds(δ)`, infinite.
+pub fn centre_share(p: &Projection, delta: f64, z: f64) -> f64 {
+    if !p.exponential && (z - p.d) - delta > crate::bound::ETA * ((p.d.abs() + z.abs()) + delta) {
+        return 0.0;
+    }
+    depth_share(p, delta, std::iter::once(z))
+}
+
 /// A record's screen shift, read per point: `ε(q) = hypot(|xx| x₀, |yy| y₀) (1 + 256u)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shift {
@@ -118,12 +129,12 @@ impl Shift {
             None => 0.0,
         };
         // A fixed-orientation record moves with its centre's offset `project(C) − C`; the centre,
-        // carried snapped, moves by up to `g/2` per coordinate.
+        // carried snapped, moves by up to `g/2` per coordinate (`c_k`, §6, the screen shift).
         let carried = match (&common.placement, &common.projection) {
             (Placement::FixedOrientation { centre, .. }, Some(p)) => {
                 let q = p.project(*centre);
                 let dc = |k: usize| (g / 2.0) * norm1(p.r[k]);
-                let s = depth_share(p, dc(2), std::iter::once(q[2]));
+                let s = centre_share(p, dc(2), q[2]);
                 let f = (p.factor(q[2]) * p.zoom).abs();
                 std::array::from_fn(|k| f * (1.0 + s) * dc(k) + q[k].abs() * s + g / 2.0)
             }
@@ -210,6 +221,30 @@ mod tests {
             share.is_infinite(),
             "ds {share} over a denominator of {exact} u"
         );
+    }
+
+    #[test]
+    fn a_centre_behind_the_eye_beyond_its_departure_takes_no_share() {
+        // §6, a centre's share (`band_input@4`): behind the eye by more than its departure the
+        // factor is the constant 1e6 whatever the move, so the share is 0; within its departure of
+        // the eye's plane, on either side, it stays `ds(δ)`, infinite; in front of the eye it is
+        // `ds(δ)`; under the exponential option there is no behind-the-eye constant.
+        let mut p = Projection {
+            r: crate::camera::IDENTITY3,
+            c: [0.0; 3],
+            d: 20.0,
+            zoom: 1.0,
+            exponential: false,
+        };
+        let delta = 1.0 / 2_097_152.0; // 2^-21
+        let ds = |p: &Projection, z: f64| depth_share(p, delta, std::iter::once(z));
+        assert_eq!(centre_share(&p, delta, 25.0), 0.0);
+        assert!(centre_share(&p, delta, 20.0 + delta / 2.0).is_infinite());
+        assert!(centre_share(&p, delta, 20.0 - delta / 2.0).is_infinite());
+        assert_eq!(centre_share(&p, delta, 0.0), ds(&p, 0.0));
+        p.exponential = true;
+        assert_eq!(centre_share(&p, delta, 25.0), ds(&p, 25.0));
+        assert!(ds(&p, 25.0).is_finite());
     }
 
     #[test]

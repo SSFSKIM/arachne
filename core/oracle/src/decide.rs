@@ -6,6 +6,7 @@ use arachne_core::xf::{Camera, Delta, View};
 use crate::camera::FrameMap;
 use crate::colour::{self, Light};
 use crate::cover::{self, PixelCover, SAMPLE_OFFSETS, Window};
+use crate::depth::ScreenKey;
 use crate::draw::{self, Item, Layer};
 use crate::flatten;
 use crate::keys::{self, Model, Offered};
@@ -29,16 +30,16 @@ type PathInfo = (Option<[f64; 2]>, bool);
 /// What a fragment's colour is computed from (contract §9).
 enum Spec {
     Solid([u8; 4]),
-    /// A lit triangle: its corners' colours, its corners on the pixel plane, its alpha, and
-    /// whether the corners are linear light.
+    /// A lit triangle: its corners' colours as planes on the pixel plane, one per channel, its
+    /// alpha, and whether the corners are linear light.
     Lit {
-        corners: [[f64; 3]; 3],
-        at: [[f64; 2]; 3],
+        planes: [ScreenKey; 3],
         alpha: f64,
         linear: bool,
     },
-    /// A colour this oracle does not compute (a gradient), with the bounds of its alpha byte at
-    /// any pixel: what the label rule reads of it.
+    /// A colour this oracle does not compute (a gradient, or a lit triangle whose colour planes
+    /// state no bound), with the bounds of its alpha byte at any pixel: what the label rule reads
+    /// of it.
     Gradient {
         alpha: (u8, u8),
     },
@@ -727,10 +728,14 @@ fn mesh_spec(view: &View, m: &draw::MeshItem, i: usize, at: [[f64; 2]; 3]) -> Sp
         eye: colour::eye(pr),
     };
     let normals = m.normals.as_ref().map(|n| &n[i]);
-    match colour::lit_corners(&light, m.fill, &m.placed[i], normals) {
-        Some(corners) => Spec::Lit {
-            corners,
-            at,
+    // A colour not computed: under a light model this oracle does not know, or where a channel's
+    // plane through the corners states no bound (§6), whose bytes would be read from no known
+    // plane (`COLR` kind 0).
+    match colour::lit_corners(&light, m.fill, &m.placed[i], normals)
+        .and_then(|corners| colour::lit_planes(&corners, at))
+    {
+        Some(planes) => Spec::Lit {
+            planes,
             alpha: m.fill[3] * opacity,
             linear: light.linear(),
         },
@@ -763,8 +768,7 @@ fn colours(specs: &[Spec], covers: &[CoverRow]) -> (Vec<ColourRow>, Vec<PixelCol
     let mut pixel = Vec::new();
     for c in covers {
         let Spec::Lit {
-            corners,
-            at,
+            planes,
             alpha,
             linear,
         } = &specs[c.fragment as usize]
@@ -787,7 +791,7 @@ fn colours(specs: &[Spec], covers: &[CoverRow]) -> (Vec<ColourRow>, Vec<PixelCol
         if points.is_empty() {
             continue;
         }
-        let (lo, hi) = colour::lit_bytes(*linear, corners, *at, *alpha, &points);
+        let (lo, hi) = colour::lit_bytes(*linear, planes, *alpha, &points);
         pixel.push(PixelColour {
             x: c.x,
             y: c.y,

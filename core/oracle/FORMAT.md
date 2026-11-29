@@ -117,7 +117,7 @@ key of `−∞`.
 - **`which`**: 0, its own row: its own key, a stroke's adjusted on its own fill where both cover
   (`stroke_on_own_fill@2`: keyed at the nearer key; its interval from the nearer of the two near
   ends to the nearer of the two far ends, or to its own far end where the fill's cover is
-  `Either`, `band_input@3`, §6; its bound the pixel's largest taken, the larger of its own and
+  `Either`, `band_input@4`, §6; its bound the pixel's largest taken, the larger of its own and
   the taken one where the fill's cover is `Either`, and every sample of it at the pixel unable
   where an adjusted read is);
   1, its row on its record's plane (`shared_plane_read@1`), read against a fragment that may share
@@ -245,9 +245,11 @@ u32 fragment  u8 kind  u8 rgba[4]  3 bytes pad
 Each fragment's premultiplied colour from XF (contract §9). `kind`: 1 solid (`rgba` at every
 pixel: `cairo_premultiply@1` of an unshaded layer's one colour, its one row or rows that are all
 that colour bit for bit, or a point block's bytes); 2 per pixel (a lit mesh triangle,
-`ce_shading@1`; its bytes in `COLP`); 0 a gradient (`cairo_linear_gradient@1`, a layer of two or
-more rows or a shaded path), which this oracle does not compute: `rgba` is 0 and a reader takes
-the colour as unknown.
+`ce_shading@1`; its bytes in `COLP`); 0 a colour this oracle does not compute: a gradient
+(`cairo_linear_gradient@1`, a layer of two or more rows or a shaded path), or a lit mesh triangle
+whose plane through its corners' colours states no bound in some channel (contract §6, a plane
+through three keyed corners: a triangle seen edge-on), so that no known plane gives its bytes.
+`rgba` is 0, `COLP` holds no row of it, and a reader takes the colour as unknown.
 
 ### `COLP`
 

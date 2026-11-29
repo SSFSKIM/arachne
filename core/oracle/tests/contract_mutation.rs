@@ -1577,7 +1577,7 @@ fn read_path_witnesses() -> Vec<Witness> {
     b.fill(rect([-2.0625, 2.0], [-1.0625, -0.015625], 0.0), OPAQUE_BLUE);
     out.push(read_path_core(
         "outside_hull_unbounded",
-        "band_input@3",
+        "band_input@4",
         one(&b, view_c()),
         (32, 32),
         Samples::These((0..16).filter(|&s| s != 1).collect()),

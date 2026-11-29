@@ -1326,7 +1326,7 @@ under input motion, the test is as above. Where the fill's cover is `Either` (§
 when it lies within `2 R_f(k)` of the stroke's own unadjusted key or of the key it takes where both
 cover, `R_f(k)` being the bound `stroke_on_own_fill@2` states there, the larger of the two.
 
-Why: `band_input@3` and `stroke_on_own_fill@2` already admit both keys there, since the core may
+Why: `band_input@4` and `stroke_on_own_fill@2` already admit both keys there, since the core may
 keep the stroke's own key. A test naming one `o` would fail an outcome the contract admits. This
 closes a gap in the test's text and relaxes no bound.
 
@@ -2287,6 +2287,10 @@ A shift of two levels in a two-stop gradient whose window spans less than one le
   It composites by this section's arithmetic, never through the core's resolve, and never from its
   resolved colours.
 - **Colours from XF.** With the oracle's colours, it computes them by the rules above from XF.
+- **A lit triangle whose plane states no bound.** Where the three-corner plane (§6) through a lit
+  mesh triangle's corner colours states no bound in some channel (its determinant within its
+  rounding or the margin, as a triangle seen edge-on has it), no known plane gives the triangle's
+  bytes, and the oracle computes no colour for it: its colour is unknown, as a gradient's is.
 - **Alpha.** Every Cairo-painted op's alpha goes through `alpha_round@1`.
 
 ## 10. Camera-facing labels

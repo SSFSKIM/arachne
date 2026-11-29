@@ -7,7 +7,7 @@
 use arachne_core::xf::{Affine, LightModel};
 
 use crate::camera::{FrameMap, Projection};
-use crate::depth::three_corner_plane;
+use crate::depth::{ScreenKey, three_corner_plane};
 
 /// A fragment's colour as the oracle states it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -205,24 +205,33 @@ pub fn lit_corners(
     Some(out)
 }
 
-/// A lit triangle's bytes at a pixel: the corners interpolated as planes on the pixel plane
-/// through its mapped corners `at`, read at each of `points` (the samples the fragment may cover);
-/// the least and most bytes over them. Exact where `points` are the covered samples' centroid.
-pub fn lit_bytes(
-    linear: bool,
-    corners: &[[f64; 3]; 3],
-    at: [[f64; 2]; 3],
-    alpha: f64,
-    points: &[[f64; 2]],
-) -> ([u8; 4], [u8; 4]) {
-    let planes: [_; 3] = std::array::from_fn(|ch| {
+/// A lit triangle's corner colours as planes on the pixel plane through its mapped corners `at`,
+/// one per channel; `None` where a channel's plane states no bound (§6, a plane through three keyed
+/// corners: its determinant within its rounding or the margin, as a triangle seen edge-on has it),
+/// so that no bytes are read from it and its colour is one this oracle does not compute.
+pub fn lit_planes(corners: &[[f64; 3]; 3], at: [[f64; 2]; 3]) -> Option<[ScreenKey; 3]> {
+    let fits: [(ScreenKey, f64); 3] = std::array::from_fn(|ch| {
         three_corner_plane(
             at,
             [corners[0][ch], corners[1][ch], corners[2][ch]],
             [0.0; 3],
         )
-        .0
     });
+    if fits.iter().any(|(_, bound)| !bound.is_finite()) {
+        return None;
+    }
+    Some(fits.map(|(plane, _)| plane))
+}
+
+/// A lit triangle's bytes at a pixel: its channels' planes ([`lit_planes`]) read at each of
+/// `points` (the samples the fragment may cover); the least and most bytes over them. Exact where
+/// `points` are the covered samples' centroid.
+pub fn lit_bytes(
+    linear: bool,
+    planes: &[ScreenKey; 3],
+    alpha: f64,
+    points: &[[f64; 2]],
+) -> ([u8; 4], [u8; 4]) {
     let bytes = |p: [f64; 2]| {
         let v: [f64; 3] = std::array::from_fn(|ch| {
             let v = clamp01(planes[ch].at(p[0], p[1]));

@@ -80,7 +80,8 @@ LABEL = {
     7: "lines@1",
     8: "near_parallel@1",
 }
-#: A fragment's colour kind (``COLR``): a gradient, not computed; one solid; per pixel (``COLP``).
+#: A fragment's colour kind (``COLR``): not computed (a gradient, a shaded path, or a lit triangle
+#: whose plane states no bound; named for the first); one solid; per pixel (``COLP``).
 COLOUR_KIND = {0: "gradient", 1: "solid", 2: "per_pixel"}
 #: A pair's edge bits.
 EDGE_WEAK, EDGE_A_FRONT, EDGE_B_FRONT = 1, 2, 4

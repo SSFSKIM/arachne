@@ -16,7 +16,7 @@ use crate::depth::{
 };
 use crate::draw::{FaceLists, MeshItem, PathItem, Pivot, Placing, PointsItem};
 use crate::flatten::Ring;
-use crate::shift::{Shift, U, departure_of, depth_share};
+use crate::shift::{Shift, U, centre_share, departure_of};
 
 /// Why a sample's key is not bounded: `band_unbounded` or `curve_recut` (contract §6), or
 /// `pivot_unknown`: a pre-projected record's pivot with no first point to move it by (§2).
@@ -636,7 +636,7 @@ fn world_s(
         - m2 * pr.d)
         .abs();
     let hull = PlaneHull::of(plane, points);
-    // A read outside a hull no wider than `2 τ_P` is unbounded (contract §6, `band_input@3`).
+    // A read outside a hull no wider than `2 τ_P` is unbounded (contract §6, `band_input@4`).
     let theta = if hull.width > 2.0 * tau {
         2.0 * tau / hull.width
     } else {
@@ -659,10 +659,11 @@ fn carried_centre_delta(pr: &Projection, g: f64) -> f64 {
 }
 
 /// The facing model through a world `centre` (contract §5, `facing_plane@1`): its plane keyed
-/// with min_cos 0 where it keys, else the centre's own key everywhere; `S` from `ds(Δ_c)`.
+/// with min_cos 0 where it keys, else the centre's own key everywhere; `S` from the centre's share
+/// `ds_c(Δ_c)` (§6, `band_input@4`), 0 behind the eye.
 fn facing_model(pr: &Projection, map: &FrameMap, centre: [f64; 3], delta_c: f64) -> Model {
     let q = pr.rotated(centre);
-    let ds = depth_share(pr, delta_c, std::iter::once(q[2]));
+    let ds = centre_share(pr, delta_c, q[2]);
     if !ds.is_finite() {
         return Model::Unbounded;
     }
