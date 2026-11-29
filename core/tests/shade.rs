@@ -9,6 +9,7 @@ use arachne_core::shade::{
     SoftDiffuse, ce_face_stops, ce_face_stops_decided, ce_shaded_rgb, decided_normals,
 };
 use arachne_core::stream::Stream;
+use arachne_core::xf::wire::{decode_delta, encode_delta};
 use arachne_core::xf::*;
 
 /// NumPy takes `** 3` and the norms from the platform and BLAS; the core multiplies and takes the
@@ -268,6 +269,14 @@ fn shaded_path(points: &[[f64; 3]], normals: Option<[[f64; 3]; 2]>) -> (Shape, R
 
 /// A stream holding `view` and `record`, every part of it in the order.
 fn stream_with(view: View, shapes: Vec<Shape>, paints: Vec<Stops>, record: Record) -> Stream {
+    let mut s = Stream::new();
+    s.apply(&delta_with(view, shapes, paints, record))
+        .expect("a valid scene");
+    s
+}
+
+/// The delta [`stream_with`] applies.
+fn delta_with(view: View, shapes: Vec<Shape>, paints: Vec<Stops>, record: Record) -> Delta {
     let parts = match &record.body {
         Body::FaceGroup(f) => f.uv.len() as u32,
         _ => 1,
@@ -286,9 +295,7 @@ fn stream_with(view: View, shapes: Vec<Shape>, paints: Vec<Stops>, record: Recor
             .collect(),
     );
     d.set = vec![record];
-    let mut s = Stream::new();
-    s.apply(&d).expect("a valid scene");
-    s
+    d
 }
 
 fn with_opacity(stops: [[f64; 4]; 2]) -> [[f64; 4]; 2] {
@@ -436,4 +443,306 @@ fn an_unshaded_or_pre_projected_path_has_no_entry() {
     assert!(pre.face_stops(&[1]).unwrap().is_empty());
     // A slot the stream holds no record for has none either.
     assert!(pre.face_stops(&[7]).unwrap().is_empty());
+}
+
+// A path's lit corner whose chord is exactly zero: CE's own normal there, carried by the writer.
+
+type V3 = [f64; 3];
+
+/// A straight cubic from `a` to `b` as `Text` closes a contour (`add_line_to`): its handles a
+/// third and two thirds of the way.
+fn line(a: V3, b: V3) -> [V3; 4] {
+    [
+        a,
+        std::array::from_fn(|k| (a[k] + a[k] + b[k]) / 3.0),
+        std::array::from_fn(|k| (a[k] + b[k] + b[k]) / 3.0),
+        b,
+    ]
+}
+
+/// A contour of straight cubics through `corners`, back to the first, then the cubic of no length
+/// `Text` closes each contour with.
+fn contour(corners: &[V3]) -> Vec<V3> {
+    let mut out = Vec::new();
+    for (i, a) in corners.iter().enumerate() {
+        out.extend(line(*a, corners[(i + 1) % corners.len()]));
+    }
+    out.extend(line(corners[0], corners[0]));
+    out
+}
+
+/// A glyph of one contour, wound clockwise in the xy-plane (its Newell normal faces away from
+/// the light): an `l` with a slanted first edge. Its first corner's chord three back is exactly
+/// zero (the closing cubic).
+fn glyph_one_contour() -> Vec<V3> {
+    contour(&[
+        [0.0, 0.0, 0.0],
+        [0.25, 2.0, 0.0],
+        [0.75, 2.0, 0.0],
+        [0.5, 0.0, 0.0],
+    ])
+}
+
+/// A glyph of two contours: a clockwise triangle and a counter-clockwise lens inside it, each
+/// closed as `Text` closes it. With 28 points its end corner is point 12, the start of the
+/// triangle's closing cubic: the chord three on is exactly zero.
+fn glyph_two_contours() -> Vec<V3> {
+    let (b0, b1) = ([0.4, 0.7, 0.0], [0.4, 1.3, 0.0]);
+    let mut out = contour(&[[0.0, 0.0, 0.0], [0.0, 2.0, 0.0], [1.5, 1.0, 0.0]]);
+    out.extend([b0, [0.8, 0.8, 0.0], [0.8, 1.2, 0.0], b1]);
+    out.extend([b1, [0.3, 1.2, 0.0], [0.3, 0.8, 0.0], b0]);
+    out.extend(line(b0, b0));
+    out
+}
+
+/// `points` stood up as text placed in space is: turned a quarter about the x-axis (y to z).
+fn stood(points: &[V3]) -> Vec<V3> {
+    points.iter().map(|p| [p[0], -p[2], p[1]]).collect()
+}
+
+/// CE 0.20.1's `Polygon((0,0,0), (0,1,0), (1,1,0.5), (1,0,0.5), (0,0,0))`: a tilted quad given its
+/// first vertex again, so its last cubic has no length. Its points as CE makes them.
+fn polygon_repeating_its_first_vertex() -> Vec<V3> {
+    let third = 0.3333333333333333;
+    let two_thirds = 0.6666666666666666;
+    vec![
+        [0.0, 0.0, 0.0],
+        [0.0, third, 0.0],
+        [0.0, two_thirds, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [third, 1.0, 0.16666666666666666],
+        [two_thirds, 1.0, third],
+        [1.0, 1.0, 0.5],
+        [1.0, 1.0, 0.5],
+        [1.0, 0.6666666666666667, 0.5],
+        [1.0, 0.33333333333333337, 0.5],
+        [1.0, 0.0, 0.5],
+        [1.0, 0.0, 0.5],
+        [0.6666666666666667, 0.0, 0.33333333333333337],
+        [0.33333333333333337, 0.0, 0.16666666666666669],
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+    ]
+}
+
+/// CE 0.20.1's colours at the two lit corners of each case, `RED`'s colour lit from `LIGHT`:
+/// `get_shaded_rgb(RED, points[i], get_3d_vmob_unit_normal(m, i), LIGHT)` for `i` its start and
+/// end corner, computed by CE 0.20.1 itself on the points above.
+const CE_ONE_CONTOUR: [V3; 2] = [
+    [0.9433435811729972, 0.3433435811729972, 0.2933435811729972],
+    [0.7422293942398298, 0.14222939423982975, 0.09222939423982973],
+];
+const CE_ONE_CONTOUR_STOOD: [V3; 2] = [
+    [0.8786393693438829, 0.27863936934388284, 0.2286393693438828],
+    [0.7421442408490706, 0.14214424084907057, 0.09214424084907055],
+];
+const CE_TWO_CONTOURS: [V3; 2] = [
+    [0.7283282094135015, 0.12832820941350143, 0.07832820941350141],
+    [0.9433435811729972, 0.3433435811729972, 0.2933435811729972],
+];
+const CE_TWO_CONTOURS_STOOD: [V3; 2] = [
+    [0.7477512646624426, 0.14775126466244254, 0.09775126466244252],
+    [1.0605081119416815, 0.46050811194168145, 0.41050811194168146],
+];
+const CE_POLYGON: [V3; 2] = [
+    [0.9433435811729972, 0.3433435811729972, 0.2933435811729972],
+    [0.687097932268335, 0.08709793226833495, 0.03709793226833494],
+];
+
+/// The normals the stream decides for a shaded path of `points` in CE's light (what its writer
+/// carries), and the fill's two stops the drawer paints it with when they are carried.
+fn carried(points: &[V3]) -> (Vec<V3>, [[f64; 4]; 2]) {
+    let (shape, record) = shaded_path(points, None);
+    let s = stream_with(shading_view(true), vec![shape], Vec::new(), record);
+    let normals = s.normals(&[1], GRID).unwrap()[&1].clone();
+    assert_eq!(normals.len(), 2, "{normals:?}");
+    let (shape, record) = shaded_path(points, Some([normals[0], normals[1]]));
+    let s = stream_with(shading_view(true), vec![shape], Vec::new(), record);
+    let found = s.face_stops(&[1]).unwrap()[&1].clone();
+    let [Some([_, Some(fill), _])] = found.as_slice() else {
+        panic!("{found:?}")
+    };
+    (normals, *fill)
+}
+
+/// A shaded glyph of one contour or two, flat or stood up in space, and a polygon given its first
+/// vertex again, are drawn with CE 0.20.1's colours at both lit corners: where a chord is exactly
+/// zero (`Text`'s closing cubic, the repeated vertex) the writer carries CE's own normal there,
+/// the other chord turned toward +z, not the zero vector the face's Newell normal would light.
+#[test]
+fn a_paths_corner_whose_chord_is_exactly_zero_is_lit_as_ce_lights_it() {
+    let cases: [(&str, Vec<V3>, [V3; 2]); 5] = [
+        ("one contour", glyph_one_contour(), CE_ONE_CONTOUR),
+        (
+            "one contour, stood",
+            stood(&glyph_one_contour()),
+            CE_ONE_CONTOUR_STOOD,
+        ),
+        ("two contours", glyph_two_contours(), CE_TWO_CONTOURS),
+        (
+            "two contours, stood",
+            stood(&glyph_two_contours()),
+            CE_TWO_CONTOURS_STOOD,
+        ),
+        ("polygon", polygon_repeating_its_first_vertex(), CE_POLYGON),
+    ];
+    for (name, points, want) in cases {
+        let (normals, fill) = carried(&points);
+        assert!(
+            normals.iter().all(|n| *n != [0.0; 3]),
+            "{name}: {normals:?}"
+        );
+        for (k, corner) in want.iter().enumerate() {
+            assert_eq!(fill[k][3], OPACITY, "{name}");
+            for c in 0..3 {
+                let err = (fill[k][c] - corner[c]).abs();
+                assert!(
+                    err <= REL,
+                    "{name}, corner {k}: {fill:?} against CE's {want:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The exactly-zero chord is CE's, not the snap's: a corner a float's noise off its neighbour (a
+/// sphere's pole drawn as a path) keeps the degenerate rule and its face's light, as does a corner
+/// whose two chords are both zero.
+#[test]
+fn a_corner_only_a_floats_noise_or_nothing_from_both_neighbours_keeps_the_faces_light() {
+    let (normals, _) = carried(&pole_face());
+    assert_eq!(normals, decided_normals(&pole_face(), GRID).to_vec());
+    assert_eq!(normals[1], [0.0; 3]);
+    // A cubic of no length, then a contour from and back to its point: corner 0's chords, three
+    // on and three back, are both exactly zero (CE's `DOWN`).
+    let p = [0.5, 0.5, 0.0];
+    let both = [
+        line(p, p).to_vec(),
+        contour(&[p, [1.5, 0.5, 0.0], [0.5, 1.5, 0.0]]),
+    ]
+    .concat();
+    let (normals, _) = carried(&both);
+    assert_eq!(normals[0], [0.0; 3]);
+    assert_eq!(normals, decided_normals(&both, GRID).to_vec());
+}
+
+/// A cone's apex face, laid as `Surface` lays it: its two apex corners exactly one point.
+fn apex_faces(nu: usize) -> Vec<V3> {
+    let apex = [0.0, 0.0, 1.6];
+    let base = |i: usize| {
+        let u = std::f64::consts::TAU * i as f64 / nu as f64;
+        [0.8 * libm::cos(u), 0.8 * libm::sin(u), 0.0]
+    };
+    let mut out = Vec::new();
+    for i in 0..nu {
+        let corners = [apex, apex, base(i + 1), base(i)];
+        for (k, a) in corners.iter().enumerate() {
+            out.extend(line(*a, corners[(k + 1) % 4]));
+        }
+    }
+    out
+}
+
+/// A face group's faces keep the degenerate rule where a chord is exactly zero: a cone's apex
+/// and a sphere's pole are lit by the face's own normal, never CE's star of chord-turned normals.
+#[test]
+fn a_face_groups_apex_keeps_the_faces_light() {
+    let nu = 8;
+    let points = apex_faces(nu);
+    let shape = Shape::new(ShapeData::Path {
+        points: points.clone(),
+    });
+    let fills = Stops::new(vec![[1.0, 0.5, 0.0, 1.0]; nu]);
+    let mut r = Record::new(RecordKind::FaceGroup, 1, 101);
+    r.geometry.shape_a = Some(shape.key());
+    r.depth.space = Space::World;
+    r.depth.shade_in_3d = true;
+    r.body = Body::FaceGroup(FaceGroup {
+        uv: (0..nu as u32).map(|i| [i, 0]).collect(),
+        grid: [nu as u32, 1],
+        fill: fills.key(),
+        stroke: None,
+        face_ends: Vec::new(),
+        face_widths: Vec::new(),
+    });
+    let s = stream_with(shading_view(true), vec![shape], vec![fills], r);
+    let normals = s.normals(&[1], GRID).unwrap()[&1].clone();
+    let want: Vec<V3> = points
+        .chunks(16)
+        .flat_map(|face| decided_normals(face, GRID))
+        .collect();
+    assert_eq!(normals, want);
+    // Corner 0 of every face is at the apex, its chord three on exactly zero: kept degenerate.
+    assert!(
+        normals.iter().step_by(2).all(|n| *n == [0.0; 3]),
+        "{normals:?}"
+    );
+}
+
+/// A stream with no shaded path whose lit-corner chord is exactly zero is written as before:
+/// the same normals, the same bytes, the same minor (XF 1.2, which first carried `normals`).
+#[test]
+fn a_stream_without_an_exactly_zero_chord_is_written_as_before() {
+    let paths = [
+        helix(0.01, 40),
+        pole_face(),
+        common::square_points(0.5),
+        snapped(&helix(0.01, 400)),
+    ];
+    for points in paths {
+        let (shape, record) = shaded_path(&points, None);
+        let s = stream_with(shading_view(true), vec![shape], Vec::new(), record);
+        let normals = s.normals(&[1], GRID).unwrap()[&1].clone();
+        let before = decided_normals(&points, GRID);
+        assert_eq!(normals, before.to_vec());
+        let written = |n: [V3; 2]| {
+            let (shape, record) = shaded_path(&points, Some(n));
+            encode_delta(&delta_with(
+                shading_view(true),
+                vec![shape],
+                Vec::new(),
+                record,
+            ))
+        };
+        let bytes = written([normals[0], normals[1]]);
+        assert_eq!(bytes, written(before));
+        assert_eq!(decode_delta(&bytes).unwrap().version, (1, 2));
+    }
+}
+
+/// A shaded glyph's record carries CE's normal in the field it always had: the same minor and the
+/// same length as with the zero vector there, only the value differs.
+#[test]
+fn a_shaded_glyph_carries_ces_normal_in_the_existing_field() {
+    let points = glyph_one_contour();
+    let (normals, _) = carried(&points);
+    let before = decided_normals(&points, GRID);
+    assert_eq!(
+        before[0], [0.0; 3],
+        "the closing cubic's corner, decided degenerate before"
+    );
+    assert_eq!(
+        normals[0],
+        [0.0, 0.0, 1.0],
+        "CE's: the long chord turned toward +z"
+    );
+    assert_eq!(normals[1], before[1]);
+    let written = |n: [V3; 2]| {
+        let (shape, record) = shaded_path(&points, Some(n));
+        encode_delta(&delta_with(
+            shading_view(true),
+            vec![shape],
+            Vec::new(),
+            record,
+        ))
+    };
+    let (now, then) = (written([normals[0], normals[1]]), written(before));
+    assert_eq!(decode_delta(&now).unwrap().version, (1, 2));
+    assert_eq!(decode_delta(&then).unwrap().version, (1, 2));
+    assert_eq!(now.len(), then.len());
+    assert_ne!(now, then);
 }
