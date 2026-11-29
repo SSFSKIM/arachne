@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import gc
 from collections import Counter
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -33,6 +34,8 @@ from arachne import (
 )
 from arachne.mobject.three_d.three_dimensions import _share_equal_values
 from arachne.mobject.values import FrozenColors, FrozenPoints, FrozenVector, Paint
+from arachne.timeline import origins
+from arachne.timeline.origins import ORIGINS
 
 from .conftest import render
 
@@ -277,3 +280,43 @@ def test_values_are_shared_only_when_exactly_equal():
     assert width_float.fill_rgbas is mobs[0].fill_rgbas
     assert negative_zero.stroke_rgbas is mobs[0].stroke_rgbas
     assert int_fill.fill_rgbas is not float_fill.fill_rgbas
+
+
+def _tagged(levers: bool) -> list[tuple]:
+    """The origin of every mobject a Surface made at one line of this file,
+    while tagging.
+    """
+    with ORIGINS.kept():
+        ORIGINS.start(str(Path(__file__).parent), __file__)
+        with tempconfig({"speed_levers": levers}):
+            surface = Surface(_wave, resolution=(4, 3))  # one line for both
+        found = [ORIGINS.get(mob) for mob in surface.get_family()]
+    assert all(origin is not None for origin in found)
+    return [(o.id, o.source_line, o.scene_line) for o in found]
+
+
+def test_a_surface_s_mobjects_have_the_same_origins_with_the_levers_on_and_off():
+    on, off = _tagged(True), _tagged(False)
+    assert on == off
+    assert len({origin_id for origin_id, _, _ in on}) == len(on)
+
+
+@pytest.mark.parametrize("levers", [True, False], ids=["on", "off"])
+def test_with_the_levers_on_a_surface_finds_its_faces_scene_line_once(
+    levers, monkeypatch
+):
+    calls = []
+    find = origins.scene_location
+
+    def counted(*args):
+        calls.append(args)
+        return find(*args)
+
+    monkeypatch.setattr(origins, "scene_location", counted)
+    _tagged(levers)
+    faces = 4 * 3
+    if levers:
+        assert len(calls) < faces
+    else:
+        # Each face, the Surface and the group its faces are made in.
+        assert len(calls) == faces + 2

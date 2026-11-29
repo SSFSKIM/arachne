@@ -17,6 +17,7 @@ __all__ = [
 ]
 
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Literal, Self
 
 import numpy as np
@@ -28,6 +29,7 @@ from arachne.mobject.geometry.polygram import Square
 from arachne.mobject.mobject import *
 from arachne.mobject.types.vectorized_mobject import VectorizedPoint, VGroup, VMobject
 from arachne.mobject.values import FrozenArray, FrozenPoints, Paint, _immutable, adopt
+from arachne.timeline.origins import ORIGINS
 from arachne.utils.color import (
     BLUE,
     BLUE_D,
@@ -378,28 +380,31 @@ class Surface(VGroup):
         u_values, v_values = self._get_u_values_and_v_values()
         faces = VGroup()
         self.list_of_faces = []
-        for i in range(len(u_values) - 1):
-            for j in range(len(v_values) - 1):
-                u1, u2 = u_values[i : i + 2]
-                v1, v2 = v_values[j : j + 2]
-                face = ThreeDVMobject()
-                face.set_points_as_corners(
-                    [
-                        [u1, v1, 0],
-                        [u2, v1, 0],
-                        [u2, v2, 0],
-                        [u1, v2, 0],
-                        [u1, v1, 0],
-                    ],
-                )
-                faces.add(face)
-                face.u_index = i
-                face.v_index = j
-                face.u1 = u1
-                face.u2 = u2
-                face.v1 = v1
-                face.v2 = v2
-                self.list_of_faces.append(face)
+        # Every face is made at one line of this method, for the same caller:
+        # with the speed levers on, its scene line is found once.
+        with ORIGINS.one_location() if config.speed_levers else nullcontext():
+            for i in range(len(u_values) - 1):
+                for j in range(len(v_values) - 1):
+                    u1, u2 = u_values[i : i + 2]
+                    v1, v2 = v_values[j : j + 2]
+                    face = ThreeDVMobject()
+                    face.set_points_as_corners(
+                        [
+                            [u1, v1, 0],
+                            [u2, v1, 0],
+                            [u2, v2, 0],
+                            [u1, v2, 0],
+                            [u1, v1, 0],
+                        ],
+                    )
+                    faces.add(face)
+                    face.u_index = i
+                    face.v_index = j
+                    face.u1 = u1
+                    face.u2 = u2
+                    face.v1 = v1
+                    face.v2 = v2
+                    self.list_of_faces.append(face)
         faces.set_fill(color=self.fill_color, opacity=self.fill_opacity)
         faces.set_stroke(
             color=self.stroke_color,
