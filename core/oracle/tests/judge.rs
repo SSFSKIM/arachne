@@ -12,6 +12,10 @@ use arachne_oracle::decide::decide_at;
 use judge::{Entry, Reported, Verdict, judge};
 use scenes::*;
 
+/// A depth 2^-22 short of the eye's plane at focal distance 20: within a carried centre's departure
+/// on §12's grid, g/2 = 2^-21, of the eye, where a centre's share states no bound (§6).
+const PIVOT_AT_THE_EYE: f64 = 20.0 - 1.0 / 4_194_304.0;
+
 #[test]
 fn a_samples_order_is_a_permutation_of_its_present_fragments() {
     // Two opaque squares: `A` on z = 0, `B` nearer on z = 2, both covering pixel (32, 32) whole.
@@ -58,14 +62,15 @@ fn a_samples_order_is_a_permutation_of_its_present_fragments() {
 #[test]
 fn a_lone_fragment_whose_key_states_no_bound_is_unable_not_agreement() {
     // §6: a fragment with no key bounded at a sample is `truth_unable` there, a pair or none. One
-    // pre-projected square, its pivot at z = 25, behind the eye at focal distance 20: its points
-    // are kept as given, so its screen shift is the grid's and it covers, but the facing plane
-    // through its pivot has no depth share, so its keys state no bound (`BAND` status 2), and
-    // alone it makes no pair. Reported alone, it is not judged.
+    // pre-projected square, its pivot 2^-22 short of the eye's plane at focal distance 20, within
+    // its carried departure g/2 = 2^-21 of it: its points are kept as given, so its screen shift
+    // is the grid's and it covers, but the facing plane through its pivot has no depth share, so
+    // its keys state no bound (`BAND` status 2), and alone it makes no pair. Reported alone, it
+    // is not judged.
     let mut b = Build::new(true);
     b.pre_projected(rect([-6.0, 6.0], [-6.0, 6.0], 0.0), OPAQUE_RED)
         .depth
-        .fixed_orientation_centre = Some([0.0, 0.0, 25.0]);
+        .fixed_orientation_centre = Some([0.0, 0.0, PIVOT_AT_THE_EYE]);
     let d = decide_at(&[b.delta(1, view_c())], 1, None).unwrap();
     let (x, y) = (32, 32);
     let f = &d.fragments[0];
@@ -100,6 +105,80 @@ fn a_lone_fragment_whose_key_states_no_bound_is_unable_not_agreement() {
     }
     // A `curve_recut` read is unable only where a pair reads it: W's `stroke_under_own_fill`
     // twin, judged by `own_layers@1` alone, stays judged (`contract_mutation`).
+}
+
+#[test]
+fn a_label_whose_centre_is_behind_the_eye_is_judged_against_what_it_covers() {
+    // §6, a centre's share (`band_input@4`): behind the eye the factor is the constant 1e6 under
+    // every move the snap allows, so a camera-facing label whose centre lies there keys −1e6 with
+    // no input term, and its carried offset moves through that constant factor. W5's label about
+    // (0, 0, 25), behind the eye at focal distance 20, over an opaque square on z = 0: the centre
+    // is on the sight axis, so its offset is 0 and the label is drawn as placed, its screen shift
+    // under 3 px. Its keys are bounded with S = 0, it covers pixel (32, 32) whole, and the order
+    // with the label in front is agreement there, the square in front a mismatch. Under
+    // `band_input@3` the centre stated no bound: the label was unbounded (`FRAG` flag bit 0) and
+    // every sample it reached was `truth_unable`, the square's included.
+    let mut b = Build::new(true);
+    b.fill(rect([-6.0, 6.0], [-6.0, 6.0], 0.0), OPAQUE_RED);
+    b.label([0.0, 0.0, 25.0]);
+    let d = decide_at(&[b.delta(1, view_c())], 1, None).unwrap();
+    assert_eq!(d.header.status, 0, "{:?}", d.refused);
+    let (x, y) = (32, 32);
+    let label = d
+        .fragments
+        .iter()
+        .find(|f| f.slot == 1)
+        .expect("the label has a fragment");
+    assert_eq!(
+        label.flags & arachne_oracle::out::FLAG_UNBOUNDED,
+        0,
+        "the label is unbounded (screen shift {} px)",
+        label.epsilon
+    );
+    let row = d
+        .bands
+        .iter()
+        .find(|r| (r.x, r.y, r.fragment, r.which) == (x, y, label.id, 0))
+        .expect("the label's own row at (32, 32)");
+    assert_eq!(row.status, [1; 16]);
+    for s in 0..16 {
+        assert_eq!(row.o[s], -1e6, "sample {s}");
+        assert_eq!((row.s_minus[s], row.s_plus[s]), (0.0, 0.0), "sample {s}");
+    }
+    let entries: Vec<Entry> = [0, 1]
+        .map(|slot| {
+            let f = d.fragments.iter().find(|f| f.slot == slot).unwrap();
+            let c = d
+                .covers
+                .iter()
+                .find(|c| (c.x, c.y, c.fragment) == (x, y, f.id))
+                .unwrap();
+            assert_eq!(c.cover, [1; 16], "slot {slot}");
+            Entry {
+                identity: (f.object, f.part, f.layer, f.sub),
+                cells: c.cell_hi,
+            }
+        })
+        .into();
+    let report = |order: Vec<usize>| Reported {
+        x,
+        y,
+        entries: entries.clone(),
+        order: vec![order; 16],
+    };
+    for s in 0..16 {
+        assert_eq!(
+            judge(&d, &report(vec![1, 0]), s),
+            Verdict::Agree,
+            "sample {s}"
+        );
+        let square_first = judge(&d, &report(vec![0, 1]), s);
+        assert!(
+            matches!(square_first, Verdict::Mismatch(_)),
+            "sample {s}: {}",
+            square_first.word()
+        );
+    }
 }
 
 #[test]
