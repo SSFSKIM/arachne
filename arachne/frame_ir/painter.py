@@ -35,6 +35,7 @@ __all__ = [
     "fall_back",
     "fell_back",
     "owned",
+    "owner_entered",
     "owning",
     "painter_kind",
     "painter_for",
@@ -815,6 +816,11 @@ class Owner:
 _OWNERS: list[Owner] = []
 
 
+def owner_entered() -> bool:
+    """Whether an :class:`Owner` is entered: whatever draws now, draws for it."""
+    return bool(_OWNERS)
+
+
 @contextlib.contextmanager
 def owning(*, join: bool = False) -> Iterator[None]:
     """Within: an owner of its own entered (:class:`Owner`), released on
@@ -822,7 +828,7 @@ def owning(*, join: bool = False) -> Iterator[None]:
     goes on after it: inside an owner already entered, the painters are
     that owner's.
     """
-    if join and _OWNERS:
+    if join and owner_entered():
         yield
         return
     owner = Owner()
@@ -836,7 +842,9 @@ def owning(*, join: bool = False) -> Iterator[None]:
 def owned(key: Any, let_go: Callable[[Any], None]) -> None:
     """An entry keyed by ``key`` was made in a painter registry: the
     innermost :class:`Owner` lets go of it with ``let_go(key)`` when
-    released. With no owner entered, it stays for as long as its key lives.
+    released. Whatever draws a scene draws under an owner (a render, a
+    session, a drawing made outside both, ``Drawing``, ``update_frame``);
+    an entry made under none stays for as long as its key lives.
     """
     if _OWNERS:
         _OWNERS[-1]._made.append((weakref.ref(key), let_go))

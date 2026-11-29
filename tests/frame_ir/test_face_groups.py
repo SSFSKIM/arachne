@@ -241,11 +241,14 @@ def test_a_static_surface_is_one_face_group_while_another_mobject_moves(
     _assert_grouped(frames[-1], scene.surface)
 
 
-def test_a_static_picture_drawn_after_the_scene_groups_the_faces_it_held():
+def test_a_static_picture_drawn_after_the_scene_groups_the_faces_it_held(
+    monkeypatch,
+):
     """A play's static picture drawn from the record once the scene has run
     (as a render whose plays wait for its workers draws it) groups the
     surface's faces as the play held them, not as the scene left them.
     """
+    keep_painters(monkeypatch)
     from arachne import tempconfig
     from arachne.timeline.draw import Drawing
 
