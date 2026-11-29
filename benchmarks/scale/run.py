@@ -7,8 +7,9 @@ Usage::
         [--light ce|soft] [--json FILE] [--save DIR | --xf DIR]
     python benchmarks/scale/run.py --smoke
 
-Each scene (``scenes.py``: 10,000 shaded spheres orbiting, 10,000 arrows,
-100,000 points) is built as XF before anything is timed. The process is then
+Each scene (``scenes.py``: 10,000 shaded spheres orbiting, 10,000 arrows
+under a turning 3D camera, the same under a still 2D one (``arrows_flat``, not
+run by default), 100,000 points) is built as XF before anything is timed. The process is then
 pinned to ``--cpus`` (Linux; elsewhere it says it is not pinned), each frame
 is applied to one ``arachne_core.Stream`` and drawn with its tiles spread
 over ``--threads`` threads, and "per frame" is the wall time of that draw

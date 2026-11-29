@@ -149,11 +149,13 @@ def _extracted(
     size: tuple[int, int],
     light: str,
     encode: bool,
+    flat: bool = False,
 ) -> Built:
     """``mobject``'s frames as the core path extracts them, a 3D camera
-    turning about it.
+    turning about it, or ``flat``, a 2D camera still before it.
     """
     from arachne import tempconfig
+    from arachne.camera.camera import Camera
     from arachne.camera.three_d_camera import ThreeDCamera
     from arachne.frame_ir.canonical import Canonical, canonical_order, frame_grid
     from arachne.frame_ir.extract import FrameStream, batching
@@ -163,12 +165,13 @@ def _extracted(
     # Arrows and points are not shaded: ``light`` does not reach them.
     del light
     with tempconfig({"pixel_width": size[0], "pixel_height": size[1]}):
-        camera = ThreeDCamera(phi=1.05, theta=-np.pi / 2)
+        camera = Camera() if flat else ThreeDCamera(phi=1.05, theta=-np.pi / 2)
         stream, batches, canonical = FrameStream(), Instancing(), Canonical()
         groups = [("moving", [mobject])]
         with batching() as tally:
             for k in range(frames):
-                camera.set_theta(-np.pi / 2 + 0.01 * k)
+                if not flat:
+                    camera.set_theta(-np.pi / 2 + 0.01 * k)
                 grid = frame_grid(camera)
                 with canonical_order(camera, grid):
                     made = stream.frame(camera, groups, t=Fraction(k, 15))
@@ -185,7 +188,13 @@ def _extracted(
 
 
 def arrows(
-    n: int, frames: int, *, size: tuple[int, int], light: str, encode: bool = True
+    n: int,
+    frames: int,
+    *,
+    size: tuple[int, int],
+    light: str,
+    encode: bool = True,
+    flat: bool = False,
 ) -> Built:
     from arachne import ArrowVectorField
 
@@ -196,14 +205,22 @@ def arrows(
         y_range=[-3.6, 3.6, 7.2 / (side - 1)],
     )
     return _extracted(
-        "arrows",
+        "arrows_flat" if flat else "arrows",
         field_,
         len(field_.submobjects),
         frames,
         size=size,
         light=light,
         encode=encode,
+        flat=flat,
     )
+
+
+def arrows_flat(
+    n: int, frames: int, *, size: tuple[int, int], light: str, encode: bool = True
+) -> Built:
+    """The arrow field under a 2D camera, still."""
+    return arrows(n, frames, size=size, light=light, encode=encode, flat=True)
 
 
 def points(
@@ -220,7 +237,12 @@ def points(
     return _extracted("points", cloud, n, frames, size=size, light=light, encode=encode)
 
 
-SCENES = {"spheres": spheres, "arrows": arrows, "points": points}
+SCENES = {
+    "spheres": spheres,
+    "arrows": arrows,
+    "arrows_flat": arrows_flat,
+    "points": points,
+}
 
 #: Each scene's count as the benchmark states it.
-COUNTS = {"spheres": 10_000, "arrows": 10_000, "points": 100_000}
+COUNTS = {"spheres": 10_000, "arrows": 10_000, "arrows_flat": 10_000, "points": 100_000}
