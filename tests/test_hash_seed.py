@@ -1,7 +1,7 @@
 """The suite runs at one hash seed: ``str`` and ``bytes`` hashes are salted per
 process unless ``PYTHONHASHSEED`` is set, and iterating a set of them orders
-some scenes' drawing (TransformMatchingParts' keys, QuickHull's facets), so a
-frame compares byte for byte only at one seed.
+some scenes' drawing (TransformMatchingParts' keys), so a frame compares byte
+for byte only at one seed.
 """
 
 from __future__ import annotations

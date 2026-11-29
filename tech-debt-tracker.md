@@ -238,18 +238,6 @@ lifted.
   version has not changed since the last play, so a capture keys only what
   moved.
 
-## Convex hulls (`arachne/utils/qhull.py`)
-
-- **A convex hull's points come out in an order that differs between
-  processes.** The hull walks sets of points and facets; a point hashes by
-  its coordinates' bytes, so the sets iterate in an order that follows the
-  process's string hash seed, and `ConvexHull` and `ConvexHull3D` build
-  their points in that order. Two processes of one scene with a hull never
-  key it alike (one process, or a fixed `PYTHONHASHSEED`, does). The fix:
-  iterate the facets in a sorted order. The comparison across processes
-  leaves the two classes out for it:
-  `tests/timeline/key_scenes.py` (`UNSTABLE_ACROSS_PROCESSES`).
-
 ## The draw route (`arachne/timeline/dispatch.py`)
 
 - **A refused draw costs the scene a second execution.** A class whose
