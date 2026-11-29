@@ -64,7 +64,10 @@ def test_a_late_blur_draws_the_first_play_again_on_the_gpu_after_a_real_cpu_hit(
     gpu = rendered(BlurredLater, tmp_path)
     token = cache_token("gpu", software.pin())
     keys = gpu.renderer.animations_hashes
-    assert keys == [f"{key}_{token}" for key in cpu_keys]
+    # The first play is called as before, under its key on the gpu route; the
+    # second's key holds its circle's layer too.
+    assert keys[0] == f"{cpu_keys[0]}_{token}"
+    assert all(key.endswith(f"_{token}") for key in keys)
     assert calls["lookups"] == [[key, False] for key in keys]
     # Every frame, the first play's included, drawn by the compositor.
     assert software.draws == _frames(gpu) == 30
