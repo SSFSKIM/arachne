@@ -187,3 +187,26 @@ def test_shaded_text_on_the_core_is_one_colour_inside_each_glyph(light):
         rgb = frame[inside][:, :3].astype(int)
         flat.append(int((rgb.max(0) - rgb.min(0)).max()) <= 1)
     assert all(flat) == (light == "soft"), flat
+
+
+def test_a_cached_segment_is_keyed_by_the_soft_light_and_ces_keeps_the_cores_key():
+    """A play's cache key carries the light it is drawn in on the core: a
+    render in the soft light never reuses CE's segments or another soft
+    light's, and CE's light keys a segment as the core always has.
+    """
+    from arachne.renderer.cairo_renderer import CairoRenderer
+
+    renderer = object.__new__(CairoRenderer)
+    renderer.camera = ThreeDCamera()
+    states = {}
+    for name, light in {
+        "ce": {"core_light": "ce"},
+        "soft": {"core_light": "soft"},
+        "softer": {"core_light": "soft", "core_light_ambient": 0.7},
+    }.items():
+        with tempconfig({"draw_path": "core", **light}):
+            states[name] = renderer._painter_state()
+    assert states["ce"] == ("core",)
+    assert len(set(states.values())) == 3
+    with tempconfig({"draw_path": "cairo", "core_light": "soft"}):
+        assert renderer._painter_state() == ()
