@@ -126,7 +126,7 @@ Elsewhere, Cairo's rules that this text relies on are restated in full.
 | `facing_plane@1` | 5 | camera-facing records and points keyed on the plane facing the camera | |
 | `stroke_on_own_fill@2` | 5 | a stroke at least as near as its own fill where both cover (replaces @1; the change is stated in §5) | |
 | `shared_plane_read@1` | 5 | a layer read on a shared identity's plane against what shares it | |
-| `band_input@3` | 6 | how far the input grid's snap may move a key (`S`) (replaces @2; the change is stated in §6) | |
+| `band_input@4` | 6 | how far the input grid's snap may move a key (`S`) (replaces @3; the change is stated in §6) | |
 | `band_arith@4` | 6 | how far a conforming computation may stand from the exact key (`R`) (replaces @3; the change is stated in §6) | |
 | `own_layers@1` | 7 | a fill against its own strokes keeps paint order | ✓ |
 | `one_plane@1` | 7 | two fragments on one registered plane tie within the snap's term | ✓ |
@@ -912,7 +912,7 @@ oracle computes three things from XF:
 
 - `o_f(k)`, the key of §5's model;
 - `R_f(k)`, its arithmetic bound (`band_arith@4`);
-- `S_f(k) = (S⁻, S⁺)`, its input bound (`band_input@3`).
+- `S_f(k) = (S⁻, S⁺)`, its input bound (`band_input@4`).
 
 These give the fragment's **interval**:
 
@@ -1021,9 +1021,21 @@ size and never leaves it unstated.
   `ds(δ) = max_i δ / (d − z_i − δ) (1 + 2η)`, infinite where a denominator
   `d − z_i − δ <= η (|d| + |z_i| + δ)`. Under the exponential option it is `δ / (d − δ) (1 + 2η)`,
   infinite where `d − δ <= η (|d| + δ)`.
+- **A centre's share.** A centre keyed on its facing plane (§5: a fixed-orientation record's
+  centre, a pre-projected record's pivot, a point of a `points` record), at rotated depth `z` and
+  with departure `δ` along the sight axis, takes `ds_c(δ) = ds(δ)` at its own depth, except behind
+  the eye: with the option off, where `z − d − δ > η (|d| + |z| + δ)`, the centre and every point
+  within `δ` of it along the axis lie behind the eye, where the factor is the behind-the-eye
+  factor `1e6` (§2) whatever the move. There `ds_c(δ) = 0`. A centre within `δ` of the eye's plane
+  keeps `ds(δ)`, infinite.
 - **Screen shift.** Take a point whose inputs move by `a_0`, `a_1` along the camera's first two
   axes, with factor `f` and factor share `σ`. For a projected point `q`,
-  `x_k = |f z0| (1 + σ) a_k + |q_k| σ`; for a point not projected, `x_k = a_k`. Then:
+  `x_k = |f z0| (1 + σ) a_k + |q_k| σ`; for a point not projected, `x_k = a_k`, and for a point of
+  a fixed-orientation record with centre `C`, `x_k = a_k + c_k`, where
+  `c_k = |f_C z0| (1 + s) δ_k + |q_k| s + g/2` bounds how far its offset `project(C) − C` (§2)
+  moves as the centre is carried: `q = project(C)`, `f_C` its factor,
+  `δ_k = (g/2) |R_k|_1` the carried centre's departure along the camera's axis `k`, and
+  `s = ds_c(δ_2)`. Then:
   - `ε(q) = hypot(|xx| x_0, |yy| y_0) (1 + 256u)`, infinite for an infinite `σ`. Counted by the
     rule below from its inputs (`Δ`, `σ`, `f` with them), `ε` passes at most 63 roundings in the
     order given and 69 in any other, which `(1 + 256u)` covers;
@@ -1031,7 +1043,7 @@ size and never leaves it unstated.
     `σ = ds(Δ(R_2))` (`R_k` the rotation's rows, or the points' own axes for a record not
     projected).
 
-### `S`, the input bound, by key (`band_input@3`)
+### `S`, the input bound, by key (`band_input@4`)
 
 - **On a world plane `P`.** This covers a flat path's fill, any layer's row on its own plane, a flat
   triangle, and an unregistered plane. Read at the world point `x` on `P` under the read, the
@@ -1077,8 +1089,8 @@ size and never leaves it unstated.
     Both need the scene precision to bring a boundary within a few `ε`, so the class is rare; it is
     counted under its own name.
 - **On a facing plane.**
-  - For a label: `S⁻ = S⁺ = (|o| + R) ds(Δ_c)`, where `Δ_c = (g/2) |R_2|_1` for a label's centre
-    as carried.
+  - For a label: `S⁻ = S⁺ = (|o| + R) ds_c(Δ_c)`, where `Δ_c = (g/2) |R_2|_1` for a label's
+    centre as carried.
   - For a point of a `points` record: `Δ_c = Δ(R_2)` through the record's placements. The point is
     placed before it is keyed.
 - **A `Nearest` face.** As on a world plane, its own fitted plane.
@@ -1106,6 +1118,14 @@ size and never leaves it unstated.
   where the denominator is within `η` of zero at its inputs' scale, and otherwise times `(1 + 2η)`.
   It takes the screen shift times `(1 + 256u)`, which covers its count from its inputs, where @2
   took `(1 + 64u)`.
+
+  **Change from `band_input@3`.** @3 took a facing centre's share as `ds(Δ_c)` wherever the centre
+  lay. Behind the eye that denominator is negative, so such a centre stated no bound, and every
+  layer of its record was `truth_unable` against its neighbours, though under every move the snap
+  allows (`g/2` per coordinate) its key stays the behind-the-eye constant and its offset moves
+  through that constant factor. @4 takes the centre's share `ds_c`, 0 behind the eye, for the
+  facing plane's `S` and for the carried offset of a fixed-orientation record's screen shift. @4
+  also states that offset's term `c_k`, which the oracle took under @3 and @3's text did not name.
 
 ### `R`, the arithmetic bound, by key (`band_arith@4`)
 
