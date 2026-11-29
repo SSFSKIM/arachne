@@ -122,16 +122,18 @@ def _share_equal_values(mobjects: Iterable[Mobject]) -> None:
     Equal means exactly so: the fields in the same order, each array of the
     same kind, dtype, shape, layout, flags and bytes (:func:`_array_key`),
     each scalar of the same type and bytes (:func:`_scalar_key`). A paint
-    holding anything else is left as it is. Every value is immutable, so a
+    holding anything else, or a paint of a class other than :class:`~.Paint`
+    itself, is left as it is. Every value is immutable, so a
     mobject holding a shared one reads what it read before, and a change on
-    any side replaces its own value. The arrays of a paint given to more than
-    one mobject are marked shared (:func:`.mark_shared`), so the segment
-    cache's key reads them by content wherever it meets them.
+    any side replaces its own value. An array this gives a holder it did not
+    have, where the holder had an equal array of its own, is marked shared
+    (:func:`.mark_shared`), so the segment cache's key reads it by content
+    wherever it meets it, as it read the distinct arrays.
     """
     paints: dict[tuple[Any, ...], Paint] = {}
     for mob in mobjects:
         paint = mob.__dict__.get("_paint")
-        if paint is None:
+        if type(paint) is not Paint:
             continue
         signature: list[tuple[Any, ...]] = []
         for name, value in paint.__dict__.items():
@@ -149,8 +151,10 @@ def _share_equal_values(mobjects: Iterable[Mobject]) -> None:
             kept = paints.setdefault(tuple(signature), paint)
             if kept is not paint:
                 mob.__dict__["_paint"] = kept
-                for value in kept.__dict__.values():
-                    if isinstance(value, FrozenArray):
+                own = paint.__dict__
+                for name, value in kept.__dict__.items():
+                    # Marked only where this gives the array another holder.
+                    if isinstance(value, FrozenArray) and own.get(name) is not value:
                         mark_shared(value)
 
 
