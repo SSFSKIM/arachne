@@ -269,10 +269,13 @@ class ListedMaps:
         )
 
 
-def test_a_replayed_source_draws_the_earlier_frame_for_the_moved_objects_it_examined():
+def listed_run(count, sampled, *, cap=32, reserve=8):
+    """``count`` identical frames of three drawables on a listing source; the record
+    moves the panel and the disc 5 pixels at every pair.
+    """
     frame, found = drawn([PANEL, DISC, DOT])
-    source = ListedMaps({0: found, 1: found})
-    frames = ArrayFrames([frame, frame], FPS)
+    source = ListedMaps(dict.fromkeys(range(count), found))
+    frames = ArrayFrames([frame] * count, FPS)
     verdict = compare(
         frames,
         frames,
@@ -280,20 +283,82 @@ def test_a_replayed_source_draws_the_earlier_frame_for_the_moved_objects_it_exam
         maps=source,
         changed=lambda a, b: ChangedSet(frozenset({"panel", "disc"})),
         moved=lambda a, b: {"panel": 5.0, "disc": 5.0},
-        plays=[(0, 2)],
+        plays=[(0, count)],
         fps=FPS,
         seed=0,
         key="listed",
-        thresholds=Thresholds(replay_cap=2, replay_reserve=2),
+        thresholds=Thresholds(replay_cap=cap, replay_reserve=reserve),
+        sampled=sampled,
     )
-    # Frame 1 examines two of the three drawables (the seeded pick: the dot and the
-    # panel). Of the moved ones only the panel is among them, so only it is drawn
-    # again at frame 0; the disc, moved and not examined, is untested.
-    assert ("candidate", 1, ("dot", "panel")) in source.asked
-    assert source.asked[-1] == ("candidate", 0, ("panel",))
+    return verdict, source
+
+
+def test_on_a_listing_source_a_predecessor_not_sampled_leaves_the_mover_untested():
+    # Only frame 3 is read: the movers are picked there, frame 2 was never drawn for
+    # its own pick, and no replay of frame 2 is asked for the stale test.
+    verdict, source = listed_run(6, [3])
+    assert {i for _, i, _ in source.asked} == {3}
+    assert verdict.verdict == "pass"
+    assert verdict.counts["stale_untested"] == 2
+
+
+def test_on_a_listing_source_a_mover_picked_at_both_sampled_frames_is_tested():
+    verdict, source = listed_run(6, [2, 3])
+    assert {i for _, i, _ in source.asked} == {2, 3}
     assert verdict.codes == {"gate.stale"}
-    assert [f.object for f in verdict.findings] == ["panel"]
-    assert verdict.counts["stale_untested"] == 1
+    assert [(f.object, f.frame) for f in verdict.findings] == [
+        ("disc", 3),
+        ("panel", 3),
+    ]
+    assert verdict.counts["stale_untested"] == 2  # frame 2's frame 1 was not read
+
+
+def test_on_a_listing_source_stale_asks_no_map_beyond_each_frames_own_pick():
+    # With room for two of the three, each frame's pick is its own seeded draw: a
+    # mover is tested only where both frames picked it, and every map asked of the
+    # source is one frame's own pick.
+    verdict, source = listed_run(2, None, cap=2, reserve=2)
+    picks = {}
+    for side, i, ids in source.asked:
+        assert picks.setdefault(i, ids) == ids, (side, i, ids)
+    both = {"panel", "disc"} & set(picks[0]) & set(picks[1])
+    assert len(source.asked) == 4
+    assert {f.object for f in verdict.findings} == both
+    assert verdict.counts["stale_untested"] == 2 - len(both)
+
+
+class CountingFrames(ArrayFrames):
+    def __init__(self, frames):
+        super().__init__(frames, FPS)
+        self.reads = 0
+
+    def frame(self, i):
+        self.reads += 1
+        return super().frame(i)
+
+
+def test_the_stale_test_reads_no_frame_the_comparison_does_not_already_read():
+    before = drawn([PANEL, DISC])
+    after = drawn([PANEL.moved(5), DISC])
+    maps = HandedMaps({0: before[1], 1: after[1]}, {0: before[1], 1: after[1]})
+
+    def reads(moved):
+        frames = CountingFrames([before[0], after[0]])
+        compare(
+            frames,
+            frames,
+            mode="same",
+            maps=maps,
+            changed=lambda a, b: ChangedSet(frozenset({"panel"})),
+            moved=moved,
+            plays=[(0, 2)],
+            fps=FPS,
+            seed=0,
+            key="reads",
+        )
+        return frames.reads
+
+    assert reads(lambda a, b: {"panel": 5.0}) == reads(None)
 
 
 def flashing(count: int, k: int):
@@ -350,6 +415,9 @@ def test_a_decided_list_reads_a_flash_no_ordinary_sample_would():
         ([5, 2], "increasing"),
         ([-1], "outside"),
         ([14], "outside"),
+        ([-0.5], "integers"),
+        ([2.5], "integers"),
+        (["3"], "integers"),
     ],
 )
 def test_a_decided_list_that_is_empty_repeated_unordered_or_outside_is_refused(

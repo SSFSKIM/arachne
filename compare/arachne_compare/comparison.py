@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import operator
 from collections.abc import Callable, Mapping, Sequence
 from fractions import Fraction
 
@@ -71,9 +72,10 @@ def compare(
     presence, clusters outside the reference's edges (``cross`` mode), edge pixels per
     object, and flicker in the candidate against the previous frame. Given ``moved``
     (the record's moved set of a pair of frames, as ``stale`` reads it), it also
-    tests the candidate's drawables for stale paint against the previous frame; a
-    source that lists boxes is asked for the previous frame's map of the moved
-    drawables it examined, and the others are counted untested. Sequences of
+    tests the candidate's drawables for stale paint against the previous frame. On
+    a source that lists boxes no map is drawn for it: a moved drawable is tested only
+    when the previous frame was sampled too and the drawable was examined at both,
+    and the others are counted untested. Sequences of
     different lengths, instants or sizes are refused, never compared.
     """
     frames = cheap(reference, candidate, mode=mode, thresholds=thresholds)
@@ -102,6 +104,9 @@ def compare(
         (f.below[0].pixels for f in frames if f.below), default=0
     )
     edges: dict[str, dict[str, int]] = {}
+    # The candidate's map of the last sampled frame, where a listing source drew it
+    # for that frame's own pick: the only earlier footprints stale may read there.
+    last_pick: tuple[int, ObjectMap | None] | None = None
 
     for i in sampled:
         listed = maps.boxes(i)
@@ -120,6 +125,8 @@ def compare(
             totals["objects_unexamined"] += len(listed_ids) - len(ids)
         ref_map = maps.map("reference", i, ids)
         cand_map = maps.map("candidate", i, ids)
+        prior_pick = last_pick
+        last_pick = (i, cand_map) if listed is not None else None
         current = candidate.frame(i)
         found = structural(
             reference.frame(i),
@@ -156,15 +163,21 @@ def compare(
             else:
                 earlier = maps.map("candidate", i - 1, None)
                 at_previous = dict(earlier.objects) if earlier is not None else {}
+            previous: np.ndarray | None = None
             if moved is not None:
-                held, untested = _held(
+                if listed is None:
+                    kept = earlier
+                elif prior_pick is not None and prior_pick[0] == i - 1:
+                    kept = prior_pick[1]
+                else:
+                    kept = None
+                held, untested, previous = _held(
                     candidate,
-                    maps,
                     i,
                     moved(i - 1, i),
+                    current,
                     cand_map,
-                    earlier,
-                    examined=None if listed is None else ids,
+                    kept,
                     t=frames[i].t,
                     thresholds=thresholds,
                 )
@@ -179,7 +192,7 @@ def compare(
                 findings += own + clusters
                 continue
             groups = flicker(
-                candidate.frame(i - 1),
+                candidate.frame(i - 1) if previous is None else previous,
                 current,
                 pair,
                 at_previous,
@@ -219,7 +232,12 @@ def compare(
 
 def _decided(sampled: Sequence[int], count: int) -> tuple[int, ...]:
     """A caller's list of frames for the structural pass, checked."""
-    decided = tuple(int(i) for i in sampled)
+    try:
+        decided = tuple(operator.index(i) for i in sampled)
+    except TypeError:
+        raise ValueError(
+            f"decided frames are frame numbers, integers: {list(sampled)}"
+        ) from None
     if not decided:
         raise ValueError(
             "the decided list of frames is empty: a structural pass that reads nothing "
@@ -237,34 +255,33 @@ def _decided(sampled: Sequence[int], count: int) -> tuple[int, ...]:
 
 def _held(
     candidate: Frames,
-    maps: MapSource,
     i: int,
     moved: Mapping[str, float],
+    frame: np.ndarray,
     current: ObjectMap | None,
     earlier: ObjectMap | None,
     *,
-    examined: Sequence[str] | None,
     t: Fraction,
     thresholds: Thresholds,
-) -> tuple[list[Finding], int]:
+) -> tuple[list[Finding], int, np.ndarray | None]:
     """Stale findings for the pair of candidate frames ``i - 1`` and ``i``.
 
-    ``earlier`` is the previous frame's whole map, when the source gives maps whole.
-    A source that lists boxes examined only ``examined`` at frame ``i``: the previous
-    frame's map is asked for the moved drawables among them, and a moved drawable
-    outside them has no footprint here, so it is counted untested.
+    ``frame`` is frame ``i``'s pixels, ``current`` its map. ``earlier`` is the map of
+    frame ``i - 1`` already drawn, never one drawn for this test: the whole map where
+    the source gives maps whole; where it lists boxes, the map frame ``i - 1`` was
+    given for its own pick when it was sampled, else nothing. A moved drawable with no
+    footprint at either frame is counted untested. Also returns frame ``i - 1``'s
+    pixels where they were read, for the flicker test to reuse.
     """
     read = {name: move for name, move in moved.items() if move >= thresholds.stale_move}
     if not read:
-        return [], 0
+        return [], 0, None
     now = dict(current.objects) if current is not None else {}
-    if examined is not None:
-        asked = sorted(set(read) & set(examined))
-        earlier = maps.map("candidate", i - 1, asked) if asked else None
     then = dict(earlier.objects) if earlier is not None else {}
+    previous = candidate.frame(i - 1)
     found, untested = stale(
-        candidate.frame(i - 1),
-        candidate.frame(i),
+        previous,
+        frame,
         read,
         then,
         now,
@@ -291,7 +308,7 @@ def _held(
                 detail=detail,
             )
         )
-    return findings, untested
+    return findings, untested, previous
 
 
 def _unknown(
