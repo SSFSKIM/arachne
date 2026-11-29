@@ -18,6 +18,7 @@ from arachne.frame_ir.painter import IrCairoPainter
 
 from ..timeline.conftest import render
 from . import core_scenes
+from .painters_kept import keep_painters
 
 pytest.importorskip("arachne_core")
 
@@ -294,13 +295,14 @@ def test_the_overlay_is_reported_and_settled_from_the_state_it_is_drawn_from(
     assert any(name == "capture" and state is displayed.made for name, state, _ in read)
 
 
-def test_a_live_frame_tests_depth_across_its_static_and_moving_captures():
+def test_a_live_frame_tests_depth_across_its_static_and_moving_captures(monkeypatch):
     """Drawn as the scene runs, a frame is two captures, its static list and
     then its moving one, as CE draws it. The core describes the two as one
     frame and tests depth across both, as it does a frame drawn from the
     record: the square hides the stroke under it on either route, and the
     frames are the same, byte for byte.
     """
+    keep_painters(monkeypatch)
     from arachne.frame_ir.live import live_painter
 
     _, cairo = render(core_scenes.StrokeUnderSquare, FPS, **MEDIUM)
@@ -387,12 +389,15 @@ def test_a_picture_the_scene_s_code_clears_hides_nothing_drawn_after_it():
     assert not differ.any(), int((differ > 0).sum())
 
 
-def test_a_resized_display_s_points_are_as_wide_drawn_as_the_scene_runs_as_from_the_record():
+def test_a_resized_display_s_points_are_as_wide_drawn_as_the_scene_runs_as_from_the_record(
+    monkeypatch,
+):
     """A MultiCamera's display half the frame's size shows a point cloud
     whose blocks CE widens by the ratio of the configured size to the
     display camera's: drawn as the scene runs, the display's captures are
     Cairo's, as from the record, and the frames are the same, byte for byte.
     """
+    keep_painters(monkeypatch)
     from arachne.frame_ir.live import live_painter
 
     _, recorded = render(

@@ -21,6 +21,7 @@ from arachne.frame_ir.live import live, live_painter
 
 from ..timeline.conftest import render
 from . import camera_scenes
+from .painters_kept import keep_painters
 
 pytest.importorskip("arachne_core")
 
@@ -102,11 +103,12 @@ def test_a_capture_without_a_reset_in_its_frame_refuses():
         painter.contributors((*CENTRE, CENTRE[0] + 1, CENTRE[1] + 1))
 
 
-def test_a_camera_of_the_scene_s_own_reports_its_last_whole_frame():
+def test_a_camera_of_the_scene_s_own_reports_its_last_whole_frame(monkeypatch):
     """A camera class of the scene's own is described only as it runs, its
     records pre-projected: the last frame, a play's static picture
     continued or a capture of its own over a reset, is whole.
     """
+    keep_painters(monkeypatch)
     scene, _ = render(camera_scenes.ShiftedSolids, 15, draw_path="core", **MEDIUM)
     camera = scene.renderer.camera  # type: ignore[attr-defined]
     found = live_painter(camera)

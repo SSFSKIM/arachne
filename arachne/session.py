@@ -32,6 +32,7 @@ import importlib.util
 import itertools
 import os
 import sys
+import weakref
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from importlib.machinery import SourceFileLoader
@@ -42,6 +43,7 @@ from ._config import config as global_config
 from ._config import tempconfig
 from .constants import QUALITIES
 from .errors import explain_on
+from .frame_ir.painter import Owner
 from .mobject.construction_caches import forget_construction_caches
 from .timeline import admission
 from .timeline.admission import (
@@ -98,7 +100,8 @@ def _under_its_settings(method: Callable[..., _T]) -> Callable[..., _T]:
     session was opened with (:attr:`Source.settings`): whatever it reads of
     the configuration as it evaluates or draws (a callback building a graph
     across the frame, a camera drawing a point cloud) is the session's,
-    whatever the process holds then. Entered once: an operation another
+    whatever the process holds then. The painters it draws with are the
+    session's (``painter.Owner``). Entered once: an operation another
     calls runs inside the first's.
     """
 
@@ -111,7 +114,7 @@ def _under_its_settings(method: Callable[..., _T]) -> Callable[..., _T]:
             return method(self, *args, **kwargs)
         self._settled = True
         try:
-            with tempconfig(source.settings):
+            with tempconfig(source.settings), self._painters:
                 return method(self, *args, **kwargs)
         finally:
             self._settled = False
@@ -186,6 +189,10 @@ class Session:
         #: What :meth:`open` was asked, which :meth:`reload` asks again.
         self._opened: dict[str, Any] | None = None
         self._closed = False
+        #: The painters its frames are drawn with, of the execution it holds:
+        #: let go of when it holds another, is closed, or is collected.
+        self._painters = Owner()
+        weakref.finalize(self, self._painters.release)
 
     @classmethod
     @_enters_its_settings
@@ -580,6 +587,7 @@ class Session:
         the one held.
         """
         sys.modules.pop(self.module.__name__, None)
+        self._painters.release()
         self.scene, self.record, self.module = scene, record, module
         self._recorder = recorder
         camera = scene.renderer.camera
@@ -667,11 +675,17 @@ class Session:
             self.stale = True
         executed = type(self)._open(**self._opened)
         sys.modules.pop(self.module.__name__, None)
-        generation, settled = self.generation + 1, self._settled
+        self._painters.release()
+        generation, settled, painters = (
+            self.generation + 1,
+            self._settled,
+            self._painters,
+        )
         # Every attribute is the execution's, as opening it made them, but
-        # the generation and whether an operation runs now.
+        # the generation, whether an operation runs now, and the owner of the
+        # painters it draws with.
         vars(self).update(vars(executed))
-        self.generation, self._settled = generation, settled
+        self.generation, self._settled, self._painters = generation, settled, painters
         return True
 
     _not_opened = (
@@ -696,6 +710,7 @@ class Session:
             return
         self._closed = True
         sys.modules.pop(self.module.__name__, None)
+        self._painters.release()
         del self.scene, self.record, self.module, self._recorder
         self._summary = self._static = None
         self.draws.clear()
