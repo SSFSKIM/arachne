@@ -614,6 +614,42 @@ fn corner_normals_are_xf_1_6_and_an_older_reader_skips_them() {
     assert_eq!(encode_delta(&back), bytes);
 }
 
+/// A delta carrying corner normals and an instances record's member widths (XF 1.7), read as XF
+/// 1.6 reads it: the normals kept, the widths skipped with the section after XF 1.6's, and the
+/// members bit, which XF 1.6 does not know, kept on the record for its drawer to refuse.
+#[test]
+fn an_xf_1_6_reader_keeps_corner_normals_and_skips_members() {
+    let d = sphere_delta(soft_view());
+    let mut s = Stream::new();
+    s.apply(&d).unwrap();
+    let normals = s.corner_normals(&[1]).unwrap()[&1].clone();
+    let mut carried = d.clone();
+    carried.set[0].corner_normals = Some(normals.clone());
+    let mut batch = Record::new(RecordKind::Instances, 2, 2);
+    batch.geometry.shape_a = d.set[0].geometry.shape_a;
+    batch.features = FEATURE_MEMBERS;
+    let fills = d.upload_paints[0].key();
+    batch.body = Body::Instances(Instances {
+        placements: vec![IDENTITY; 2],
+        fill: fills,
+        stroke: fills,
+        objects: vec![201, 202],
+        parts: Vec::new(),
+        widths: vec![1.0, 2.0],
+    });
+    carried.set.push(batch.clone());
+    let bytes = encode_delta(&carried);
+    assert_eq!(decode_delta(&bytes).unwrap().version, (1, 7));
+    let read = arachne_core::xf::wire::decode_delta_as(&bytes, 6).unwrap();
+    assert_eq!(read.set[0].corner_normals.as_deref(), Some(&normals[..]));
+    let mut plain = batch;
+    if let Body::Instances(i) = &mut plain.body {
+        i.widths.clear();
+    }
+    assert_eq!(read.set[1], plain);
+    assert_eq!(read.set[1].features & FEATURE_MEMBERS, FEATURE_MEMBERS);
+}
+
 #[test]
 fn corner_normals_are_refused_where_they_do_not_describe_the_faces() {
     let d = sphere_delta(soft_view());
