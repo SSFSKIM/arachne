@@ -416,11 +416,20 @@ class CairoRenderer:
         segment drawn on the core is not Cairo's, and a render on one path
         never reuses the other's (a scene the core refused is drawn on Cairo
         again from its start, past the core's segments of the plays before).
-        Cairo's two paths draw the same pixels, so share their segments.
+        Cairo's two paths draw the same pixels, so share their segments. A
+        segment the core draws in the soft light is keyed by that light too
+        (``core_light`` and its parameters, as the painter is handed them), so
+        a render in one light never reuses another's; CE's light keeps the
+        core's own key.
         """
         from ..frame_ir.painter import scene_path
 
-        return ("core",) if scene_path(self.camera, config.draw_path) == "core" else ()
+        if scene_path(self.camera, config.draw_path) != "core":
+            return ()
+        from ..frame_ir.core_painter import light_model
+
+        light = light_model()
+        return ("core",) if light is None else ("core", repr(light))
 
     def _draw_play(
         self,
