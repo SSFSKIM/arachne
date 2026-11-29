@@ -60,8 +60,8 @@ pub struct Probe {
     pub checks: Vec<Check>,
 }
 
-/// Every probe, in a fixed order: the eight class probes, the seam probe, then the fixture of the
-/// paint kinds the probes do not draw.
+/// Every probe, in a fixed order: the eight class probes, the orbit again in the soft light, the
+/// seam probe, then the fixture of the paint kinds the probes do not draw.
 pub fn all() -> Vec<Probe> {
     vec![
         intersecting_surfaces(),
@@ -72,6 +72,7 @@ pub fn all() -> Vec<Probe> {
         stroke_crossing_surface(),
         edge_on_surface(),
         orbit(8, WIDTH, HEIGHT),
+        orbit_soft(8, WIDTH, HEIGHT),
         seam(),
         paint_kinds(),
     ]
@@ -81,8 +82,7 @@ pub fn all() -> Vec<Probe> {
 // Building scenes.
 
 /// A 3D view of `width x height` pixels (CE's frame width; the height fitted to the aspect ratio),
-/// with CE's focal distance and light source, in the core's default soft light, looking from polar
-/// angle `phi` and azimuth `theta`.
+/// with CE's focal distance and light, looking from polar angle `phi` and azimuth `theta`.
 pub fn view(width: u32, height: u32, phi: f64, theta: f64) -> View {
     let frame_width = 14.222222222222221;
     View {
@@ -106,10 +106,7 @@ pub fn view(width: u32, height: u32, phi: f64, theta: f64) -> View {
         }),
         cairo_line_width_multiple: 0.01,
         use_z_index: true,
-        light: LightModel::SoftDiffuse {
-            ambient: crate::shade::SOFT_DIFFUSE.ambient,
-            wrap: crate::shade::SOFT_DIFFUSE.wrap,
-        },
+        light: LightModel::Ce,
         input_grid: 0.0,
     }
 }
@@ -862,9 +859,32 @@ pub fn edge_on_surface() -> Probe {
 /// `frames` frames (each later frame a delta of the view alone). In every frame the ring's far side
 /// is behind the sphere; CE draws it on top.
 pub fn orbit(frames: usize, width: u32, height: u32) -> Probe {
+    orbit_in(frames, width, height, LightModel::Ce, "orbit")
+}
+
+/// [`orbit`] in the core's soft light at its own parameters ([`crate::shade::SOFT_DIFFUSE`]): the
+/// sphere lit by its smooth corner normals, so a backend draws the soft light's shares too.
+pub fn orbit_soft(frames: usize, width: u32, height: u32) -> Probe {
+    let soft = LightModel::SoftDiffuse {
+        ambient: crate::shade::SOFT_DIFFUSE.ambient,
+        wrap: crate::shade::SOFT_DIFFUSE.wrap,
+    };
+    orbit_in(frames, width, height, soft, "orbit_soft")
+}
+
+fn orbit_in(
+    frames: usize,
+    width: u32,
+    height: u32,
+    light: LightModel,
+    name: &'static str,
+) -> Probe {
     let phi = 65.0 * DEG;
     let theta0 = -90.0 * DEG;
-    let base = view(width, height, phi, theta0);
+    let base = View {
+        light,
+        ..view(width, height, phi, theta0)
+    };
     let ball = sphere([0.0; 3], 1.5, 16, 30);
     let tau = std::f64::consts::TAU;
     let ring_z = 0.3;
@@ -915,7 +935,7 @@ pub fn orbit(frames: usize, width: u32, height: u32) -> Probe {
         }
     }
     Probe {
-        name: "orbit",
+        name,
         width,
         height,
         deltas,
