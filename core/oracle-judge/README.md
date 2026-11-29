@@ -58,20 +58,26 @@ holds there, or an unbounded fragment whose box holds the pixel.
   agreement or a mismatch.
 - **The visible stack**: the reported fragments, front first, down to and including the first
   that is opaque and covers the sample whole (the *front*). A mismatch every reason of which lies
-  behind the front changes nothing a viewer sees: an order of two fragments both reported behind
-  it where the oracle admits the front in front of both; a required fragment the report lacks, or
-  a fragment's cell bytes outside the admitted bytes behind the front, where the oracle puts it
-  behind the front. It is counted `hidden_differences`, read as an agreement, and is in no
-  mismatch set. A fragment shown where the oracle admits none of it, and a reason the judge cannot
-  name, always count.
+  behind the front, on the oracle's affirmative facts, changes nothing a viewer sees. The facts:
+  the front covers the sample for certain and whole (least admitted cell byte 255) and its least
+  admitted alpha is 255; the sample's admitted orders are decided pair by pair (no label among
+  the fragments present, every pair's edges known and not `truth_unable`, no three in a ring);
+  and the front is in front, in every admitted order, of both fragments of an order both
+  reported behind it, of a required fragment the report lacks, or of a fragment whose cell bytes
+  are outside the admitted bytes behind it. Such a sample is counted `hidden_differences`, read
+  as an agreement, and is in no mismatch set. Everything else counts: a fragment shown where the
+  oracle admits none of it, a label placed outside the label rule's orders (`LABL`), a reason the
+  judge cannot name, and any reason where the facts leave the order unresolved.
 - **Colour**, where the structure agrees: each visible fragment whose colour the oracle computes
   is compared with the core's reported premultiplied colour; more than 2 of 255 outside the
   admitted bytes in any channel is a colour mismatch of that size. A visible fragment whose colour
   the oracle does not compute counts the sample `colour_outside`.
-- **Strength** of a member pixel, 1 to 255: for order mismatches, the largest channel difference
-  between the two fragments' reported colours, summed over the pixel's mismatched samples, divided
-  by 16, rounded up; for a colour mismatch its size; 255 for presence or coverage, or where the
-  judge cannot name the fragments. The pixel takes the largest.
+- **Strength** of a member pixel, 1 to 255: for order mismatches between two fragments whose
+  colours the oracle computes, the largest channel difference between their reported colours,
+  summed over the pixel's mismatched samples, divided by 16, rounded up; for a colour mismatch its
+  size; 255 for presence or coverage, for an order involving a fragment whose colour the oracle
+  does not compute, for a misplaced label, or where the judge cannot name the fragments. The pixel
+  takes the largest.
 
 ## Files, per frame, in `<dir>/<seq>/`
 
@@ -79,7 +85,8 @@ holds there, or an unbounded fragment whose box holds the pixel.
   `{"seq", "status": "judged" | "truth_unable" | "unfaithful", "refused": [{"reason", "detail"}],
   "size": [w, h], "samples", "decisive", "agree", "tie": {"band", "either", "policy", "exact"},
   "unable": {<name>: n}, "open": {<name>: n}, "mismatch": {"order", "presence", "coverage",
-  "colour"}, "hidden_differences", "colour_outside", "excess": {"reads", "over"}, "groups": [...],
+  "colour"}, "hidden_differences", "colour_outside", "excess": {"reads", "over", "untested"},
+  "groups": [...],
   "tie_regions": [...], "footprints": {...}, "by_object": {...}}`.
   - `samples` is `agree` + the tied + the unable + the open + the mismatched; `decisive` is `agree`
     + the mismatched. A tied sample is counted once, under the first of `band`, `either` and
@@ -87,20 +94,24 @@ holds there, or an unbounded fragment whose box holds the pixel.
     `agree`; `hidden_differences` are within `agree`. A mismatched sample is counted once, under
     `presence`, else `coverage`, else `order`; `colour` where the structure agreed.
   - `excess`: the core's depth reads tested against the oracle's band (contract §6, the soundness
-    test of `R`) and those above it.
+    test of `R`), those above it, and `untested`, the reads no band tests (an entry the oracle has
+    no fragment for, no row for the read, or a row not bounded at the sample).
   - `groups`: the mismatch set's 8-connected groups, `{"box", "pixels", "samples", "objects",
     "kind", "name", "peak"}`: `kind` one of `order`, `presence`, `coverage`, `colour` or `mixed`;
     `name` the judge's (`mismatch`, `zero_alpha_fragment`, `invisible_registry_offer`,
     `label_plate_model`, or `colour`) or `mixed`; `peak` the strongest pixel.
   - `tie_regions`: 8-connected regions larger than the cluster share whose agreeing samples tie
-    two reported fragments (one of them visible) whose colours differ by more than
-    `strong_delta`, `{"box", "pixels", "objects", "peak"}`.
+    two reported fragments (one of them visible) whose colours the oracle computes and differ by
+    more than `strong_delta`, `{"box", "pixels", "objects", "peak"}`.
   - `footprints`: per object, by the stable id of the stream's object table, `{"shown", "must",
-    "may", "missing", "extra", "source"}`, each area `{"pixels", "box"}` or null: `shown` where
-    the core shows it (in a visible stack at a sample at least); `must` where the oracle says it
-    must show (it covers a sample for certain and nothing it may lie behind may hide it there);
-    `may` where the oracle admits some coverage of it; `missing` = `must` not `shown`; `extra` =
-    `shown` not `may`.
+    "may", "missing", "extra", "presence", "source"}`, each area `{"pixels", "box"}` or null:
+    `shown` where the core shows it (in a visible stack at a sample at least); `must` where the
+    oracle says it must show (it covers a sample for certain, the sample's orders are decided pair
+    by pair, and nothing the edges may put in front of it may hide it there); `may` where the
+    oracle admits some coverage of it; `missing` = `must` not `shown`; `extra` = `shown` not
+    `may`. `presence` reads the object whole: `"missing"` where it must show somewhere and is
+    shown nowhere, `"extra"` where it is shown and every pixel it is shown at is outside `may`,
+    else null; the areas say where it is partly wrong.
   - `by_object`: per object, the samples where a fragment of it is present on either side,
     `{"decisive", "agree", "tie", "unable", "open", "mismatch", "colour_outside"}`.
   - Boxes are `[x0, y0, x1, y1]`, half-open. An unjudged frame has its status, its reasons and
@@ -109,6 +120,9 @@ holds there, or an unbounded fragment whose box holds the pixel.
 - `classes.png`, judged frames: one byte per pixel, 0 nothing drawn, 1 every sample decisive and
   agreeing, 2 some sample tied, 3 some sample unable or open, 4 some sample mismatched (the highest
   that applies).
+- `decisive.png`, judged frames: one byte per pixel, how many of its 16 samples are decisive
+  (agreeing, hidden differences included, or mismatched), 0 to 16; summed over the frame it is
+  `decisive`.
 - `aid.png`, with `--aid`: each member pixel by its strength, pale to red, over the core's frame
   dimmed. For triage and sheets; nothing reads it.
 

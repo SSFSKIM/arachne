@@ -12,13 +12,16 @@
 //! - **The visible stack** at a sample: the reported fragments, front first, down to and
 //!   including the first that is opaque (its reported alpha 255) and covers the sample whole (its
 //!   cell byte 255), the *front*. A mismatch changes nothing a viewer sees when every reason the
-//!   judge gives for it ([`About`]) lies behind the front, the oracle having the front covering the
-//!   sample for certain: an order of two fragments both reported behind it, where the oracle
-//!   admits the front in front of both; a fragment the oracle requires that the report lacks, or
-//!   one whose cell bytes it does not admit reported behind the front, where the oracle puts it
-//!   behind the front. Such a sample is counted `hidden_differences`, read as an agreement, and
-//!   is in no mismatch set. A fragment reported where the oracle admits none of it, and a reason
-//!   the judge cannot name, always count.
+//!   judge gives for it ([`About`]) lies behind the front and the oracle says so affirmatively:
+//!   the front covers the sample for certain and whole (its least admitted cell byte 255), its
+//!   least admitted alpha is 255, the admitted orders there are decided pair by pair
+//!   ([`judge::resolved`]: no label among the fragments, every pair's edges known, no ring), and
+//!   the front is in front in every one of them: of both fragments of an order both reported
+//!   behind it, of a fragment the oracle requires that the report lacks, of one whose cell bytes
+//!   it does not admit reported behind the front. Such a sample is counted `hidden_differences`,
+//!   read as an agreement, and is in no mismatch set. Anything else counts: a fragment reported
+//!   where the oracle admits none of it, a label placed outside the label rule's orders, a reason
+//!   the judge cannot name, and every reason where the oracle's facts leave the order unresolved.
 //! - **Colour**, where the structure agrees (tied or not): each fragment of the visible stack
 //!   whose colour the oracle computes (a solid; a lit mesh triangle, as the least and most bytes
 //!   it admits at the pixel) is compared with the core's reported premultiplied colour, and more
@@ -26,10 +29,15 @@
 //!   visible fragment whose colour the oracle does not compute counts the sample
 //!   `colour_outside`, neither agreement nor mismatch on colour.
 //! - **Strength** of a member pixel, 1 to 255: for order mismatches between two reported
-//!   fragments, the largest channel difference of their reported colours, summed over the pixel's
-//!   mismatched samples, divided by 16 and rounded up; for a colour mismatch its excess; and 255
-//!   where a mismatch is one of presence or coverage or the judge cannot name its fragments. The
-//!   pixel takes the largest.
+//!   fragments whose colours the oracle computes, the largest channel difference of their
+//!   reported colours, summed over the pixel's mismatched samples, divided by 16 and rounded up;
+//!   for a colour mismatch its excess; and 255 where a mismatch is one of presence or coverage,
+//!   orders a fragment whose colour the oracle does not compute (nothing says the swap is faint),
+//!   places a label, or the judge cannot name its fragments. The pixel takes the largest.
+//! - **Footprints** read `must` only where the admitted orders are decided pair by pair, so a
+//!   cycle's rank never makes a fragment required; an object's `presence` is `missing` where it
+//!   must show somewhere and shows nowhere, `extra` where it shows and every pixel it shows at is
+//!   outside where it may.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -84,6 +92,8 @@ pub struct Counts {
     /// The core's depth reads tested against the oracle's band, and those above it.
     pub excess_reads: u64,
     pub excess_over: u64,
+    /// The core's depth reads no band tests: of an entry the oracle has no fragment for, with no
+    /// row for the read, or at a sample where the row is not bounded.
     pub excess_untested: u64,
 }
 
@@ -131,6 +141,8 @@ pub struct Footprint {
     /// `must` and not `shown`, and `shown` and not `may`: presence the report gets wrong.
     pub missing: Option<Area>,
     pub extra: Option<Area>,
+    /// The object whole: `missing` where it must show somewhere and is shown nowhere, `extra`
+    /// where it is shown and every pixel it is shown at is outside `may`; else `None`.
     pub presence: Option<&'static str>,
     /// Where it was made (the stream's object table), if said.
     pub source: Option<String>,
@@ -179,6 +191,7 @@ pub struct Reading {
     /// Row by row: 0 nothing drawn, 1 every sample decisive and agreeing, 2 some sample tied,
     /// 3 some sample unable or open, 4 some sample mismatched (the highest that applies).
     pub classes: Vec<u8>,
+    /// Row by row: how many of the pixel's 16 samples are decisive (agree or mismatched).
     pub decisive: Vec<u8>,
 }
 
@@ -256,6 +269,21 @@ fn open_name(pair: u8, class: u8) -> String {
         format!("pair:{}", word(&OPEN_PAIR, pair))
     } else {
         format!("class:{}", word(&OPEN_CLASS, class))
+    }
+}
+
+/// The premultiplied bytes the oracle admits for fragment `f` at pixel `(x, y)`, least and most:
+/// a solid's bytes, or a lit mesh triangle's at the pixel (`COLP`). `None` where it computes none:
+/// a gradient's, or a lit triangle's with no row there.
+fn admitted(ix: &Index, x: u32, y: u32, f: u32) -> Option<([u8; 4], [u8; 4])> {
+    let c = &ix.d.colours[f as usize];
+    match c.kind {
+        COLOUR_SOLID => Some((c.rgba, c.rgba)),
+        COLOUR_PER_PIXEL => ix
+            .pixel_colours(x, y)
+            .find(|p| p.fragment == f)
+            .map(|p| (p.lo, p.hi)),
+        _ => None,
     }
 }
 
@@ -371,6 +399,7 @@ pub fn read_frame(
     let mut members: HashMap<u32, Member> = HashMap::new();
     let mut ties: HashMap<u32, (u8, BTreeSet<String>)> = HashMap::new();
     let mut classes = vec![0u8; (width * height) as usize];
+    let mut decisive = vec![0u8; (width * height) as usize];
     let empty_order: Vec<Vec<usize>> = vec![Vec::new(); 16];
 
     for &(y, x) in &pixels {
@@ -437,23 +466,21 @@ pub fn read_frame(
             for &e in stack {
                 shown.add(&entry_name(&rep.entries[e].identity), at);
             }
-            // Where the oracle says a fragment must show.
-            if unbounded.is_empty() {
+            // Where the oracle says a fragment must show: where its orders are decided pair by
+            // pair, no fragment the edges may put in front of it may hide it.
+            let here: Vec<u32> = present.iter().map(|c| c.fragment).collect();
+            let decided = judge::resolved(&ix, x, y, s, &here);
+            if unbounded.is_empty() && decided {
+                let may_hide = |g: &CoverRow| {
+                    g.cell_hi[s] == 255
+                        && admitted(&ix, x, y, g.fragment).is_none_or(|(_, hi)| hi[3] == 255)
+                };
                 for c in present.iter().filter(|c| c.cover[s] == 1) {
-                    let hides = |g: &CoverRow| {
-                        g.cell_hi[s] == 255
-                            && match d.colours[g.fragment as usize].kind {
-                                COLOUR_SOLID => d.colours[g.fragment as usize].rgba[3] == 255,
-                                COLOUR_PER_PIXEL => ix
-                                    .pixel_colours(x, y)
-                                    .find(|p| p.fragment == g.fragment)
-                                    .is_none_or(|p| p.hi[3] == 255),
-                                _ => true,
-                            }
-                    };
                     let shows = present.iter().all(|g| {
                         g.fragment == c.fragment
-                            || !(judge::may_front(&ix, x, y, s, g.fragment, c.fragment) && hides(g))
+                            || !(judge::admits_front(&ix, x, y, s, g.fragment, c.fragment)
+                                == Some(true)
+                                && may_hide(g))
                     });
                     if shows {
                         must.add(&names[c.fragment as usize], at);
@@ -473,9 +500,11 @@ pub fn read_frame(
                 Verdict::Agree => Read::Agree,
                 Verdict::Mismatch(name) => {
                     let reasons = judge::about(&ix, rep, s);
+                    // Hidden only where the orders over every fragment the oracle has present are
+                    // decided pair by pair: those the report holds are among them, or are extra.
                     let visible: Vec<&About> = reasons
                         .iter()
-                        .filter(|a| !hidden(&ix, &ids, &order, front, x, y, s, a))
+                        .filter(|a| !(decided && hidden(&ix, &ids, &order, front, x, y, s, a)))
                         .collect();
                     if visible.is_empty() {
                         counts.hidden_differences += 1;
@@ -507,14 +536,19 @@ pub fn read_frame(
                                 About::Order(a, b) => {
                                     m.objects.insert(names[*a as usize].clone());
                                     m.objects.insert(names[*b as usize].clone());
+                                    let known = |f: u32| admitted(&ix, x, y, f).is_some();
                                     match (entry_of(*a), entry_of(*b)) {
-                                        (Some(ea), Some(eb)) => {
+                                        (Some(ea), Some(eb)) if known(*a) && known(*b) => {
                                             order_strength = order_strength.max(
                                                 max_channel_difference(colours[ea], colours[eb]),
                                             );
                                         }
                                         _ => m.outright = true,
                                     }
+                                }
+                                About::Label(f) => {
+                                    m.outright = true;
+                                    m.objects.insert(names[*f as usize].clone());
                                 }
                                 About::Unnamed => {
                                     m.outright = true;
@@ -569,18 +603,7 @@ pub fn read_frame(
                     let Some(f) = ids[e] else { continue };
                     let name = &names[f as usize];
                     let c = colours[e];
-                    let admitted = match d.colours[f as usize].kind {
-                        COLOUR_SOLID => {
-                            let rgba = d.colours[f as usize].rgba;
-                            Some((rgba, rgba))
-                        }
-                        COLOUR_PER_PIXEL => ix
-                            .pixel_colours(x, y)
-                            .find(|p| p.fragment == f)
-                            .map(|p| (p.lo, p.hi)),
-                        _ => None,
-                    };
-                    let Some((lo, hi)) = admitted else {
+                    let Some((lo, hi)) = admitted(&ix, x, y, f) else {
                         outside.insert(name.clone());
                         continue;
                     };
@@ -618,9 +641,15 @@ pub fn read_frame(
                 _ => {}
             }
             class = class.max(read.class());
-            // Ties between strongly different colours, where at least one tied fragment shows.
+            decisive[at as usize] += matches!(read, Read::Agree | Read::Mismatch) as u8;
+            // Ties between strongly different colours the oracle computes, where at least one
+            // tied fragment shows.
             if matches!(read, Read::Agree | Read::Tie) {
-                for p in ix.pairs(x, y, s).filter(|p| matches!(p.label, 3 | 6..=8)) {
+                for p in ix.pairs(x, y, s).filter(|p| {
+                    matches!(p.label, 3 | 6..=8)
+                        && admitted(&ix, x, y, p.a).is_some()
+                        && admitted(&ix, x, y, p.b).is_some()
+                }) {
                     let ea = (0..rep.entries.len())
                         .find(|&e| ids[e] == Some(p.a) && rep.entries[e].cells[s] > 0);
                     let eb = (0..rep.entries.len())
@@ -641,15 +670,15 @@ pub fn read_frame(
                 }
             }
             // The objects present at the sample, on either side.
-            let mut here: BTreeSet<&str> = BTreeSet::new();
-            here.extend(present.iter().map(|c| names[c.fragment as usize].as_str()));
-            here.extend(unbounded.iter().map(|f| names[f.id as usize].as_str()));
+            let mut named: BTreeSet<&str> = BTreeSet::new();
+            named.extend(present.iter().map(|c| names[c.fragment as usize].as_str()));
+            named.extend(unbounded.iter().map(|f| names[f.id as usize].as_str()));
             let reported_names: Vec<String> = reported
                 .iter()
                 .map(|&e| entry_name(&rep.entries[e].identity))
                 .collect();
-            here.extend(reported_names.iter().map(String::as_str));
-            for name in here {
+            named.extend(reported_names.iter().map(String::as_str));
+            for name in named {
                 let o = by_object.entry(name.to_owned()).or_default();
                 match read {
                     Read::Agree => {
@@ -671,9 +700,11 @@ pub fn read_frame(
         }
         classes[at as usize] = class;
     }
-    let (reads, over) = excess(&ix, report);
-    counts.excess_reads = reads;
-    counts.excess_over = over;
+    (
+        counts.excess_reads,
+        counts.excess_over,
+        counts.excess_untested,
+    ) = excess(&ix, report);
 
     // The mismatch set and its groups.
     let mut member_bytes = vec![0u8; (width * height) as usize];
@@ -749,13 +780,20 @@ pub fn read_frame(
                 .find(|o| o.stable_id == name)
                 .map(|o| o.source.clone())
                 .filter(|s| !s.is_empty());
+            let presence = if !mu.is_empty() && sh.is_empty() {
+                Some("missing")
+            } else if !sh.is_empty() && sh.is_disjoint(ma) {
+                Some("extra")
+            } else {
+                None
+            };
             let fp = Footprint {
                 shown: area(sh.iter(), width),
                 must: area(mu.iter(), width),
                 may: area(ma.iter(), width),
                 missing: area(mu.difference(sh), width),
                 extra: area(sh.difference(ma), width),
-                presence: None,
+                presence,
                 source,
             };
             (name, fp)
@@ -772,13 +810,16 @@ pub fn read_frame(
         by_object,
         members: member_bytes,
         classes,
-        decisive: vec![0; (width * height) as usize],
+        decisive,
     }
 }
 
 /// Whether a reason the judge gives for a mismatch at sample `s` lies behind the sample's front
-/// (`front`, a position in `order`, the reported order of the fragments present), the oracle
-/// having the front there for certain.
+/// (`front`, a position in `order`, the reported order of the fragments present) on the oracle's
+/// affirmative facts: the front covers the sample for certain and whole, is opaque by the colour
+/// the oracle admits, and is in front of the reason's fragments in every admitted order. The
+/// caller has the sample's orders decided pair by pair ([`judge::resolved`]), so "in front in
+/// every admitted order" is "the edges admit the other in front of it in none".
 #[allow(clippy::too_many_arguments)]
 fn hidden(
     ix: &Index,
@@ -794,31 +835,34 @@ fn hidden(
     let Some(f) = ids[order[fp]] else {
         return false;
     };
-    if !ix.covers(x, y).any(|c| c.fragment == f && c.cover[s] == 1) {
+    let whole = ix
+        .covers(x, y)
+        .any(|c| c.fragment == f && c.cover[s] == 1 && c.cell_lo[s] == 255);
+    if !whole || !admitted(ix, x, y, f).is_some_and(|(lo, _)| lo[3] == 255) {
         return false;
     }
     let behind = |e: usize| order.iter().position(|&o| o == e).is_some_and(|p| p > fp);
     let entry_of = |g: u32| order.iter().copied().find(|&e| ids[e] == Some(g));
-    let puts_behind =
-        |g: u32| judge::may_front(ix, x, y, s, f, g) && !judge::may_front(ix, x, y, s, g, f);
+    let in_front_of = |g: u32| g != f && judge::admits_front(ix, x, y, s, g, f) == Some(false);
     match *about {
         About::Order(a, b) => {
             entry_of(a).is_some_and(behind)
                 && entry_of(b).is_some_and(behind)
-                && judge::may_front(ix, x, y, s, f, a)
-                && judge::may_front(ix, x, y, s, f, b)
+                && in_front_of(a)
+                && in_front_of(b)
         }
-        About::Missing(g) => puts_behind(g),
-        About::Coverage(e, g) => behind(e) && puts_behind(g),
-        About::Extra(_) | About::Unnamed => false,
+        About::Missing(g) => in_front_of(g),
+        About::Coverage(e, g) => behind(e) && in_front_of(g),
+        About::Extra(_) | About::Label(_) | About::Unnamed => false,
     }
 }
 
 /// The core's depth reads at every reported pixel tested against the oracle's band (contract
 /// §6, the soundness test of `R`, as the contract tests read it): its own reads against its own
 /// row, and its reads against another fragment against their shared axis row or its row on its
-/// record's plane. The reads tested, and those above the band.
-fn excess(ix: &Index, report: &Report) -> (u64, u64) {
+/// record's plane. The reads tested, those above the band, and the reads no row tests: of an
+/// entry the oracle has no fragment for, with no row, or where the row is not bounded.
+fn excess(ix: &Index, report: &Report) -> (u64, u64, u64) {
     use arachne_oracle::out::BandRow;
     let d = ix.d;
     let ids: HashMap<Identity, u32> = d
@@ -826,19 +870,22 @@ fn excess(ix: &Index, report: &Report) -> (u64, u64) {
         .iter()
         .map(|f| ((f.object, f.part, f.layer, f.sub), f.id))
         .collect();
-    let (mut reads, mut over) = (0u64, 0u64);
+    let (mut reads, mut over, mut untested) = (0u64, 0u64, 0u64);
     for (&(x, y), p) in report {
         let Some(r) = &p.reads else { continue };
         let frag_of = |e: usize| ids.get(&p.rep.entries[e].identity).copied();
         let band = |f: u32, which: u8| ix.bands(x, y).find(|b| (b.fragment, b.which) == (f, which));
         for (e, en) in p.rep.entries.iter().enumerate() {
-            let Some(f) = frag_of(e) else { continue };
-            let Some(own) = band(f, 0) else { continue };
-            let unadjusted = band(f, 2);
+            let own = frag_of(e).and_then(|f| band(f, 0));
+            let unadjusted = frag_of(e).and_then(|f| band(f, 2));
             for s in 0..16 {
                 if en.cells[s] == 0 {
                     continue;
                 }
+                let Some(own) = own.filter(|b| b.status[s] == 1) else {
+                    untested += 1;
+                    continue;
+                };
                 reads += 1;
                 if judge::check_own(r.depths[e][s], r.err[e], own, unadjusted, s).is_err() {
                     over += 1;
@@ -846,8 +893,12 @@ fn excess(ix: &Index, report: &Report) -> (u64, u64) {
             }
         }
         for a in &r.against {
-            let Some(f) = frag_of(a.entry) else { continue };
             let (ca, cb) = (&p.rep.entries[a.entry], &p.rep.entries[a.other]);
+            let both = (0..16).filter(|&s| ca.cells[s] > 0 && cb.cells[s] > 0);
+            let Some(f) = frag_of(a.entry) else {
+                untested += both.count() as u64;
+                continue;
+            };
             let axis = frag_of(a.other).and_then(|g| {
                 ix.axis_bands(x, y)
                     .find(|r| (r.fragment, r.against) == (f, g))
@@ -866,10 +917,14 @@ fn excess(ix: &Index, report: &Report) -> (u64, u64) {
             let row = match (axis, band(f, 1)) {
                 (Some(row), _) => row,
                 (None, Some(row)) => row.clone(),
-                (None, None) => continue,
+                (None, None) => {
+                    untested += both.count() as u64;
+                    continue;
+                }
             };
-            for s in 0..16 {
-                if ca.cells[s] == 0 || cb.cells[s] == 0 {
+            for s in both {
+                if row.status[s] != 1 {
+                    untested += 1;
                     continue;
                 }
                 reads += 1;
@@ -879,5 +934,5 @@ fn excess(ix: &Index, report: &Report) -> (u64, u64) {
             }
         }
     }
-    (reads, over)
+    (reads, over, untested)
 }

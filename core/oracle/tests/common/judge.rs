@@ -557,34 +557,74 @@ pub enum About {
     Coverage(usize, u32),
     /// Two fragments the report orders as no admitted order may: the one reported in front first.
     Order(u32, u32),
+    /// A label the report places where the label rule (`LABL`) puts none of its orders: its first
+    /// fragment in the report.
+    Label(u32),
     /// The order is not admitted and no pair alone says why: the report lists the sample's
-    /// fragments inconsistently, or a label's place or a cycle's rank decides it.
+    /// fragments inconsistently, or a cycle's rank decides it.
     Unnamed,
 }
 
-/// Whether `PAIR`'s edges at sample `s` of the pixel may put fragment `a` in front of fragment
-/// `b`: a strong edge of `a` in front, or the weak edge where `a` is the later painted (paint
-/// order: the later in the order, then the higher `sub`). Where the pair has no row, or either
-/// belongs to a label (whose place the label rule decides, not `PAIR` alone), it may.
-pub fn may_front(ix: &Index, x: u32, y: u32, s: usize, a: u32, b: u32) -> bool {
-    let d = ix.d;
+/// Whether `PAIR`'s edges at sample `s` of the pixel admit fragment `a` in front of fragment `b`:
+/// a strong edge of `a` in front, or the weak edge where `a` is the later painted (paint order:
+/// the later in the order, then the higher `sub`). `None` where the edges do not say: the pair
+/// has no row, its label is `truth_unable`, or either fragment belongs to a label (whose place
+/// the label rule decides, not `PAIR`).
+pub fn admits_front(ix: &Index, x: u32, y: u32, s: usize, a: u32, b: u32) -> Option<bool> {
+    let (lo, hi) = (a.min(b), a.max(b));
+    front_by(
+        ix.d,
+        ix.pairs(x, y, s).find(|p| (p.a, p.b) == (lo, hi)),
+        a,
+        b,
+    )
+}
+
+/// [`admits_front`] read from the pair's row `p`, if it has one.
+fn front_by(d: &Decisions, p: Option<&PairRow>, a: u32, b: u32) -> Option<bool> {
     let (fa, fb) = (&d.fragments[a as usize], &d.fragments[b as usize]);
     if fa.label != NONE_U32 || fb.label != NONE_U32 {
-        return true;
+        return None;
     }
-    let (lo, hi) = (a.min(b), a.max(b));
-    let Some(p) = ix.pairs(x, y, s).find(|p| (p.a, p.b) == (lo, hi)) else {
-        return true;
-    };
-    let strong = if a == lo { p.edges & 2 } else { p.edges & 4 };
-    strong != 0 || (p.edges & 1 != 0 && (fa.entry, fa.sub) > (fb.entry, fb.sub))
+    let p = p?;
+    if p.label == LABEL_UNABLE {
+        return None;
+    }
+    let strong = if a < b { p.edges & 2 } else { p.edges & 4 };
+    Some(strong != 0 || (p.edges & 1 != 0 && (fa.entry, fa.sub) > (fb.entry, fb.sub)))
+}
+
+/// Whether the orders admitted at sample `s` of the pixel over the fragments `present` are
+/// decided pair by pair: none of them belongs to a label, [`admits_front`] says of every pair,
+/// and no three of them stand in a ring whose edges each admit one in front of the next. Then
+/// every completion is one order and its rank (`cycle_rank@2`) is that order, so a fragment is in
+/// front of another in every admitted order exactly when the edges admit the other in front of
+/// it in none. Where it is not, a cycle's rank may put any of them anywhere.
+pub fn resolved(ix: &Index, x: u32, y: u32, s: usize, present: &[u32]) -> bool {
+    let rows: HashMap<(u32, u32), &PairRow> = ix.pairs(x, y, s).map(|p| ((p.a, p.b), p)).collect();
+    let n = present.len();
+    let mut front = vec![vec![false; n]; n];
+    for (i, &a) in present.iter().enumerate() {
+        for (j, &b) in present.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let row = rows.get(&(a.min(b), a.max(b))).copied();
+            match front_by(ix.d, row, a, b) {
+                Some(v) => front[i][j] = v,
+                None => return false,
+            }
+        }
+    }
+    !(0..n).any(|i| (0..n).any(|j| front[i][j] && (0..n).any(|k| front[j][k] && front[k][i])))
 }
 
 /// Every reason the oracle does not admit what the report holds at sample `s`, for a sample
 /// [`judge_at`] reads as a mismatch: each reported fragment present there that the oracle admits
 /// none of or whose cell bytes it does not admit, each fragment it has there for certain that the
-/// report lacks, and each pair of fragments of no label, both admitted present, that the report
-/// orders against the pair's edges. Where none of these explains a mismatch, [`About::Unnamed`].
+/// report lacks, each pair of fragments of no label, both admitted present, that the report
+/// orders against the pair's edges, and each label the report places outside the label rule's
+/// orders. Where none of these explains a mismatch, [`About::Unnamed`].
 pub fn about(ix: &Index, rep: &Reported, s: usize) -> Vec<About> {
     let d = ix.d;
     let (x, y) = (rep.x, rep.y);
@@ -631,21 +671,36 @@ pub fn about(ix: &Index, rep: &Reported, s: usize) -> Vec<About> {
         return out;
     }
     let extra = |e: usize| out.contains(&About::Extra(e));
-    let order: Vec<u32> = rep.order[s]
+    let full: Vec<u32> = rep.order[s]
         .iter()
         .filter(|&&e| rep.entries[e].cells[s] > 0 && !extra(e))
         .filter_map(|&e| ids[e])
+        .collect();
+    let order: Vec<u32> = full
+        .iter()
+        .copied()
         .filter(|f| d.fragments[*f as usize].label == NONE_U32)
         .collect();
-    let mut pairs = Vec::new();
+    let mut found = Vec::new();
     for (i, &a) in order.iter().enumerate() {
         for &b in &order[i + 1..] {
-            if !may_front(ix, x, y, s, a, b) {
-                pairs.push(About::Order(a, b));
+            if admits_front(ix, x, y, s, a, b) == Some(false) {
+                found.push(About::Order(a, b));
             }
         }
     }
-    out.extend(pairs);
+    // A label's place is the label rule's, read from `LABL` apart from `PAIR`.
+    if full.len() > order.len() && !label_order_admitted(ix, x, y, s, &full) {
+        let mut seen = Vec::new();
+        for &f in &full {
+            let l = d.fragments[f as usize].label;
+            if l != NONE_U32 && !seen.contains(&l) {
+                seen.push(l);
+                found.push(About::Label(f));
+            }
+        }
+    }
+    out.extend(found);
     if out.is_empty() {
         out.push(About::Unnamed);
     }

@@ -4,7 +4,8 @@
 //!   the tie regions, each object's footprints and counts (`README.md` beside this crate);
 //! - for a judged frame, `members.png` (one byte per pixel: 0, or the pixel's strength) and
 //!   `classes.png` (one byte per pixel: 0 nothing drawn, 1 decisive agreement, 2 tied, 3 unable or
-//!   open, 4 mismatched);
+//!   open, 4 mismatched) and `decisive.png` (one byte per pixel: how many of its 16 samples are
+//!   decisive, agreeing or mismatched, 0 to 16);
 //! - with the aid asked for, `aid.png`: each member pixel painted by its strength over the core's
 //!   frame dimmed, for triage and sheets. Nothing reads it.
 
@@ -71,6 +72,7 @@ fn counts(c: &Counts) -> Vec<(&'static str, Json)> {
             Json::obj([
                 ("reads", Json::int(c.excess_reads)),
                 ("over", Json::int(c.excess_over)),
+                ("untested", Json::int(c.excess_untested)),
             ]),
         ),
     ]
@@ -148,6 +150,7 @@ pub fn frame_json(f: &Frame) -> Json {
                         ("may", area(&fp.may)),
                         ("missing", area(&fp.missing)),
                         ("extra", area(&fp.extra)),
+                        ("presence", fp.presence.map_or(Json::Null, Json::str)),
                         ("source", fp.source.clone().map_or(Json::Null, Json::Str)),
                     ]),
                 )
@@ -208,6 +211,7 @@ pub fn write_frame(dir: &Path, f: &Frame, with_aid: bool) -> Result<(), String> 
     if let Outcome::Judged(r) = &f.outcome {
         write("members.png", &png::grey(r.width, r.height, &r.members))?;
         write("classes.png", &png::grey(r.width, r.height, &r.classes))?;
+        write("decisive.png", &png::grey(r.width, r.height, &r.decisive))?;
         if with_aid && let Some(rgba) = &f.pixels {
             write("aid.png", &png::rgb(r.width, r.height, &aid(r, rgba)))?;
         }

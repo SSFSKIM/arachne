@@ -3,10 +3,12 @@
 //! (`core/oracle/tests/common/judge.rs`, shared by path), and written as files (`files`).
 //!
 //! Per frame, in the stream's order: the stream's deltas are applied to a core stream and to the
-//! oracle's state; the core draws the frame without its overlay and its bytes are checked against
-//! the digest the frame was handed, else the frame is `unfaithful`; the oracle decides it, else
-//! it is `truth_unable` with the oracle's reasons; and the core's report of that draw is read
-//! sample by sample (`read`).
+//! oracle's state; the oracle decides the frame, else it is `truth_unable` with the oracle's
+//! reasons, whatever the core does with it (a delta of a newer XF minor among them, which the
+//! core may read past and refuse to draw); the core draws the frame without its overlay and its
+//! bytes are checked against the digest the frame was handed, else the frame is `unfaithful`; and
+//! the core's report of that draw is read sample by sample (`read`). A refused frame still keeps
+//! the core's bytes and their digest where the core drew it.
 //!
 //! It recomputes no pixel and constructs no admitted order: the judge reads the reported order
 //! against the oracle's decisions, and colour is compared only where the oracle computes one.
@@ -107,41 +109,8 @@ pub fn judge_stream(
             pixels: None,
             sha256: None,
         };
-        // The core's own frame, drawn from the stream without its overlay.
-        let drawn = match core_applied {
-            Err(e) => Err(Refused {
-                reason: "core_apply".into(),
-                detail: format!("the core refuses the frame's delta: {e}"),
-            }),
-            Ok(()) => core
-                .render_under_overlay(size[0], size[1], threads())
-                .map_err(|e| Refused {
-                    reason: "core_draw".into(),
-                    detail: format!("the core does not draw the frame: {e}"),
-                }),
-        };
-        let drawn = match drawn {
-            Ok(r) => r.rgba,
-            Err(refused) => {
-                frame.outcome = Outcome::Unfaithful(vec![refused]);
-                done(frame)?;
-                continue;
-            }
-        };
-        let digest = sha256::hex(&drawn);
-        frame.sha256 = Some(digest.clone());
-        frame.pixels = Some(drawn);
-        if let Some(Some(handed)) = asked.get(&w.seq)
-            && let Some(other) = handed.iter().find(|h| **h != digest)
-        {
-            frame.outcome = Outcome::Unfaithful(vec![Refused {
-                reason: "digest".into(),
-                detail: format!("the stream redraws to {digest}; the frame was handed {other}"),
-            }]);
-            done(frame)?;
-            continue;
-        }
-        // The oracle's decisions.
+        // The oracle's decisions, first: a frame it refuses is `truth_unable` whatever the core
+        // does with it.
         let decisions = match applied {
             Err(r) => Err(vec![Refused {
                 reason: r.reason.name().into(),
@@ -165,14 +134,49 @@ pub fn judge_stream(
                 }
             }
         };
-        let d = match decisions {
-            Ok(d) => d,
-            Err(reasons) => {
+        // The core's own frame, drawn from the stream without its overlay.
+        let drawn = match core_applied {
+            Err(e) => Err(Refused {
+                reason: "core_apply".into(),
+                detail: format!("the core refuses the frame's delta: {e}"),
+            }),
+            Ok(()) => core
+                .render_under_overlay(size[0], size[1], threads())
+                .map(|r| r.rgba)
+                .map_err(|e| Refused {
+                    reason: "core_draw".into(),
+                    detail: format!("the core does not draw the frame: {e}"),
+                }),
+        };
+        let drawn = drawn.map(|rgba| {
+            let digest = sha256::hex(&rgba);
+            frame.sha256 = Some(digest.clone());
+            frame.pixels = Some(rgba);
+            digest
+        });
+        let (d, digest) = match (decisions, drawn) {
+            (Err(reasons), _) => {
                 frame.outcome = Outcome::TruthUnable(reasons);
                 done(frame)?;
                 continue;
             }
+            (Ok(_), Err(refused)) => {
+                frame.outcome = Outcome::Unfaithful(vec![refused]);
+                done(frame)?;
+                continue;
+            }
+            (Ok(d), Ok(digest)) => (d, digest),
         };
+        if let Some(Some(handed)) = asked.get(&w.seq)
+            && let Some(other) = handed.iter().find(|h| **h != digest)
+        {
+            frame.outcome = Outcome::Unfaithful(vec![Refused {
+                reason: "digest".into(),
+                detail: format!("the stream redraws to {digest}; the frame was handed {other}"),
+            }]);
+            done(frame)?;
+            continue;
+        }
         let reported = report::report(&core, size[0], size[1])
             .map_err(|e| format!("seq {}: the core's report: {e}", w.seq))?;
         let reading = read::read_frame(&d, &state.objects, &reported, thresholds);
