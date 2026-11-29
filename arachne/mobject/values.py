@@ -362,7 +362,8 @@ def is_shared(value: object) -> bool:
     must be read by content wherever it is met, as each holder's own
     distinct array was.
     """
-    return _SHARED.get(id(value)) is value
+    found = _SHARED.get(id(value))
+    return found is not None and found is value
 
 
 def _immutable(value: np.ndarray) -> bool:

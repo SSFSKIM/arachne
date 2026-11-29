@@ -49,6 +49,7 @@ from arachne.mobject.values import (
     FrozenVector,
     Paint,
     count_work,
+    is_shared,
 )
 from arachne.timeline import origins
 from arachne.timeline.origins import ORIGINS
@@ -579,3 +580,39 @@ def test_every_segment_key_of_the_surface_scene_is_the_same_with_the_levers_on_a
     on, off = _scene_keys(Surfaces, True), _scene_keys(Surfaces, False)
     assert len(on) == 3  # two plays and a wait
     assert on == off
+
+
+class SpecialPaint(Paint):
+    """A paint of a class of its own."""
+
+
+@pytest.mark.parametrize(
+    "special_first", [False, True], ids=["plain first", "special first"]
+)
+def test_a_paint_of_another_class_is_neither_shared_nor_replaced(special_first):
+    plain, special = (VMobject().set_fill(RED, 0.5) for _ in range(2))
+    special.paint = SpecialPaint(**special.paint.fields())
+    mobs = [special, plain] if special_first else [plain, special]
+    _share_equal_values(mobs)
+    assert type(special.paint) is SpecialPaint
+    assert type(plain.paint) is Paint
+
+
+def test_only_arrays_the_sharing_newly_gives_another_holder_are_marked():
+    first = VMobject().set_fill(RED, 0.5)
+    copied = first.copy()
+    copied.stroke_width = 9
+    copied.stroke_width = first.stroke_width  # an equal paint, on the same arrays
+    distinct = VMobject().set_fill(RED, 0.5)  # an equal paint, on arrays of its own
+    _share_equal_values([first, copied])
+    assert copied.paint is first.paint
+    assert not is_shared(first.fill_rgbas)
+    _share_equal_values([first, distinct])
+    assert distinct.paint is first.paint
+    assert is_shared(first.fill_rgbas)
+
+
+def test_only_marked_arrays_are_shared():
+    assert not is_shared(None)
+    assert not is_shared(np.zeros(3))
+    assert not is_shared(VMobject().set_fill(RED, 0.5).fill_rgbas)

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import gc
 import weakref
+from unittest.mock import patch
 
 import numpy as np
 
@@ -157,3 +158,36 @@ def test_a_fixed_in_frame_set_is_kept_for_its_camera_only_while_it_lives():
     # The set lives on in what observed it; its camera's entry does not.
     assert extras.fixed_in_frame
     assert key not in draw._FIXED_IN_FRAME
+
+
+def _built_in_observing(camera, levers: bool, times: int) -> int:
+    """How many sets and frozensets observing ``camera`` ``times`` times
+    builds in the draw module."""
+    built = [0]
+
+    def counting(kind):
+        def build(*args):
+            built[0] += 1
+            return kind(*args)
+
+        return build
+
+    with (
+        tempconfig({"speed_levers": levers}),
+        patch.object(draw, "frozenset", counting(frozenset), create=True),
+        patch.object(draw, "set", counting(set), create=True),
+    ):
+        _observed(camera)
+        built[0] = 0
+        for _ in range(times):
+            _observed(camera)
+    return built[0]
+
+
+def test_with_the_levers_on_an_unchanged_camera_builds_no_fixed_in_frame_set():
+    camera = ThreeDCamera()
+    camera.add_fixed_in_frame_mobjects(VGroup(*(Square() for _ in range(20))))
+    on = _built_in_observing(camera, True, 5)
+    off = _built_in_observing(camera, False, 5)
+    assert on <= off
+    assert off - on == 5
