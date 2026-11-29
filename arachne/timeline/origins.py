@@ -54,6 +54,9 @@ class _Origins:
         self.scene_file: str | None = None
         self._entries: dict[int, tuple[weakref.ref[Any], Origin]] = {}
         self._ordinals: dict[str, int] = {}
+        #: Inside :meth:`one_location`: the location its first tag found
+        #: (empty until then).
+        self._held: list[Any] | None = None
 
     def start(self, base_dir: str | None, scene_file: str | None = None) -> None:
         """Begin tagging, with source paths relative to ``base_dir`` and
@@ -120,8 +123,26 @@ class _Origins:
             self._ordinals.clear()
             self._ordinals.update(ordinals)
 
+    @contextmanager
+    def one_location(self) -> Iterator[None]:
+        """Tag every object created inside the block with the location the
+        first one's tag finds: for engine code that makes many objects at
+        one of its own lines, whose callers, and so whose scene lines, are
+        the same for each. The objects are numbered one by one, as ever.
+        """
+        saved = self._held
+        self._held = []
+        try:
+            yield
+        finally:
+            self._held = saved
+
     def tag(self, obj: object) -> None:
         """Give ``obj`` the origin of the scene code now creating it."""
+        held = self._held
+        if held:
+            self._assign(obj, *held)
+            return
         frame = sys._getframe(2)
         line = scene_location(frame, self.base_dir)
         scene_line = (
@@ -129,7 +150,11 @@ class _Origins:
             if self.scene_file is not None
             else None
         )
-        self.assign(obj, line, scene_line)
+        if held is None:
+            self.assign(obj, line, scene_line)
+        else:
+            held.extend((str(line) if line is not None else "?", line, scene_line))
+            self._assign(obj, *held)
 
     def assign(
         self, obj: object, line: SourceLine | None, scene_line: int | None = None
@@ -138,6 +163,11 @@ class _Origins:
         and return its origin.
         """
         where = str(line) if line is not None else "?"
+        return self._assign(obj, where, line, scene_line)
+
+    def _assign(
+        self, obj: object, where: str, line: SourceLine | None, scene_line: int | None
+    ) -> Origin:
         ordinal = self._ordinals.get(where, 0)
         self._ordinals[where] = ordinal + 1
         origin = Origin(f"{where}#{ordinal}", line, scene_line)
