@@ -101,11 +101,16 @@ a stream holds. An XF 1.1 reader skips these fields under its newer-minor rule.
 
 The first corner of a closed outline whose last cubic returns to its first point with no length (a
 glyph of `Text`: each of its subpaths closes so) is lit by no turn of the outline: the point three
-back from it is the corner itself. CE's normal there is its fixed fallback (`UP`). Under CE's light
-model it is a degenerate corner as above: the writer carries the zero vector and the drawer lights
-that corner by the face's Newell normal, while the other corner keeps the normal of the outline's
-turn there; the two need not agree, as the glyph's winding and that turn decide, so the glyphs of
-one flat label can take different colours and gradients. Under soft diffuse
+back from it is the corner itself. So is any lit corner of a path one of whose two chords is exactly
+zero, a path given its first point again among them. CE's normal there is not noise: it is the other
+chord turned 90° toward +Z (`get_unit_normal`'s branch for a null vector; `OUT` for a label in the
+xy-plane). Under CE's light model, for a path that is not a face of a surface and whose other chord
+is not short, the writer carries that normal, and the drawer lights the corner by it as CE does. A
+writer before this rule carried the zero vector there; both are XF 1.2's `normals`, and no version
+tells them apart. A face of a surface keeps the degenerate rule at such a corner (a cone's apex, its
+points exactly one), as does a chord a float's noise long. A glyph's two corners need not take one
+normal, as its turns there decide, so the glyphs of one flat label can take different colours and
+gradients, as in CE. Under soft diffuse
 light the light reads no corner's turn on a flat path: the writer carries, for a path whose points
 lie in one plane, that plane's normal at both corners (`Stream.normals` decides them so under that
 view), and the drawer lights the path once by it, turned toward the eye, so every glyph of a flat
