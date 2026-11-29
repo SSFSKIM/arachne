@@ -839,8 +839,8 @@ class ConvexHull(Polygram):
     def __init__(
         self, *points: Point3DLike, tolerance: float = 1e-5, **kwargs: Any
     ) -> None:
-        # Build Convex Hull
-        array = np.array(points)[:, :2]
+        # Build Convex Hull, in floats: integer points would wrap the winding's products below
+        array = np.array(points, dtype=np.float64)[:, :2]
         hull = QuickHull(tolerance)
         hull.build(array)
 
