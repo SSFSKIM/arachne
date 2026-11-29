@@ -525,13 +525,30 @@ def _replayable(session: Session) -> Iterator[None]:
         raise ReplayUnsupported(str(error)) from error
 
 
+def _drawn_path(session: Session) -> str:
+    """The draw path the session's frames are drawn on
+    (:func:`~arachne.frame_ir.painter.camera_path`), decided under the
+    configuration the session was opened with, as its drawings decide it:
+    under another, the camera's pixel size can disagree with the configured
+    one, which sends a scene to Cairo for good.
+    """
+    from arachne.session import _under_its_settings
+
+    def drawn(session: Session) -> str:
+        camera = session.scene.renderer.camera
+        path = session.draw_path if session.draw_path is not None else config.draw_path
+        return camera_path(camera, path)
+
+    return _under_its_settings(drawn)(session)
+
+
 def _check(session: Session) -> None:
     """Raise :class:`ReplayUnsupported` unless the session's frames can be
     drawn again on Cairo, one camera drawing them.
     """
     camera = session.scene.renderer.camera
     path = session.draw_path if session.draw_path is not None else config.draw_path
-    if camera_path(camera, path) != "cairo":
+    if _drawn_path(session) != "cairo":
         raise ReplayUnsupported(f"the session draws on {path!r}, not on 'cairo'")
     if isinstance(camera, MultiCamera):
         raise ReplayUnsupported(
@@ -569,9 +586,7 @@ def _described(session: Session) -> bool:
     """
     from arachne.compose.session import route_of
 
-    camera = session.scene.renderer.camera
-    path = session.draw_path if session.draw_path is not None else config.draw_path
-    return camera_path(camera, path) != "cairo" and route_of(session).name == "cpu"
+    return _drawn_path(session) != "cairo" and route_of(session).name == "cpu"
 
 
 def _watch(session: Session, t: Fraction, quality: str | None) -> _Seen:
@@ -992,8 +1007,7 @@ def _unreportable(session: Session) -> ReportUnavailable | None:
         return ReportUnavailable(
             "multi_camera", "the session's camera draws into displays of other cameras"
         )
-    path = session.draw_path if session.draw_path is not None else config.draw_path
-    drawn = camera_path(camera, path)
+    drawn = _drawn_path(session)
     if drawn != "core":
         return ReportUnavailable(
             "not_core", f"the session draws on {drawn!r}, not on 'core'"
