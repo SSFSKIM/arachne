@@ -107,6 +107,7 @@ def test_what_live_drawing_puts_on_the_camera_is_no_replaced_method(draw):
 def test_a_live_frame_carries_the_scene_instant_it_draws(painters, monkeypatch):
     from arachne.frame_ir.painter import IrCairoPainter
 
+    keep_painters(monkeypatch)
     monkeypatch.setattr(IrCairoPainter, "keep_all", True)
     render(scenes.LiveOverride, FPS, draw_path="ir_cairo", **MEDIUM)
     instants = [
