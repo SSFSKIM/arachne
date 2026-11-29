@@ -78,6 +78,29 @@ def label_groups(
     return groups
 
 
+def clusters(
+    members: np.ndarray, strength: np.ndarray, thresholds: Thresholds
+) -> tuple[Group, ...]:
+    """The 8-connected groups of ``members`` that are over both visible-scale
+    thresholds, largest first, each with its mask.
+
+    ``strength`` is each pixel's change, read against ``strong_delta``. The cheap and
+    structural passes group their changed pixels by the same rule.
+    """
+    members = np.asarray(members, dtype=bool)
+    strength = np.asarray(strength)
+    if members.ndim != 2 or strength.shape != members.shape:
+        raise ValueError(
+            f"members are a two-dimensional mask and strength has its shape: "
+            f"members {members.shape}, strength {strength.shape}"
+        )
+    return tuple(
+        g
+        for g in label_groups(members, strength, thresholds, keep_masks=True)
+        if g.cluster
+    )
+
+
 def boxes_meet(a: Box, b: Box) -> bool:
     return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
 

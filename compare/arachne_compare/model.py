@@ -37,7 +37,12 @@ class EdgeBudget:
 
 @dataclass(frozen=True)
 class Thresholds:
-    """The visible-scale thresholds and the sampling settings, at their starting values."""
+    """The visible-scale thresholds and the sampling settings, at their starting values.
+
+    ``stale_move`` is the smallest move, in pixels of the compared frame, that the
+    stale test reads; ``stale_floor`` is the largest channel difference inside a held
+    picture that still counts as no change.
+    """
 
     cluster_share: float = 0.0002
     strong_delta: int = 16
@@ -46,6 +51,8 @@ class Thresholds:
     sample_rate: float = 0.05
     replay_cap: int = 32
     replay_reserve: int = 8
+    stale_move: float = 1.0
+    stale_floor: int = 0
 
     def cluster_pixels(self, height: int, width: int) -> float:
         """The size a cluster must exceed, in pixels, at this frame size."""
@@ -71,6 +78,8 @@ class Thresholds:
             "sample_rate": self.sample_rate,
             "replay_cap": self.replay_cap,
             "replay_reserve": self.replay_reserve,
+            "stale_move": self.stale_move,
+            "stale_floor": self.stale_floor,
         }
 
 
@@ -91,6 +100,7 @@ class Footprint:
     grow: float = 0.0
     parent: str | None = None
     source: str | None = None
+    whole: bool | None = None
 
     def __post_init__(self) -> None:
         x0, y0, x1, y1 = (int(v) for v in self.box)
