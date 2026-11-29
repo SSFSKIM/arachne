@@ -12,6 +12,7 @@ import numpy as np
 from arachne import Dot, Square, VGroup, tempconfig
 from arachne.camera.camera import Camera
 from arachne.camera.three_d_camera import ThreeDCamera
+from arachne.timeline import draw
 from arachne.timeline.draw import CameraExtras
 
 
@@ -119,3 +120,40 @@ def test_a_fixed_in_frame_set_lives_only_as_long_as_what_observed_it():
     gc.collect()
     assert kept() is None
     assert owner() is None
+
+
+class _Alike(Square):
+    """A mobject equal to every other of its class."""
+
+    def __eq__(self, other):
+        return isinstance(other, _Alike)
+
+    def __hash__(self):
+        return 1
+
+
+def test_a_fixed_in_frame_set_is_reused_only_for_the_same_mobjects():
+    camera = ThreeDCamera()
+    first, second = _Alike(), _Alike()
+    camera.add_fixed_in_frame_mobjects(first)
+    with tempconfig({"speed_levers": True}):
+        before = _observed(camera)
+        camera.remove_fixed_in_frame_mobjects(first)
+        camera.add_fixed_in_frame_mobjects(second)
+        after = _observed(camera)
+    assert [m is first for m in before.fixed_in_frame] == [True]
+    assert [m is second for m in after.fixed_in_frame] == [True]
+
+
+def test_a_fixed_in_frame_set_is_kept_for_its_camera_only_while_it_lives():
+    camera = ThreeDCamera()
+    camera.add_fixed_in_frame_mobjects(Square())
+    with tempconfig({"speed_levers": True}):
+        extras = _observed(camera)
+    key = id(camera)
+    assert key in draw._FIXED_IN_FRAME
+    del camera
+    gc.collect()
+    # The set lives on in what observed it; its camera's entry does not.
+    assert extras.fixed_in_frame
+    assert key not in draw._FIXED_IN_FRAME
