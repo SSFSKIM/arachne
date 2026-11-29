@@ -86,7 +86,9 @@ def test_a_hull_is_built_alike_whatever_the_hash_seed():
 
 
 # Hulls whose faces the points alone do not fix: coplanar points (a square cap, a prism's sides),
-# where which diagonal splits a face follows the order the quickhull meets the points in.
+# where which diagonal splits a face follows the order the quickhull meets the points in, and
+# polygons so far from the origin that a shoelace sum over absolute coordinates cancels to zero.
+FAR = 2.0**28
 DEGENERATE = {
     "square cap": (
         "solid",
@@ -107,6 +109,16 @@ DEGENERATE = {
             [x, y, z]
             for x, y in ((2, 0), (1, 2), (-1, 2), (-2, 0), (-1, -2), (1, -2))
             for z in (-1, 1)
+        ],
+    ),
+    "far triangle": ("flat", [[FAR, FAR, 0], [FAR + 1, FAR, 0], [FAR, FAR + 1, 0]]),
+    "far square": (
+        "flat",
+        [
+            [-FAR, FAR, 0],
+            [-FAR + 1, FAR, 0],
+            [-FAR + 1, FAR + 1, 0],
+            [-FAR, FAR + 1, 0],
         ],
     ),
 }
@@ -151,8 +163,16 @@ def test_a_degenerate_hull_is_built_alike_whatever_the_hash_seed(
         assert build[name] == first, f"{name} differs at PYTHONHASHSEED={seed}"
 
 
+@pytest.mark.parametrize("name", ["far triangle", "far square"])
+def test_a_flat_hull_far_from_the_origin_runs_counterclockwise(name):
+    v = ConvexHull(*DEGENERATE[name][1]).get_vertices()
+    assert signed_area(v[:, :2]) > 0
+
+
 def signed_area(xy: np.ndarray) -> float:
-    x, y = xy[:, 0], xy[:, 1]
+    """Taken from the first vertex, so that coordinates far from the origin do not cancel."""
+    d = xy - xy[0]
+    x, y = d[:, 0], d[:, 1]
     return 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
 
 
