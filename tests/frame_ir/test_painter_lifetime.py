@@ -15,66 +15,22 @@ import gc
 import sys
 import types
 import weakref
+from fractions import Fraction
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from arachne import RIGHT, DecimalNumber, Line, Scene, tempconfig
+from arachne import Scene, tempconfig
+from arachne.session import Session
 
 from ..timeline.conftest import SMALL
+from .lifetime_scenes import Counter, CounterOnePlay, CounterRaises, LiveCounter
+
+SCENES = Path(__file__).parent / "lifetime_scenes.py"
 
 FPS = 15
 ROUTES = ["cairo", "ir_cairo", "core"]
-
-
-class OwnLine(Line):
-    """A line whose stroke width is read through the scene's own code (which
-    only hands it on): a scene with one is drawn as it runs (``LiveFrames``).
-    """
-
-    def get_stroke_width(self, background=False):
-        return super().get_stroke_width(background)
-
-
-class Counter(Scene):
-    """A number counting the scene's time: its updater closes over the scene."""
-
-    def construct(self):
-        number = DecimalNumber(0)
-        number.add_updater(lambda m: m.set_value(float(self.time)))
-        self.add(number, *self.beside())
-        self.play(number.animate.shift(RIGHT), run_time=0.2)
-        self.wait(0.2)
-
-    def beside(self) -> tuple[Any, ...]:
-        return ()
-
-
-class LiveCounter(Counter):
-    """:class:`Counter` drawn as the scene runs."""
-
-    def beside(self) -> tuple[Any, ...]:
-        return (OwnLine(),)
-
-
-class CounterRaises(Counter):
-    """:class:`Counter`, raising once its frames are drawn."""
-
-    def construct(self):
-        super().construct()
-        raise RuntimeError("the scene raises partway")
-
-
-class CounterOnePlay(Scene):
-    """:class:`Counter`'s number in one play: a render asking for workers
-    draws its frames in its own process once the scene has run.
-    """
-
-    def construct(self):
-        number = DecimalNumber(0)
-        number.add_updater(lambda m: m.set_value(float(self.time)))
-        self.add(number)
-        self.play(number.animate.shift(RIGHT), run_time=0.4)
 
 
 def _route(draw_path: str) -> None:
@@ -246,3 +202,27 @@ def test_a_render_drawn_once_its_scene_ran_lets_go_of_it(tmp_path, draw_path):
         pixel_format="rgb24",
     )
     _let_go(ref)
+
+
+@pytest.mark.parametrize("draw_path", ["ir_cairo", "core"])
+def test_a_closed_session_lets_go_of_its_scene(draw_path):
+    """A session draws its frames from the record after the scene ran, with
+    painters of its own: closed, it lets go of them, and of the scene.
+    """
+    _route(draw_path)
+    _let_go(_session_closed("Counter", draw_path=draw_path))
+
+
+def _session_closed(scene: str, **settings: Any) -> weakref.ref[Scene]:
+    """A weak reference to the scene a session of ``scene`` held, once it
+    drew a frame and was closed.
+    """
+    session = Session.open(
+        SCENES, scene, config={**SMALL, "frame_rate": FPS, **settings}
+    )
+    try:
+        session.frame(Fraction(1, 10))
+        ref = weakref.ref(session.scene)
+    finally:
+        session.close()
+    return ref
