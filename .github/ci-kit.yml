@@ -116,3 +116,10 @@ gates:
       bash core/ci/toolchain.sh &&
       python3 core/ci/oracle_isolated.py --tree .
     timeout: 20
+  # The judging program (core/oracle-judge): the core's report of chosen frames of an XF stream
+  # set beside the oracle's decisions, by the oracle's one judge, which it shares by path.
+  - name: core-oracle-judge
+    setup: false
+    paths: ["core/**", ".github/ci-kit.yml"]
+    run: bash core/ci/oracle_judge.sh
+    timeout: 30

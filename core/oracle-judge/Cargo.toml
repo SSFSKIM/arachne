@@ -1,0 +1,25 @@
+[package]
+name = "arachne-oracle-judge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Sets the core's report of a frame beside the truth oracle's decisions for it"
+repository = "https://github.com/SSFSKIM/arachne"
+publish = false
+
+[lib]
+name = "arachne_oracle_judge"
+
+[[bin]]
+name = "arachne-oracle-judge"
+path = "src/main.rs"
+
+[dependencies]
+# The core draws and reports each frame (its Python binding stays off); the oracle decides it.
+# Unlike the oracle, this crate may name any core module.
+arachne-core = { path = "..", default-features = false }
+arachne-oracle = { path = "../oracle" }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
