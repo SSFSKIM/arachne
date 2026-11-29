@@ -256,11 +256,12 @@ class CameraExtras:
             camera.image_mobjects_from_cameras = list(self.displays)  # type: ignore[attr-defined]
 
 
-#: Per camera, by identity: the camera, weakly, and the last set of mobjects
-#: fixed in its frame observed, weakly, so that the table keeps neither alive.
-#: An entry goes with its camera.
+#: Per camera, by identity: the camera, weakly; the last set of mobjects
+#: fixed in its frame observed, weakly; and its members' identities. The
+#: table keeps neither camera nor set alive, and an entry goes with its
+#: camera.
 _FIXED_IN_FRAME: dict[
-    int, tuple[weakref.ref[Any], weakref.ref[frozenset[Mobject]]]
+    int, tuple[weakref.ref[Any], weakref.ref[frozenset[Mobject]], frozenset[int]]
 ] = {}
 
 
@@ -270,31 +271,39 @@ def _forget_camera(key: int, owner: weakref.ref[Any]) -> None:
         del _FIXED_IN_FRAME[key]
 
 
+def _holds_exactly(mobjects: Any, identities: frozenset[int]) -> bool:
+    """Whether ``mobjects`` are the mobjects whose identities are
+    ``identities``, building nothing.
+    """
+    return len(mobjects) == len(identities) and all(
+        id(mob) in identities for mob in mobjects
+    )
+
+
 def _fixed_in_frame(camera: Any) -> frozenset[Mobject]:
     """The mobjects fixed in ``camera``'s frame now. With the speed levers
-    on, the set last observed of this camera when it holds the very same
-    mobjects (compared by identity): a camera observed at every play holds
-    one set until the set changes, rather than one per observation.
+    on, the set last observed of this camera when the camera holds the very
+    same mobjects (compared by identity, before anything is built): a
+    camera observed at every play builds one set until its set changes,
+    rather than one per observation.
     """
     from arachne import config
 
-    fixed = frozenset(camera.fixed_in_frame_mobjects)
+    now = camera.fixed_in_frame_mobjects
     if not config.speed_levers:
-        return fixed
+        return frozenset(now)
     key = id(camera)
     entry = _FIXED_IN_FRAME.get(key)
     if entry is not None and entry[0]() is camera:
-        last = entry[1]()
-        if (
-            last is not None
-            and len(last) == len(fixed)
-            and {id(mob) for mob in last} == {id(mob) for mob in fixed}
-        ):
+        owner, kept, identities = entry
+        last = kept()
+        # The members of a live set are alive, so their identities are theirs.
+        if last is not None and _holds_exactly(now, identities):
             return last
-        owner = entry[0]
     else:
         owner = weakref.ref(camera, functools.partial(_forget_camera, key))
-    _FIXED_IN_FRAME[key] = (owner, weakref.ref(fixed))
+    fixed = frozenset(now)
+    _FIXED_IN_FRAME[key] = (owner, weakref.ref(fixed), frozenset(map(id, fixed)))
     return fixed
 
 
