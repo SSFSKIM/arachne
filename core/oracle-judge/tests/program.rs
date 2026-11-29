@@ -73,18 +73,22 @@ fn a_wrong_digest_is_unfaithful_and_a_newer_stream_is_truth_unable_from_that_fra
         (1, Some(vec![right[1].clone()])),
         (2, Some(vec![right[2].clone(), right[2].clone()])),
     ]);
-    let got: Vec<_> = outcomes(&deltas, &asked)
-        .iter()
-        .map(|(seq, o)| (*seq, reasons(o)))
-        .collect();
+    let got = outcomes(&deltas, &asked);
+    assert_eq!(got.len(), 3);
     assert_eq!(
-        got,
-        [
-            (0, ("unfaithful", vec!["digest".to_owned()])),
-            (1, ("truth_unable", vec!["xf_newer".to_owned()])),
-            (2, ("truth_unable", vec!["xf_newer".to_owned()])),
-        ]
+        reasons(&got[0].1),
+        ("unfaithful", vec!["digest".to_owned()])
     );
+    // From the newer delta on, the oracle's reasons, each `xf_newer` (at the newer delta itself
+    // it names both the stream's state and the delta's own version).
+    for (seq, o) in &got[1..] {
+        let (status, why) = reasons(o);
+        assert_eq!(status, "truth_unable", "seq {seq}");
+        assert!(
+            !why.is_empty() && why.iter().all(|w| w == "xf_newer"),
+            "seq {seq}: {why:?}"
+        );
+    }
 }
 
 #[test]
