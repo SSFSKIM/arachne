@@ -1096,7 +1096,7 @@ def _draw_reported(
             "the camera's capture was drawn over an earlier picture",
         )
     try:
-        found, overlay = _report_map(painter, parts)
+        found, overlay = _report_map(painter, drawing.record, parts)
     except LiveFrame as error:
         return pixels, ReportUnavailable("partial_capture", str(error))
     core_pixels = pixels
@@ -1131,15 +1131,30 @@ def _draw_reported(
     )
 
 
-def _report_map(painter: CorePainter, parts: bool) -> tuple[ObjectMap, frozenset[str]]:
+def _slot_ids(painter: CorePainter, record: Record) -> dict[int, str]:
+    """Each slot of the painter's stream named by the stable id ``record``
+    gives its mobject, the id its changed sets and replays use. The stream's
+    own object table holds the process's origin of each mobject when its
+    slot was made, which another session's execution renumbers.
+    """
+    return {slot: record.origin(mob).id for mob, slot in painter.stream._slots.values()}
+
+
+def _report_map(
+    painter: CorePainter, record: Record, parts: bool
+) -> tuple[ObjectMap, frozenset[str]]:
     """The complete map of the painter's last frame from its report, read in
-    tiles, and the drawables of its overlay.
+    tiles, and the drawables of its overlay, by ``record``'s stable ids.
     """
     state = painter.state
     view = state.view
     assert view is not None
     width, height = int(view["pixel_width"]), int(view["pixel_height"])
-    objects = state.objects
+    named = _slot_ids(painter, record)
+    objects = {
+        slot: (named.get(slot, stable), line)
+        for slot, (stable, line) in state.objects.items()
+    }
     # Every drawable the stream orders, in paint order, with its source.
     held: dict[str, str | None] = {}
     groups: dict[str, list[int]] = {}
@@ -1162,9 +1177,7 @@ def _report_map(painter: CorePainter, parts: bool) -> tuple[ObjectMap, frozenset
                 here: set[str] = set()
                 seen_here: set[str] = set()
                 for leaf in pixel.leaves:
-                    owner = leaf.id
-                    if owner is None:
-                        owner = objects.get(leaf.object, (None,))[0]
+                    owner = objects.get(leaf.object, (leaf.id,))[0]
                     if owner is None:
                         continue
                     held.setdefault(owner, None)
