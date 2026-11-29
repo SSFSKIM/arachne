@@ -2,8 +2,10 @@
 //! wrote, and the command line writes a file `read.py` reads.
 
 mod common;
+#[path = "common/scratch.rs"]
+mod scratch;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use arachne_oracle::out::{
@@ -11,12 +13,7 @@ use arachne_oracle::out::{
     PixelColour, Refused, STATUS_UNABLE, canonical, read, write,
 };
 use common::*;
-
-fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("arachne-oracle-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
+use scratch::Scratch;
 
 /// What `read.py --canonical` prints for `file`.
 fn read_py(file: &Path) -> String {
@@ -237,7 +234,8 @@ fn sample() -> Decisions {
 #[test]
 fn the_file_round_trips_through_both_readers() {
     let d = sample();
-    let file = scratch("roundtrip").join("d.oracle");
+    let dir = Scratch::new("roundtrip");
+    let file = dir.path().join("d.oracle");
     std::fs::write(&file, write(&d)).unwrap();
     let back = read(&std::fs::read(&file).unwrap()).unwrap();
     assert_eq!(canonical(&back), canonical(&d));
@@ -283,10 +281,10 @@ fn the_command_line_decides_a_frame_read_from_an_xf_file() {
     ]));
     let r = path(0, s.key(), true, None);
     let deltas = vec![delta(4, Some(v), vec![s], vec![r])];
-    let dir = scratch("cli");
-    let xf = dir.join("stream.xf");
+    let dir = Scratch::new("cli");
+    let xf = dir.path().join("stream.xf");
     arachne_core::xf::wire::write_file(&xf, &deltas).unwrap();
-    let out = dir.join("decisions.oracle");
+    let out = dir.path().join("decisions.oracle");
     let run = Command::new(env!("CARGO_BIN_EXE_arachne-oracle"))
         .args(["decide", "--xf"])
         .arg(&xf)
@@ -334,7 +332,8 @@ fn a_refused_frame_writes_its_refusal() {
     let d =
         arachne_oracle::decide::decide_at(&[delta(1, Some(v), vec![], vec![r])], 1, None).unwrap();
     assert_eq!(d.header.status, STATUS_UNABLE);
-    let file = scratch("refused").join("d.oracle");
+    let dir = Scratch::new("refused");
+    let file = dir.path().join("d.oracle");
     std::fs::write(&file, write(&d)).unwrap();
     let text = read_py(&file);
     assert!(text.contains("status=truth_unable"), "{text}");
@@ -374,7 +373,8 @@ fn a_section_this_reader_does_not_know_is_refused() {
     b[at..at + 4].copy_from_slice(b"ZZZZ");
     // Both readers are asked before either is judged, so a failure names each one's answer.
     let rust = read(&b).err();
-    let file = scratch("unknown-tag").join("d.oracle");
+    let dir = Scratch::new("unknown-tag");
+    let file = dir.path().join("d.oracle");
     std::fs::write(&file, &b).unwrap();
     let (ok, err) = read_py_result(&file);
     assert!(
@@ -392,7 +392,8 @@ fn a_format_this_reader_does_not_know_is_refused() {
         b[4..6].copy_from_slice(&format.to_le_bytes());
         // Both readers are asked before either is judged, so a failure names each one's answer.
         let rust = read(&b).err();
-        let file = scratch(&format!("format-{format}")).join("d.oracle");
+        let dir = Scratch::new(&format!("format-{format}"));
+        let file = dir.path().join("d.oracle");
         std::fs::write(&file, &b).unwrap();
         let (ok, err) = read_py_result(&file);
         assert!(
