@@ -45,6 +45,23 @@ its geometry, with two checks:
   size, and, where the manifest says the asset has no alpha, no pixel of it
   is less than opaque.
 
+A model (the kind ``model``) is admitted by its file and its declared parts
+and anchors, with three checks, measured on the file as it is, in the
+file's own coordinates, without drawing:
+
+- ``model_reads``: the file is a model of the subset the engine reads, and
+  no skin or animation touches a named part (:mod:`.gltf`; what loading
+  refuses as ``model.unreadable``, a named part with no geometry aside);
+- ``parts_found``: every named part's node is in the file's default scene
+  with a triangle under it;
+- ``anchor_off_part``: an anchor farther from its part's triangles than
+  :data:`ANCHOR_SHARE` of the model's longest side, as a rig's anchor may
+  lie :data:`REACH` pixels from its part on a mask :data:`MASK_SIZE` pixels
+  on its longer side. An anchor on a part with no geometry is left to
+  ``parts_found``.
+
+Where ``model_reads`` fails, the other two are not measured, and fail.
+
 The tool writes nothing but, asked to, the record of what it found into the
 asset's manifest (:func:`write_checks`): the tool version
 :data:`~.reader.TOOL`, the asset's digest, and each check's result by name.
@@ -75,6 +92,7 @@ on from the closed outline where SVG starts afresh.
 from __future__ import annotations
 
 __all__ = [
+    "ANCHOR_SHARE",
     "HOLE_ALLOWANCE",
     "MASK_MARGIN",
     "MASK_SIZE",
@@ -82,6 +100,7 @@ __all__ = [
     "AdmissionReport",
     "CheckResult",
     "admit",
+    "model_results",
     "write_checks",
 ]
 
@@ -104,8 +123,26 @@ from ..constants import LineJointType
 from ..mobject.types.vectorized_mobject import VMobject
 from ..utils.color import BLACK, WHITE
 from .anchor import attachments
+from .gltf import (
+    Unreadable,
+    distance_to_triangles,
+    empty_parts,
+    moved_parts,
+    parse_glb,
+    part_geometry,
+    part_nodes,
+)
 from .joins import ENGINE_LIMIT
-from .manifest import MANIFEST, MEDIA_KINDS, Media, PartSpec, normalised, read_json
+from .manifest import (
+    MANIFEST,
+    MEDIA_KINDS,
+    MODEL_KIND,
+    Manifest,
+    Media,
+    PartSpec,
+    normalised,
+    read_json,
+)
 from .reader import CHECKS, TOOL, Asset, checks_for, raster_files, read_asset, read_file
 from .rig import Rig, unadmitted_rig
 
@@ -122,6 +159,10 @@ REACH = 1
 #: The engine's fixture assets enclose none beyond their default pose at any
 #: pose; a seam a few pixels wide down one side of a part encloses thousands.
 HOLE_ALLOWANCE = 4
+#: How far a model's anchor may lie from its part's triangles, as a share of
+#: the model's longest side: :data:`REACH` pixels of a mask
+#: :data:`MASK_SIZE` pixels on its longer side, as for a rig.
+ANCHOR_SHARE = REACH / MASK_SIZE
 #: The line width the camera strokes with, as a share of a shape's stroke
 #: width, in scene units: how far a stroke reaches past its outline.
 _LINE = 0.01
@@ -222,8 +263,18 @@ def admit(asset: Asset | str | os.PathLike[str]) -> AdmissionReport:
     held.
     """
     if not isinstance(asset, Asset):
-        asset = read_asset(asset)
+        asset = read_asset(asset, parse_model=False)
     manifest = asset.manifest
+    if manifest.kind == MODEL_KIND:
+        assert manifest.model is not None
+        data = read_file(asset.directory, normalised(manifest.model.file), asset.name)
+        return AdmissionReport(
+            manifest.name,
+            manifest.version,
+            manifest.kind,
+            asset.digest,
+            model_results(manifest, data),
+        )
     if manifest.kind in MEDIA_KINDS:
         assert manifest.media is not None
         results = _frame_checks(asset, manifest.media)
@@ -715,6 +766,64 @@ class _Anchors:
             self.where,
             self.failure,
         )
+
+
+# The model checks
+
+
+def model_results(manifest: Manifest, data: bytes) -> tuple[CheckResult, ...]:
+    """``model_reads``, ``parts_found`` and ``anchor_off_part`` of the
+    model whose manifest is ``manifest`` and whose file holds ``data``. A
+    check's ``worst`` is how many parts fail it (``model_reads``: 1 when it
+    fails), or the farthest an anchor lies from its part, in the file's
+    units; its ``pose`` names the first part or anchor that fails.
+    """
+    model = manifest.model
+    assert model is not None
+    parts = {part.name: part.node for part in model.parts}
+    reason: str | None
+    try:
+        scene = parse_glb(data)
+    except Unreadable as error:
+        reason = error.reason
+    else:
+        moved = moved_parts(scene, parts)
+        reason = moved[0] if moved else None
+    if reason is not None:
+        return (
+            CheckResult("model_reads", False, 1, None, reason),
+            *(
+                CheckResult(name, False, math.nan, None, f"not measured: {reason}")
+                for name in ("parts_found", "anchor_off_part")
+            ),
+        )
+    empty = empty_parts(scene, parts)
+    found = CheckResult(
+        "parts_found",
+        not empty,
+        len(empty),
+        None,
+        "; ".join(empty) if empty else None,
+    )
+    members = part_nodes(scene, parts)
+    box = scene.box()
+    allowed = 0.0 if box is None else ANCHOR_SHARE * float(np.max(box[1] - box[0]))
+    worst, where, failure = 0.0, None, None
+    for anchor in model.anchors:
+        corners, triangles = part_geometry(scene, members[anchor.part])
+        if not len(triangles):
+            continue  # its part has no geometry, which parts_found fails
+        point = scene.world(parts[anchor.part]) @ np.array([*anchor.at, 1.0])
+        off = distance_to_triangles(point[:3], corners, triangles)
+        if off > worst:
+            worst, where = off, anchor.name
+            if off > allowed:
+                failure = (
+                    f"{anchor.name} lies {off:g} from its part {anchor.part}, in the"
+                    f" file's units (allowed {allowed:g})"
+                )
+    anchors = CheckResult("anchor_off_part", failure is None, worst, where, failure)
+    return (CheckResult("model_reads", True, 0, None), found, anchors)
 
 
 # The frame checks

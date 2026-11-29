@@ -12,7 +12,9 @@ shell ``python -m arachne.assets admit <directory> --write``). An
 illustration can be drawn a declared number of times a second, with line
 boil, the same at every frame rate (:func:`set_timing`, :mod:`.timing`). The engine's
 own fixture assets, drawn by its own code for its tests, are named
-``fixture:<name>``. Importing this package reads no asset and builds no
+``fixture:<name>``. A 3D model is an asset of the kind ``model``, one
+binary glTF file read whole as it loads (:mod:`.gltf`); its fixtures are
+generated, never committed (:mod:`.fixtures.models`). Importing this package reads no asset and builds no
 object.
 """
 

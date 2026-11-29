@@ -491,6 +491,36 @@ _TABLE = (
         " do not animate it in, so it updates while the body moves.",
         ("body", "tick", "drawn_tick"),
     ),
+    Code(
+        "model.unreadable",
+        "error",
+        "ModelUnreadable",
+        "a model's file is present and is not a readable binary glTF of the"
+        " subset the engine reads (glTF 2.0 in one .glb file, triangle meshes,"
+        " no required extension, no sparse accessor, morph target or"
+        " transform that cannot be inverted), or a named part has no geometry"
+        " under it or is moved by a skin or an animation; raised as the asset"
+        " loads, and nothing of it is drawn",
+        "Export the model again as one binary glTF (.glb) of triangle meshes"
+        " without required extensions, morph targets, skins or animations on"
+        " its named parts, and name each part's node as the file has it;"
+        " convert OBJ and the two-file form when the asset is prepared.",
+        ("asset", "file", "reason"),
+    ),
+    Code(
+        "model.material_unused",
+        "note",
+        "ModelMaterialUnused",
+        "a model carries appearance data the engine does not use (metallic and"
+        " roughness factors, emissive, normal and occlusion images, vertex"
+        " colours, a colour image, an alpha mode, extensions it uses without"
+        " requiring); it is drawn in each material's base colour alone, and the"
+        " note is given once each time the model loads",
+        "Nothing needs to change for the model to draw; to show more than plain"
+        " colour, bring the look in as a clip, or export the model without the"
+        " fields listed to silence the note.",
+        ("asset", "materials", "fields"),
+    ),
 )
 
 #: Every code, by its string, in the order they were added.

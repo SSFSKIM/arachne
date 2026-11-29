@@ -43,6 +43,18 @@ keeps, shape for shape, the contours in the same order, each with as many
 points, open or closed alike, and each point the same landmark of the
 drawing, since the rig interpolates point to point and an anchor on the
 outline is a place along one contour.
+
+A model (the kind ``model``) is one file of glTF 2.0's binary form, read
+whole as it loads (:mod:`.gltf`): a file that is not a model of the subset
+the engine reads, or whose named parts are not there or are moved by a skin
+or an animation, is ``model.unreadable``, with the reason, and nothing of it
+is drawn. It holds the three checks of :data:`MODEL_CHECKS`. Appearance
+data the file carries and the engine does not draw is reported once each
+time the model loads, as the note ``model.material_unused``, recorded where
+the scene's code loaded it (outside a scene, logged). ``fixture:<name>``
+names one of the engine's model fixtures too: a generated asset, written by
+:mod:`.fixtures.models` into a directory of the process's own when it is
+asked for, and then loaded as any asset is.
 """
 
 from __future__ import annotations
@@ -51,6 +63,7 @@ __all__ = [
     "CHECKS",
     "FIXTURES",
     "MEDIA_CHECKS",
+    "MODEL_CHECKS",
     "RASTER_CHECKS",
     "TOOL",
     "Asset",
@@ -70,11 +83,15 @@ from urllib.parse import urlsplit
 
 from .. import config, quantities
 from ..mobject.types.vectorized_mobject import VMobject
+from .gltf import GltfScene, parse_glb, part_problems
+from .gltf import Unreadable as ModelUnreadable
 from .manifest import (
     MANIFEST,
     MEDIA_KINDS,
+    MODEL_KIND,
     AnchorSpec,
     Manifest,
+    ModelSpec,
     ParameterSpec,
     PartSpec,
     SlotSpec,
@@ -105,6 +122,10 @@ MEDIA_CHECKS = ("frames_exact", "frames_uniform")
 #: ``raster`` holds: the three of its kind, measured as they are for one
 #: without raster members, and ``frames_exact`` over its raster files.
 RASTER_CHECKS = (*CHECKS, "frames_exact")
+#: The checks of :data:`TOOL` an asset of the kind ``model`` holds, in the
+#: order its record lists them: its file reads as a model, its named parts
+#: are there, and its anchors lie on their parts.
+MODEL_CHECKS = ("model_reads", "parts_found", "anchor_off_part")
 #: The engine's own fixture assets, each a directory named as it is asked
 #: for: ``fixture:<name>``.
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -131,6 +152,9 @@ class Asset:
     #: The part files' shared ``viewBox``, ``None`` when they have none.
     canvas: tuple[float, ...] | None
     _shapes: Mapping[tuple[str, ...], tuple[VMobject, ...]]
+    #: A model's file, read (:mod:`.gltf`); ``None`` for any other kind,
+    #: and for a model the admission tool reads without parsing it.
+    gltf: GltfScene | None = None
 
     @property
     def name(self) -> str:
@@ -139,7 +163,7 @@ class Asset:
 
     @property
     def kind(self) -> str:
-        """The asset's kind: ``parts``, or a media kind."""
+        """The asset's kind: ``parts``, a media kind, or ``model``."""
         return self.manifest.kind
 
     @property
@@ -197,9 +221,11 @@ def load_asset(ref: str | os.PathLike[str] | Asset) -> Asset:
     """
     if isinstance(ref, Asset):
         _admitted(ref, str(ref.directory))
+        _material_note(ref, str(ref.directory))
         return _units_registered(ref)
     asset = read_asset(ref)
     _admitted(asset, os.fspath(ref))
+    _material_note(asset, os.fspath(ref))
     return _units_registered(asset)
 
 
@@ -216,18 +242,23 @@ def checks_for(manifest: Manifest) -> tuple[str, ...]:
     """The checks of :data:`TOOL` an asset whose manifest is ``manifest``
     must hold, by its kind and its ``requires``: :data:`CHECKS` for the
     kind ``parts``, :data:`RASTER_CHECKS` for one that requires ``raster``,
-    :data:`MEDIA_CHECKS` for a media kind.
+    :data:`MEDIA_CHECKS` for a media kind, :data:`MODEL_CHECKS` for the
+    kind ``model``.
     """
     if manifest.kind in MEDIA_KINDS:
         return MEDIA_CHECKS
+    if manifest.kind == MODEL_KIND:
+        return MODEL_CHECKS
     return RASTER_CHECKS if "raster" in manifest.requires else CHECKS
 
 
-def read_asset(ref: str | os.PathLike[str]) -> Asset:
+def read_asset(ref: str | os.PathLike[str], *, parse_model: bool = True) -> Asset:
     """The asset ``ref`` names, checked and read whole as :func:`load_asset`
     reads it, its admission left unasked: the admission tool's own entry
     (:mod:`.admission`), which admits what it reads. An asset it gives loads,
-    and makes a rig, only once admitted.
+    and makes a rig, only once admitted. With ``parse_model`` false, a
+    model's file is read and digested and not parsed (its ``gltf`` is
+    ``None``): the admission tool's ``model_reads`` parses it.
     """
     label = os.fspath(ref)
     directory = _directory(label)
@@ -248,6 +279,19 @@ def read_asset(ref: str | os.PathLike[str]) -> Asset:
                 file=file,
             )
         contents[key] = _bytes(directory, key, label)
+    if manifest.model is not None:
+        model = manifest.model
+        scene = None
+        if parse_model:
+            scene = read_model(contents[normalised(model.file)], model, label)
+        return Asset(
+            directory,
+            manifest,
+            digest(manifest.document, contents),
+            None,
+            MappingProxyType({}),
+            scene,
+        )
     if manifest.kind in MEDIA_KINDS:
         from ..mobject.media.frames import refuse_unadmitted_form
 
@@ -282,6 +326,70 @@ def read_asset(ref: str | os.PathLike[str]) -> Asset:
 
     attachments(model_of(asset))
     return asset
+
+
+def read_model(data: bytes, model: ModelSpec, label: str) -> GltfScene:
+    """The file ``data`` of the model ``model`` (the member of the asset
+    asked for as ``label``), read as loading reads it: a file that is not a
+    model of the subset read, a named part with no geometry under it, and a
+    skin or an animation that touches a named part are ``model.unreadable``.
+    """
+    try:
+        scene = parse_glb(data)
+    except ModelUnreadable as error:
+        _model_unreadable(label, model.file, error.reason)
+    problems = part_problems(scene, {part.name: part.node for part in model.parts})
+    if problems:
+        _model_unreadable(label, model.file, problems[0])
+    return scene
+
+
+def _model_unreadable(label: str, file: str, reason: str) -> NoReturn:
+    refuse(
+        "model.unreadable",
+        f"the model file {file} of the asset {label} cannot be read: {reason}",
+        asset=label,
+        file=file,
+        reason=reason,
+    )
+
+
+def _material_note(asset: Asset, label: str) -> None:
+    """Report, once, the appearance data the model ``asset`` (asked for as
+    ``label``) carries and the engine does not draw: the note
+    ``model.material_unused``, found where the scene's code loaded it, or,
+    outside a scene, logged.
+    """
+    if asset.gltf is None or not asset.gltf.unused:
+        return
+    fields: dict[str, list[str]] = {}
+    for where, field in asset.gltf.unused:
+        fields.setdefault(where, []).append(field)
+    listed = "; ".join(
+        f"{where if where.startswith('the ') else f'the material {where}'}"
+        f" ({', '.join(named)})"
+        for where, named in fields.items()
+    )
+    what = (
+        f"the model {label} carries appearance data the engine does not use, and"
+        f" is drawn in each material's base colour alone: {listed}"
+    )
+    detail = {
+        "asset": label,
+        "materials": sorted(w for w in fields if not w.startswith("the ")),
+        "fields": sorted({field for _, field in asset.gltf.unused}),
+    }
+    from ..timeline.recorder import running
+
+    if running() is None:
+        from .._config import logger
+        from ..lint.raised import RaisedFinding
+
+        logger.info("%s", RaisedFinding("model.material_unused", what, detail=detail))
+        return
+    from ..lint.raised import found
+
+    found("model.material_unused", what, detail=detail)
 
 
 def raster_files(manifest: Manifest) -> tuple[str, ...]:
@@ -448,15 +556,22 @@ def _directory(label: str) -> Path:
     if label.startswith(_FIXTURE):
         name = label[len(_FIXTURE) :]
         directory = FIXTURES / name
-        if "/" in name or "\\" in name or not (directory / MANIFEST).is_file():
-            known = sorted(p.parent.name for p in FIXTURES.glob(f"*/{MANIFEST}"))
-            refuse(
-                "asset.manifest_missing",
-                f"the engine has no fixture asset {name!r}; it has {', '.join(known)}",
-                asset=label,
-                searched=[label],
-            )
-        return directory
+        plain = "/" not in name and "\\" not in name
+        from .fixtures import models
+
+        if plain and (directory / MANIFEST).is_file():
+            return directory
+        if name in models.NAMES:
+            return models.provision(name)
+        known = sorted(
+            [p.parent.name for p in FIXTURES.glob(f"*/{MANIFEST}")] + list(models.NAMES)
+        )
+        refuse(
+            "asset.manifest_missing",
+            f"the engine has no fixture asset {name!r}; it has {', '.join(known)}",
+            asset=label,
+            searched=[label],
+        )
     if _addressed(label):
         refuse(
             "asset.remote",
