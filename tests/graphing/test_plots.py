@@ -323,6 +323,8 @@ def test_curves_leaving_a_box_far_from_square_end_on_the_sides_they_reach(
         (lambda x, y: 2.0, 1.0),
         (lambda x, y: -2.0, 0.0),
         (lambda x, y: 0.0, 1.0),
+        (lambda x, y: -x * (1 - x) * y * (1 - y), 0.0),
+        (lambda x, y: x * (1 - x) * y * (1 - y), 1.0),
     ],
     ids=[
         "zero at one side, negative inside",
@@ -330,6 +332,8 @@ def test_curves_leaving_a_box_far_from_square_end_on_the_sides_they_reach(
         "positive",
         "negative",
         "zero everywhere",
+        "zero all round, negative inside",
+        "zero all round, positive inside",
     ],
 )
 def test_a_box_no_curve_crosses_is_in_the_region_by_its_sides_not_a_corner(func, area):

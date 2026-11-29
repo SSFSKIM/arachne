@@ -19,7 +19,7 @@ or above the lower, less the region at or above the upper.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Sequence
 
 import numpy as np
 from isosurfaces import plot_isoline
@@ -129,20 +129,34 @@ def higher_on_left(func: Func, curve: np.ndarray, step: float) -> bool:
 
 
 def holds_boundary(func: Func, box: Box, level: float) -> bool:
-    """Whether the region at or above ``level`` holds the box's boundary,
-    where no level curve crosses it: the side most of the boundary's samples
-    take, a sample at the level itself taking neither; at the level all round,
-    the region holds it.
+    """Whether the region at or above ``level`` holds the whole box, where no
+    level curve crosses it: the side most of the boundary's samples take, a
+    sample at the level itself taking neither. Where every boundary sample is
+    at the level, the samples at the centres of a grid inside the box decide
+    the same way; at the level everywhere, the region holds it.
     """
     loop = box_loop(box)
-    above = below = 0
-    for a, b in zip(loop[:-1], loop[1:], strict=True):
-        for t in np.arange(BOUNDARY_SAMPLES) / BOUNDARY_SAMPLES:
-            x, y = a + t * (b - a)
-            value = func(float(x), float(y))
-            above += value > level
-            below += value < level
+    t = np.arange(BOUNDARY_SAMPLES) / BOUNDARY_SAMPLES
+    points = [
+        a + s * (b - a) for a, b in zip(loop[:-1], loop[1:], strict=True) for s in t
+    ]
+    above, below = _votes(func, points, level)
+    if above == below == 0:
+        x0, x1, y0, y1 = box
+        centres = (np.arange(BOUNDARY_SAMPLES) + 0.5) / BOUNDARY_SAMPLES
+        inside = [
+            (x0 + u * (x1 - x0), y0 + v * (y1 - y0)) for u in centres for v in centres
+        ]
+        above, below = _votes(func, inside, level)
     return above >= below
+
+
+def _votes(
+    func: Func, points: Iterable[Sequence[float]], level: float
+) -> tuple[int, int]:
+    """How many of ``points`` ``func`` puts above ``level``, and how many below."""
+    values = [func(float(x), float(y)) for x, y in points]
+    return sum(v > level for v in values), sum(v < level for v in values)
 
 
 def region_loops(
