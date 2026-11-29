@@ -9,24 +9,41 @@
 # alone, and five plants reaching for core files that fail to build because the files are absent.
 # Beside a full checkout that is not the structural proof (an absolute reach into this checkout
 # would build); the proof is the gate core-oracle-isolated, whose job prunes its own checkout to the
-# list. Test files the contract lets reach the core run in the normal tree. `oracle.sh test` runs
-# the tests alone, in the normal tree.
+# list. Last, the crate's tests run in the normal tree, the test files the contract lets reach the
+# core among them. `oracle.sh test` runs the tests alone, in the normal tree.
+#
+# The crate's tests and the plant runner's own tests run with TMPDIR set to a fresh directory, and
+# the run fails when anything is left in it afterwards: a test removes what it makes there, also
+# when it fails. The tests are built before TMPDIR is set, so only what they run is checked.
 set -euo pipefail
 source "$(dirname "$0")/toolchain.sh"
 cd oracle
+fresh="$(mktemp -d)"
+trap 'rm -rf -- "${fresh:?}"' EXIT
+tidy() {
+  local left
+  left="$(find "$fresh" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')"
+  if [ "$left" != 0 ]; then
+    echo "oracle: the tests left $left entries in their temporary directory, among them:" >&2
+    find "$fresh" -mindepth 1 -maxdepth 1 | sort | head -n 20 >&2 || true
+    exit 1
+  fi
+  echo "oracle: the tests left their temporary directory empty"
+}
 if [ "${1:-}" = test ]; then
-  cargo test --release --locked
+  cargo test --release --locked --no-run
+  TMPDIR="$fresh" cargo test --release --locked
+  tidy
   exit
 fi
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 python3 ../ci/oracle_check.py
-python3 ../ci/test_oracle_plants.py
+TMPDIR="$fresh" python3 ../ci/test_oracle_plants.py
 python3 ../ci/oracle_plants.py --anchors
 if [ -z "${CI:-}" ]; then
   python3 ../ci/oracle_isolated.py --from-git HEAD
 fi
-shopt -s nullglob
-for t in tests/contract*.rs tests/probes.rs; do
-  cargo test --release --locked --test "$(basename "$t" .rs)"
-done
+cargo test --release --locked --no-run
+TMPDIR="$fresh" cargo test --release --locked
+tidy
