@@ -16,6 +16,7 @@ __all__ = [
     "Torus",
 ]
 
+import struct
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Literal, Self
@@ -28,7 +29,14 @@ from arachne.mobject.geometry.arc import Circle
 from arachne.mobject.geometry.polygram import Square
 from arachne.mobject.mobject import *
 from arachne.mobject.types.vectorized_mobject import VectorizedPoint, VGroup, VMobject
-from arachne.mobject.values import FrozenArray, FrozenPoints, Paint, _immutable, adopt
+from arachne.mobject.values import (
+    FrozenArray,
+    FrozenPoints,
+    Paint,
+    _immutable,
+    adopt,
+    mark_shared,
+)
 from arachne.timeline.origins import ORIGINS
 from arachne.utils.color import (
     BLUE,
@@ -59,14 +67,23 @@ class ThreeDVMobject(VMobject):
         super().__init__(shade_in_3d=shade_in_3d, **kwargs)
 
 
-def _array_key(value: FrozenArray) -> tuple[Any, ...]:
-    """What makes two read-only arrays one value: kind, dtype, shape, layout,
-    flags and bytes.
+def _array_key(value: FrozenArray) -> tuple[Any, ...] | None:
+    """What makes two read-only arrays one value (kind, dtype, shape, layout,
+    flags and bytes); ``None`` for one its bytes don't say all of: writable
+    memory, a dtype with metadata, fields or objects.
     """
+    dtype = value.dtype
+    if (
+        not _immutable(value)
+        or dtype.metadata is not None
+        or dtype.fields is not None
+        or dtype.hasobject
+    ):
+        return None
     flags = value.flags
     return (
         type(value),
-        value.dtype.str,
+        dtype.str,
         value.shape,
         value.strides,
         flags.writeable,
@@ -78,49 +95,63 @@ def _array_key(value: FrozenArray) -> tuple[Any, ...]:
     )
 
 
-#: The scalar types a paint field holds that are values, compared by type and
-#: ``repr`` (which tells ``-0.0`` from ``0.0``).
-_SCALARS = (type(None), bool, int, float, complex, str, np.generic)
+def _scalar_key(value: Any) -> tuple[Any, ...] | None:
+    """What makes two scalars one value, by type and bytes (a NaN's payload
+    and ``-0.0`` included); ``None`` for anything but ``None`` and a plain
+    builtin or numpy scalar.
+    """
+    kind = type(value)
+    if value is None or kind is bool or kind is int or kind is str:
+        return (kind, value)
+    if kind is float:
+        return (kind, struct.pack("<d", value))
+    if kind is complex:
+        return (kind, struct.pack("<dd", value.real, value.imag))
+    if isinstance(value, np.generic) and kind.__module__ == "numpy":
+        dtype = value.dtype
+        if dtype.metadata is None and dtype.fields is None and not dtype.hasobject:
+            return (kind, dtype.str, value.tobytes())
+    return None
 
 
 def _share_equal_values(mobjects: Iterable[Mobject]) -> None:
-    """Give the VMobjects among ``mobjects`` whose paints are equal one
-    :class:`~.Paint`, and paints' equal colour arrays and sheen directions
-    one array.
+    """Give the VMobjects among ``mobjects`` whose paints are equal one of
+    those paints, with its colour arrays and sheen direction. Nothing is
+    built: each paint is kept as it is or replaced by an equal one.
 
     Equal means exactly so: the fields in the same order, each array of the
-    same kind, dtype, shape, layout, flags and bytes, each scalar of the
-    same type and ``repr``. A paint holding anything else (a width given as
-    a list, which someone could change) is left as it is. Every value is
-    immutable, so a mobject holding a shared one reads what it read before,
-    and a change on any side replaces its own value.
+    same kind, dtype, shape, layout, flags and bytes (:func:`_array_key`),
+    each scalar of the same type and bytes (:func:`_scalar_key`). A paint
+    holding anything else is left as it is. Every value is immutable, so a
+    mobject holding a shared one reads what it read before, and a change on
+    any side replaces its own value. The arrays of a paint given to more than
+    one mobject are marked shared (:func:`.mark_shared`), so the segment
+    cache's key reads them by content wherever it meets them.
     """
-    arrays: dict[tuple[Any, ...], FrozenArray] = {}
     paints: dict[tuple[Any, ...], Paint] = {}
     for mob in mobjects:
         paint = mob.__dict__.get("_paint")
         if paint is None:
             continue
-        changes: dict[str, FrozenArray] = {}
         signature: list[tuple[Any, ...]] = []
         for name, value in paint.__dict__.items():
             if name == "_key":
                 continue
-            if isinstance(value, FrozenArray):
-                if not _immutable(value):
-                    break
-                shared = arrays.setdefault(_array_key(value), value)
-                if shared is not value:
-                    changes[name] = shared
-                signature.append((name, id(shared)))
-            elif isinstance(value, _SCALARS):
-                signature.append((name, type(value), repr(value)))
-            else:
+            key = (
+                _array_key(value)
+                if isinstance(value, FrozenArray)
+                else _scalar_key(value)
+            )
+            if key is None:
                 break
+            signature.append((name, key))
         else:
-            if changes:
-                paint = paint.replace(**changes)
-            mob.__dict__["_paint"] = paints.setdefault(tuple(signature), paint)
+            kept = paints.setdefault(tuple(signature), paint)
+            if kept is not paint:
+                mob.__dict__["_paint"] = kept
+                for value in kept.__dict__.values():
+                    if isinstance(value, FrozenArray):
+                        mark_shared(value)
 
 
 def _hold_slices(faces: list[Mobject], bounds: list[int], points: np.ndarray) -> None:
