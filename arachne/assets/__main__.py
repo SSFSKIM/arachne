@@ -16,8 +16,8 @@ import sys
 from collections.abc import Sequence
 
 from ..lint.raised import RaisedFinding
-from .admission import admit, write_checks
-from .reader import read_for_admission
+from .admission import _check, write_checks
+from .reader import _read_for_admission
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -57,11 +57,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     arguments = parser.parse_args(argv)
     try:
-        asset = read_for_admission(arguments.directory)
+        asset = _read_for_admission(arguments.directory)
     except RaisedFinding as finding:
         print(str(finding), file=sys.stderr)
         return 2
-    report = admit(asset)
+    report = _check(asset)
     for line in report.lines():
         print(line)
     if arguments.write:

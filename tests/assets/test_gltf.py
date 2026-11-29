@@ -169,6 +169,13 @@ def test_the_writer_leaves_out_empty_arrays():
     assert read_glb(write_glb(scene)) == scene
 
 
+def test_a_scene_with_no_roots_is_written_without_an_empty_list():
+    scene = GltfScene((), (), (), ())
+    document, _ = scene_document(scene)
+    assert document["scenes"] == [{}]
+    assert read_glb(write_glb(scene)) == scene
+
+
 def test_the_distance_to_triangles_is_to_the_nearest_point_of_any():
     corners = np.array([[0.0, 0, 0], [1, 0, 0], [0, 1, 0], [5, 5, 5]])
     triangles = np.array([[0, 1, 2], [3, 3, 3]])
@@ -228,6 +235,35 @@ def test_an_accessor_nothing_reads_is_checked_too():
     )
     assert "accessors[6].type is 'VEC5'" in _reason(
         _edited(unread({"componentType": 5126, "type": "VEC5"}))
+    )
+
+
+def test_a_matrix_of_small_components_is_sized_with_padded_columns():
+    """A MAT3 of unsigned bytes starts each column on a multiple of 4
+    bytes: it ends after 4 + 4 + 3 = 11 bytes, not 9.
+    """
+
+    def matrices(*view_lengths: int):
+        def edit(document, binary):
+            for length in view_lengths:
+                document["bufferViews"].append(
+                    {"buffer": 0, "byteOffset": 0, "byteLength": length}
+                )
+                document["accessors"].append(
+                    {
+                        "bufferView": len(document["bufferViews"]) - 1,
+                        "componentType": 5121,
+                        "count": 1,
+                        "type": "MAT3",
+                    }
+                )
+
+        return edit
+
+    assert read_glb(_edited(matrices(11))) == _scene()
+    # Beside one that fits, one 9 bytes long is cut short.
+    assert "accessors[7] reaches past its buffer view" in _reason(
+        _edited(matrices(11, 9))
     )
 
 

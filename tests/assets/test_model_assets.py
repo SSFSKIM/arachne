@@ -218,21 +218,22 @@ def test_admission_checks_the_bytes_it_hashes(tmp_path):
     read and the checks, or after it was loaded, the report attests the
     bytes it measured.
     """
-    from arachne.assets.reader import read_for_admission
+    from arachne.assets.admission import _check
+    from arachne.assets.reader import _read_for_admission
 
     directory = _copied(tmp_path, "nested-box")
     loaded = load_asset(directory)
-    snapshot = read_for_admission(directory)
+    snapshot = _read_for_admission(directory)
     cut = models.build("truncated-model")["truncated-model.glb"]
     (directory / "nested-box.glb").write_bytes(cut)
-    report = admit(snapshot)
+    report = _check(snapshot)
     assert report.passed
     assert report.digest == snapshot.digest == loaded.digest
     # The loaded asset is read again, as it now is.
     again = admit(loaded)
     assert not again.result("model_reads").passed
     assert again.digest != loaded.digest
-    assert again.digest == read_for_admission(directory).digest
+    assert again.digest == _read_for_admission(directory).digest
 
 
 def test_a_model_fixture_is_written_where_the_process_keeps_it():

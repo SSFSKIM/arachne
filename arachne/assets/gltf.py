@@ -132,6 +132,8 @@ _WIDTHS = {
     "MAT3": 9,
     "MAT4": 16,
 }
+#: A matrix type's columns, each as many rows long.
+_COLUMNS = {"MAT2": 2, "MAT3": 3, "MAT4": 4}
 _INDEX_TYPES = (5121, 5123, 5125)
 _TRIANGLES = 4
 _IDENTITY = (
@@ -442,6 +444,21 @@ def _container(data: bytes) -> tuple[Mapping[str, Any], bytes | None]:
     return document, binary
 
 
+def _extent(size: int, kind: str) -> tuple[int, int]:
+    """An element's packed length in bytes, and where its last byte ends,
+    for components of ``size`` bytes and the element type ``kind``: glTF
+    starts each column of a matrix on a multiple of 4 bytes, so a matrix
+    of 1- or 2-byte components has padded columns, and its last column
+    ends before its padding.
+    """
+    if kind not in _COLUMNS:
+        return size * _WIDTHS[kind], size * _WIDTHS[kind]
+    rows = _COLUMNS[kind]
+    column = rows * size
+    padded = -(-column // 4) * 4
+    return padded * rows, padded * (rows - 1) + column
+
+
 @dataclass(frozen=True)
 class _Layout:
     """Where an accessor's values lie: its ``component`` and element
@@ -697,7 +714,7 @@ class _Document:
         kind = accessor.get("type")
         if not isinstance(kind, str) or kind not in _WIDTHS:
             _no(f"{name}.type is {kind!r}, not an element type of glTF")
-        dtype, width = _COMPONENTS[component], _WIDTHS[kind]
+        dtype = _COMPONENTS[component]
         count = self.count(accessor.get("count"), f"{name}.count")
         views = self.objects("bufferViews")
         view = views[
@@ -707,12 +724,12 @@ class _Document:
         length = self.count(view.get("byteLength"), f"{name}'s view byteLength")
         if view.get("buffer") != 0 or start + length > len(self.buffer):
             _no(f"{name}'s buffer view reaches past the file's buffer")
-        element = dtype.itemsize * width
+        element, end = _extent(dtype.itemsize, kind)
         stride = view.get("byteStride", element)
         if isinstance(stride, bool) or not isinstance(stride, int) or stride < element:
             _no(f"{name}'s buffer view has a byteStride shorter than its elements")
         offset = self.count(accessor.get("byteOffset", 0), f"{name}.byteOffset")
-        if count and offset + stride * (count - 1) + element > length:
+        if count and offset + stride * (count - 1) + end > length:
             _no(f"{name} reaches past its buffer view")
         return _Layout(
             component, kind, count, start + offset, stride, "byteStride" in view
@@ -1079,7 +1096,7 @@ def scene_document(scene: GltfScene) -> tuple[dict[str, Any], bytes]:
     document: dict[str, Any] = {
         "asset": {"version": "2.0"},
         "scene": 0,
-        "scenes": [{"nodes": list(scene.roots)}],
+        "scenes": [{"nodes": list(scene.roots)} if scene.roots else {}],
     }
     arrays = {
         "nodes": nodes,

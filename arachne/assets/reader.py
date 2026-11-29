@@ -64,14 +64,12 @@ __all__ = [
     "FIXTURES",
     "MEDIA_CHECKS",
     "MODEL_CHECKS",
-    "ModelSnapshot",
     "RASTER_CHECKS",
     "TOOL",
     "Asset",
     "checks_for",
     "load_asset",
     "read_file",
-    "read_for_admission",
 ]
 
 import os
@@ -254,7 +252,7 @@ def checks_for(manifest: Manifest) -> tuple[str, ...]:
 
 
 @dataclass(frozen=True, eq=False)
-class ModelSnapshot:
+class _ModelSnapshot:
     """A model asset as the admission tool reads it: its manifest and its
     file's bytes, read once, and the digest of those very bytes, so that a
     record attests what was measured. It is not an asset: nothing loads or
@@ -281,15 +279,15 @@ def read_asset(ref: str | os.PathLike[str]) -> Asset:
     return _asset(label, directory, manifest, contents)
 
 
-def read_for_admission(ref: str | os.PathLike[str]) -> Asset | ModelSnapshot:
+def _read_for_admission(ref: str | os.PathLike[str]) -> Asset | _ModelSnapshot:
     """The asset ``ref`` names, read once for the admission tool
-    (:mod:`.admission`): a model as a :class:`ModelSnapshot`, its file
+    (:mod:`.admission`): a model as a :class:`_ModelSnapshot`, its file
     unparsed (``model_reads`` parses those bytes); any other kind as
     :func:`read_asset` reads it.
     """
     label, directory, manifest, contents = _read_whole(ref)
     if manifest.model is not None:
-        return ModelSnapshot(
+        return _ModelSnapshot(
             directory,
             manifest,
             digest(manifest.document, contents),

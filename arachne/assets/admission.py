@@ -148,11 +148,11 @@ from .reader import (
     CHECKS,
     TOOL,
     Asset,
-    ModelSnapshot,
+    _ModelSnapshot,
+    _read_for_admission,
     checks_for,
     raster_files,
     read_file,
-    read_for_admission,
 )
 from .rig import Rig, unadmitted_rig
 
@@ -263,9 +263,7 @@ def _by_name(result: CheckResult) -> str:
     return result.name
 
 
-def admit(
-    asset: Asset | ModelSnapshot | str | os.PathLike[str],
-) -> AdmissionReport:
+def admit(asset: Asset | str | os.PathLike[str]) -> AdmissionReport:
     """Draw ``asset`` (an :class:`~.reader.Asset`, or a reference
     :func:`~.reader.load_asset` takes, read without asking for its
     admission) at every pose the module names, and run the three checks; or
@@ -276,15 +274,21 @@ def admit(
     held.
 
     A model is checked on the one read of its file that its digest is taken
-    of (:class:`~.reader.ModelSnapshot`): a loaded model is read again from
-    its directory for that, so the report attests the bytes it measured,
-    whatever they are now.
+    of: a loaded model is read again from its directory for that, so the
+    report attests the bytes it measured, whatever they are now.
     """
     if isinstance(asset, Asset) and asset.kind == MODEL_KIND:
-        asset = read_for_admission(asset.directory)
-    elif not isinstance(asset, (Asset, ModelSnapshot)):
-        asset = read_for_admission(asset)
-    if isinstance(asset, ModelSnapshot):
+        return _check(_read_for_admission(asset.directory))
+    if not isinstance(asset, Asset):
+        return _check(_read_for_admission(asset))
+    return _check(asset)
+
+
+def _check(asset: Asset | _ModelSnapshot) -> AdmissionReport:
+    """:func:`admit` of what the admission tool read once: an asset, or a
+    model's snapshot, whose own bytes are checked.
+    """
+    if isinstance(asset, _ModelSnapshot):
         manifest = asset.manifest
         return AdmissionReport(
             manifest.name,
