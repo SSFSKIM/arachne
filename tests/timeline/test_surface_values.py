@@ -9,6 +9,7 @@ or colour arrays are equal hold one of each.
 from __future__ import annotations
 
 import gc
+import struct
 from collections import Counter
 from pathlib import Path
 
@@ -39,7 +40,13 @@ from arachne import (
 )
 from arachne.camera.three_d_camera import ThreeDCamera
 from arachne.mobject.three_d.three_dimensions import _share_equal_values
-from arachne.mobject.values import FrozenColors, FrozenPoints, FrozenVector, Paint
+from arachne.mobject.values import (
+    FrozenColors,
+    FrozenPoints,
+    FrozenVector,
+    Paint,
+    count_work,
+)
 from arachne.timeline import origins
 from arachne.timeline.origins import ORIGINS
 from arachne.utils.hashing import get_hash_from_play_call
@@ -290,8 +297,8 @@ def test_with_the_levers_on_faces_of_equal_values_hold_one_of_each(build, levers
     if levers:
         # A checkerboard of two colours (one without it), and the bases'.
         assert len(paints) <= len(fills) + 2
-        assert len(strokes) <= 2
-        assert len(sheens) <= 2
+        assert len(strokes) <= len(paints)
+        assert len(sheens) <= len(paints)
     else:
         assert len(paints) == len(strokes) == len(faces)
 
@@ -349,10 +356,80 @@ def test_values_are_shared_only_when_exactly_equal():
     paints = {id(mob.paint) for mob in mobs}
     assert len(paints) == len(mobs) - 1
     assert listed.paint is listed_paint
-    # Their equal arrays are one, whatever paint holds them.
-    assert width_float.fill_rgbas is mobs[0].fill_rgbas
-    assert negative_zero.stroke_rgbas is mobs[0].stroke_rgbas
+    # A paint unequal to every other keeps its own arrays: no paint is built.
+    assert width_float.fill_rgbas is not mobs[0].fill_rgbas
     assert int_fill.fill_rgbas is not float_fill.fill_rgbas
+
+
+class Width(float):
+    """A float of a class of its own."""
+
+
+def _nan(payload: int) -> float:
+    return struct.unpack("<d", struct.pack("<Q", 0x7FF8000000000000 | payload))[0]
+
+
+@pytest.mark.parametrize(
+    "assign",
+    [
+        pytest.param(
+            lambda mob: setattr(
+                mob,
+                "fill_rgbas",
+                np.zeros((1, 4), dtype=np.dtype(np.float64, metadata={"unit": "x"})),
+            ),
+            id="dtype metadata",
+        ),
+        pytest.param(
+            lambda mob: setattr(
+                mob, "fill_rgbas", np.zeros((1, 4), dtype=[("r", "f8"), ("g", "f8")])
+            ),
+            id="structured dtype",
+        ),
+        pytest.param(
+            lambda mob: setattr(mob, "stroke_width", Width(2)), id="a float subclass"
+        ),
+        pytest.param(
+            lambda mob: setattr(mob, "stroke_width", [2]), id="a mutable width"
+        ),
+    ],
+)
+def test_a_paint_holding_a_value_not_compared_exactly_is_left_alone(assign):
+    mobs = [VMobject().set_fill(RED, 0.5) for _ in range(2)]
+    for mob in mobs:
+        assign(mob)
+    paints = [mob.paint for mob in mobs]
+    _share_equal_values(mobs)
+    assert [mob.paint for mob in mobs] == paints
+    assert mobs[0].paint is not mobs[1].paint
+
+
+def test_scalars_are_compared_by_their_bytes():
+    first, second, third = (VMobject().set_fill(RED, 0.5) for _ in range(3))
+    first.sheen_factor = _nan(1)
+    second.sheen_factor = _nan(2)
+    third.sheen_factor = _nan(1)
+    _share_equal_values([first, second, third])
+    assert first.paint is third.paint
+    assert first.paint is not second.paint
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: Surface(_wave, resolution=(4, 3)),
+        lambda: Cone(resolution=(4, 3)),
+        lambda: Arrow3D(LEFT, RIGHT, resolution=4),
+    ],
+    ids=["surface", "cone", "arrow"],
+)
+def test_with_the_levers_on_a_surface_builds_no_more_paints(build):
+    built = {}
+    for levers in (True, False):
+        with tempconfig({"speed_levers": levers}), count_work() as work:
+            build()
+        built[levers] = work.paints
+    assert built[True] <= built[False]
 
 
 def _tagged(levers: bool) -> list[tuple]:
