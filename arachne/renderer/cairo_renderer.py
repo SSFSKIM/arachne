@@ -730,13 +730,15 @@ class CairoRenderer:
             )
         kwargs["include_submobjects"] = include_submobjects
         from ..frame_ir.live import live
+        from ..frame_ir.painter import owning
 
         # A play's static picture is told apart from its frames: the core
         # watches the first of each (``LivePainter._sample``). The picture the
         # frame starts on is set within, so the frame is described over it.
         play = ("static", self.num_plays) if self._capturing_static else self.num_plays
         roots = list_update(scene.mobjects, scene.foreground_mobjects)
-        with live(self.camera, self.clock, play=play, roots=roots):
+        # Outside a render or a session, this frame owns its live painter.
+        with owning(join=True), live(self.camera, self.clock, play=play, roots=roots):
             if self.static_image is not None:
                 self.camera.set_frame_to_background(self.static_image)
             else:
