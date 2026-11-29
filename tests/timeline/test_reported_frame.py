@@ -133,7 +133,10 @@ def test_a_missing_thin_object_is_missing_and_a_hidden_one_is_empty(session_of):
     candidate = session_of("WalledWithoutLine", SCENES, **CORE)
     maps = footprint.ReportedMaps(reference, candidate)
     first = maps.reported("reference", 0).map
-    (dropped,) = set(first.objects) - set(maps.reported("candidate", 0).map.objects)
+    other = maps.reported("candidate", 0).map
+    differ = set(first.objects) ^ set(other.objects)
+    assert len(differ) == 1, (sorted(first.objects), sorted(other.objects))
+    (dropped,) = differ
     assert dropped == _id(reference, 0, "Line")
     hidden = first.objects[_id(reference, 0, "Rectangle")]
     assert hidden.examined
@@ -177,6 +180,31 @@ def test_an_opaque_label_owns_its_pixels_and_a_translucent_one_shares_them(
     assert found.overlay == {opaque, clear}
 
 
+def test_the_core_s_frame_alone_differs_only_under_the_overlay(session_of):
+    """Labels fixed in the frame are painted by Cairo over the core's frame:
+    the core's frame alone differs from the frame only where they lie, and
+    is the frame where there is no overlay.
+    """
+    session = session_of("Labelled", SCENES, **CORE)
+    t = Fraction(0)
+    found = footprint.reported_frame(session, t)
+    shape = found.pixels.shape[:2]
+    assert found.core_pixels.shape == found.pixels.shape
+    under = np.zeros(shape, dtype=bool)
+    for name in found.overlay:
+        under |= _canvas(found.map.objects[name], shape)
+    differs = np.any(found.core_pixels != found.pixels, axis=2)
+    assert differs.any()
+    assert not (differs & ~under).any()
+    opaque = _canvas(found.map.objects[_id(session, t, "Square")], shape)
+    inside = opaque[1:-1, 1:-1] & opaque[:-2, 1:-1] & opaque[2:, 1:-1]
+    inside &= opaque[1:-1, :-2] & opaque[1:-1, 2:]
+    assert differs[1:-1, 1:-1][inside].all()
+    plain = footprint.reported_frame(session_of("Crossed", SCENES, **CORE), t)
+    assert not plain.overlay
+    np.testing.assert_array_equal(plain.core_pixels, plain.pixels)
+
+
 def test_a_whole_capture_of_a_camera_drawn_from_its_captures_is_reported(
     session_of,
 ):
@@ -184,8 +212,15 @@ def test_a_whole_capture_of_a_camera_drawn_from_its_captures_is_reported(
     t = Fraction(1, 5)
     found = footprint.reported_frame(session, t)
     assert found.provenance["live_whole"] is True
-    surface = _id(session, t, "Surface")
-    assert found.map.objects[surface].mask.any()
+    # Described from the camera's own capture, a surface's faces are drawn
+    # one by one: each face is a drawable.
+    (surface,) = [n for n in session.state_at(t).nodes if n.type == "Surface"]
+    drawn = [
+        name
+        for name in (surface.id, *surface.children)
+        if name in found.map.objects and found.map.objects[name].mask.any()
+    ]
+    assert drawn, sorted(found.map.objects)
 
 
 def test_a_partial_capture_is_refused_by_name(session_of, monkeypatch):
@@ -235,12 +270,12 @@ def test_a_surface_s_faces_are_parts_when_asked(session_of):
     t = Fraction(0)
     surface = _id(session, t, "Surface")
     plain = footprint.reported_frame(session, t).map
-    assert not [name for name in plain.objects if "#" in name]
+    assert not [name for name, part in plain.objects.items() if part.parent]
     found = footprint.reported_frame(session, t, parts=True)
     faces = {
         name: part
         for name, part in found.map.objects.items()
-        if name.startswith(f"{surface}#")
+        if name.startswith(f"{surface}/")
     }
     assert len(faces) == 16
     assert all(part.parent == surface for part in faces.values())
