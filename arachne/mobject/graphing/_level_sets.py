@@ -128,12 +128,16 @@ def higher_on_left(func: Func, curve: np.ndarray, step: float) -> bool:
     return votes >= 0
 
 
-def holds_boundary(func: Func, box: Box, level: float) -> bool:
+def holds_boundary(
+    func: Func, box: Box, level: float, contours: Sequence[np.ndarray] = ()
+) -> bool:
     """Whether the region at or above ``level`` holds the whole box, where no
-    level curve crosses it: the side most of the boundary's samples take, a
-    sample at the level itself taking neither. Where every boundary sample is
-    at the level, the samples at the centres of a grid inside the box decide
-    the same way; at the level everywhere, the region holds it.
+    level curve crosses it and ``contours`` are the closed ones inside: the
+    side most of the boundary's samples take, a sample at the level itself
+    taking neither. Where every boundary sample is at the level, the samples
+    at the centres of a grid inside the box and outside every contour (the
+    part of the box its boundary reaches) decide the same way; with none
+    there, the region does not hold it; at the level everywhere, it does.
     """
     loop = box_loop(box)
     t = np.arange(BOUNDARY_SAMPLES) / BOUNDARY_SAMPLES
@@ -144,11 +148,26 @@ def holds_boundary(func: Func, box: Box, level: float) -> bool:
     if above == below == 0:
         x0, x1, y0, y1 = box
         centres = (np.arange(BOUNDARY_SAMPLES) + 0.5) / BOUNDARY_SAMPLES
-        inside = [
-            (x0 + u * (x1 - x0), y0 + v * (y1 - y0)) for u in centres for v in centres
-        ]
-        above, below = _votes(func, inside, level)
+        grid = np.array(
+            [(x0 + u * (x1 - x0), y0 + v * (y1 - y0)) for u in centres for v in centres]
+        )
+        outside = np.ones(len(grid), dtype=bool)
+        for contour in contours:
+            outside &= ~_encloses(contour, grid)
+        if not outside.any():
+            return False
+        above, below = _votes(func, grid[outside], level)
     return above >= below
+
+
+def _encloses(loop: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """Which of ``points`` the closed polyline ``loop`` encloses (even-odd)."""
+    a, b = loop[:-1], loop[1:]
+    x, y = points[:, :1], points[:, 1:]
+    straddles = (a[:, 1] > y) != (b[:, 1] > y)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cross = a[:, 0] + (y - a[:, 1]) * (b[:, 0] - a[:, 0]) / (b[:, 1] - a[:, 1])
+    return np.count_nonzero(straddles & (x < cross), axis=1) % 2 == 1
 
 
 def _votes(
@@ -182,7 +201,7 @@ def region_loops(
             curve = curve[::-1]
         (loops if closed(curve) else pieces).append(curve)
     if not pieces:
-        if holds_boundary(func, box, level):
+        if holds_boundary(func, box, level, loops):
             loops.append(box_loop(box))
         return loops
     total = 2 * (w + h)

@@ -341,6 +341,21 @@ def test_a_box_no_curve_crosses_is_in_the_region_by_its_sides_not_a_corner(func,
     assert _area(_loops(RegionPlot(func, (0, 1), (0, 1)))) == pytest.approx(area)
 
 
+def test_a_box_at_the_level_all_round_is_read_outside_the_contours_inside_it():
+    def func(x, y):
+        return x * (1 - x) * y * (1 - y) * (0.45**2 - (x - 0.5) ** 2 - (y - 0.5) ** 2)
+
+    def opposite(x, y):
+        return -func(x, y)
+
+    disc = np.pi * 0.45**2
+    for f, area in ((func, disc), (opposite, 1 - disc)):
+        assert _area(region_loops(f, (0, 1), (0, 1))) == pytest.approx(area, rel=1e-2)
+        assert _area(_loops(RegionPlot(f, (0, 1), (0, 1)))) == pytest.approx(
+            area, rel=1e-2
+        )
+
+
 def test_curve_ends_that_do_not_alternate_round_the_box_are_refused(monkeypatch):
     pieces = [
         np.array([[0.1, 0.0], [0.25, 0.5], [0.4, 0.0]]),
