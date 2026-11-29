@@ -14,7 +14,8 @@
 #
 # The crate's tests and the plant runner's own tests run with TMPDIR set to a fresh directory, and
 # the run fails when anything is left in it afterwards: a test removes what it makes there, also
-# when it fails. The tests are built before TMPDIR is set, so only what they run is checked.
+# when it fails. The tests are built before TMPDIR is set, so only what they run is checked; they
+# run to the end, so every failing test is named.
 set -euo pipefail
 source "$(dirname "$0")/toolchain.sh"
 cd oracle
@@ -32,7 +33,7 @@ tidy() {
 }
 if [ "${1:-}" = test ]; then
   cargo test --release --locked --no-run
-  TMPDIR="$fresh" cargo test --release --locked
+  TMPDIR="$fresh" cargo test --release --locked --no-fail-fast
   tidy
   exit
 fi
@@ -45,5 +46,5 @@ if [ -z "${CI:-}" ]; then
   python3 ../ci/oracle_isolated.py --from-git HEAD
 fi
 cargo test --release --locked --no-run
-TMPDIR="$fresh" cargo test --release --locked
+TMPDIR="$fresh" cargo test --release --locked --no-fail-fast
 tidy
