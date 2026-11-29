@@ -8,6 +8,7 @@ refused render writes no file, in its own process or with workers.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +28,7 @@ from arachne.lint.codes import CODES
 from arachne.lint.raised import RaisedFinding
 from arachne.session import Session
 from arachne.timeline.camera_code import display_funcs_rewired
+from arachne.utils.hashing import get_json
 
 from ..renderer.test_workers import at, renders
 from . import mesh_scenes
@@ -191,6 +193,22 @@ def test_every_camera_s_display_entry_is_the_one_engine_function(camera_class):
     assert first.display_funcs[Mobject] is display_plain_mobjects
     assert second.display_funcs[Mobject] is display_plain_mobjects
     assert not display_funcs_rewired(first)
+
+
+@pytest.mark.parametrize("camera_class", [Camera, ThreeDCamera])
+def test_the_display_entry_keys_a_play_s_segment_as_the_do_nothing_entry_did(
+    camera_class,
+):
+    """A segment cached before the entry refused meshes is found again: the
+    camera's part of the key reads the entry as the lambda it was.
+    """
+    with tempconfig(SMALL):
+        camera = camera_class()
+    entry = json.loads(get_json(camera.display_funcs[Mobject]))
+    assert entry == {
+        "code": "            Mobject: lambda batch, pa: batch,  # Do nothing\n",
+        "nonlocals": {},
+    }
 
 
 def test_a_wrapper_of_the_display_entry_is_told_from_it():

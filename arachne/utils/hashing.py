@@ -256,6 +256,23 @@ class _Memoizer:
         return default_func(obj)
 
 
+#: How a play's segment key reads a camera's display of plain mobjects
+#: (:func:`arachne.camera.camera.display_plain_mobjects`): as it read the
+#: do-nothing lambda that entry was, which drew nothing as the function does.
+_PLAIN_DISPLAY_KEY = MappingProxyType(
+    {
+        "code": "            Mobject: lambda batch, pa: batch,  # Do nothing\n",
+        "nonlocals": {},
+    }
+)
+
+
+def _plain_display() -> Callable[..., Any]:
+    from arachne.camera.camera import display_plain_mobjects
+
+    return display_plain_mobjects
+
+
 class _CustomEncoder(json.JSONEncoder):
     def __init__(
         self,
@@ -294,6 +311,11 @@ class _CustomEncoder(json.JSONEncoder):
             obj,
             (MethodType, FunctionType),
         ):
+            if obj is _plain_display():
+                # A camera's display of plain mobjects draws nothing: keyed as
+                # the do-nothing entry cameras held before it refused what
+                # only the core draws, so no play's segment key moves for it.
+                return self._cleaned_iterable(dict(_PLAIN_DISPLAY_KEY))
             cvars = inspect.getclosurevars(obj)
             cvardict = {**copy.copy(cvars.globals), **copy.copy(cvars.nonlocals)}
             for i in list(cvardict):
