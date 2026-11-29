@@ -760,9 +760,10 @@ def test_a_turning_camera_projects_no_leaf_that_stands_in_no_run_for_its_joins(
 
 
 def test_the_gating_tally_counts_batchings_view_only_frames_and_projections():
-    """Under a turning camera an arrow field reads the gate open and decides
-    its leaves' joins every frame; leaves that repeat nowhere read it closed
-    and decide none.
+    """Under a turning camera an arrow field reads the gate open and asks
+    every leaf for its joins every frame, projecting its stroked shafts (its
+    tips are filled alone); leaves that repeat nowhere read it closed and ask
+    none.
     """
     with tempconfig(SMALL):
         counts = {}
@@ -776,25 +777,121 @@ def test_the_gating_tally_counts_batchings_view_only_frames_and_projections():
                 for index in range(4):
                     camera.set_theta(-np.pi / 2 + 0.1 * index)
                     batched(stream.frame(camera, [("moving", [mobject])]))
-    leaves = 2 * 9
+    shafts = 9
+    leaves = 2 * shafts
     assert counts["field"] == {
         "open": 1,
         "closed": 0,
         "view_only": 3,
         "view_only_open": 3,
-        "path_joins": 4 * leaves,
+        "view_only_rebuilt": 0,
+        "open_frames": 4,
         "open_leaves": 4 * leaves,
         "open_leaves_most": leaves,
+        "path_joins_calls": 4 * leaves,
+        "projections": 4 * shafts,
     }
     assert counts["lone"] == {
         "open": 0,
         "closed": 1,
         "view_only": 3,
         "view_only_open": 0,
-        "path_joins": 0,
+        "view_only_rebuilt": 0,
+        "open_frames": 0,
         "open_leaves": 0,
         "open_leaves_most": 0,
+        "path_joins_calls": 0,
+        "projections": 0,
     }
+
+
+def _turned(mobjects, frames, **scope):
+    """The tally of ``frames`` frames of ``mobjects`` under a turning camera,
+    the first a batching, the rest moving the view alone.
+    """
+    with tempconfig(SMALL):
+        camera = ThreeDCamera()
+        stream, batched = FrameStream(), Instancing()
+        with instancing.gating() as counts:
+            for index in range(frames):
+                camera.set_theta(-np.pi / 2 + 0.1 * index)
+                batched(stream.frame(camera, [("moving", mobjects)]))
+    return counts
+
+
+def test_a_view_only_frame_that_moves_a_join_counts_its_leaves_once_and_its_rebuild_apart(
+    monkeypatch,
+):
+    """A frame that moves the view alone, read open, whose view moves a
+    leaf's joins is batched again: its leaves are counted once, as the input
+    frame's, and the batching done again counts as a batching and as a
+    rebuild.
+    """
+    from arachne.frame_ir import canonical
+
+    real = canonical.path_joins
+    views: list = []
+
+    def moving(fields, points, view):
+        # Every leaf's joins as made in the first view, none in any other.
+        if not views or views[0] is view:
+            views.append(view)
+            return real(fields, points, view) or (0,)
+        return None
+
+    monkeypatch.setattr(canonical, "path_joins", moving)
+    # One shape three times: a run of it as it is opens the gate.
+    counts = _turned([Square(), Square(), Square()], 2)
+    assert counts["open"] == 2
+    assert counts["view_only"] == counts["view_only_open"] == 1
+    assert counts["view_only_rebuilt"] == 1
+    assert counts["open_frames"] == 2
+    assert counts["open_leaves"] == 6
+    assert counts["open_leaves_most"] == 3
+
+
+@pytest.mark.parametrize("stroked", [False, True], ids=["fill only", "stroked"])
+def test_a_call_that_decides_no_joins_is_counted_apart_from_a_projection(stroked):
+    """Two squares of one shape read the gate open over two frames: each
+    frame asks both for their joins. Filled alone, a square has no joins to
+    decide, and none is projected; stroked, each ask projects it.
+    """
+    width = 4 if stroked else 0
+    squares = [Square(fill_opacity=1, stroke_width=width) for _ in range(2)]
+    counts = _turned(squares, 2)
+    assert counts["open_frames"] == 2
+    assert counts["path_joins_calls"] == 4
+    assert counts["projections"] == (4 if stroked else 0)
+
+
+def test_without_a_gating_scope_the_tally_asks_nothing_of_its_own(monkeypatch):
+    """Whether a call projects is asked by :func:`.canonical.path_joins`
+    itself, and by the tally only within :func:`.instancing.gating`: outside
+    one, no leaf is asked beyond its call.
+    """
+    from arachne.frame_ir import canonical
+
+    calls = _counting_joins(monkeypatch)
+    asked: list = []
+    real = canonical.projects_joins
+
+    def counted(fields, view):
+        asked.append(fields.get("shape"))
+        return real(fields, view)
+
+    monkeypatch.setattr(canonical, "projects_joins", counted)
+    with tempconfig(SMALL):
+        camera = ThreeDCamera()
+        stream, batched = FrameStream(), Instancing()
+        for index in range(2):
+            camera.set_theta(-np.pi / 2 + 0.1 * index)
+            batched(stream.frame(camera, [("moving", [_field(3)])]))
+    assert calls
+    assert len(asked) == len(calls)
+    calls.clear()
+    asked.clear()
+    counts = _turned([_field(3)], 2)
+    assert len(asked) == len(calls) + counts["path_joins_calls"] > len(calls)
 
 
 class _EveryLeafDecided(Instancing):
