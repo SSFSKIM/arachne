@@ -1643,10 +1643,10 @@ session.close()
 
 
 def test_every_mobject_the_engine_exports_keys_alike_in_another_process(media):
-    """Every mobject whose points one process makes as another does
-    (:data:`.key_scenes.UNSTABLE_ACROSS_PROCESSES`).
+    """The other process runs at another string hash seed: a mobject that built
+    its points in set order (a hull walking its facets) would key apart.
     """
-    scene = "EveryMobjectMadeAlike"
+    scene = "EveryMobject"
     root = Path(__file__).resolve().parents[2]
     run = subprocess.run(
         [sys.executable, "-c", SUMMARY, key_scenes.__file__, scene, str(media)],
@@ -1654,6 +1654,7 @@ def test_every_mobject_the_engine_exports_keys_alike_in_another_process(media):
         text=True,
         check=True,
         cwd=root,
+        env={**os.environ, "PYTHONHASHSEED": "1"},
     )
     theirs = json.loads(run.stdout.splitlines()[-1])
     session = Session.open(

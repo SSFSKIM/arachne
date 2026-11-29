@@ -175,34 +175,13 @@ def make(cls: type[Mobject]) -> Mobject:
     return factory()
 
 
-#: The classes whose points differ from one process to the next however the
-#: scene is seeded: their hull is found by iterating sets of points hashed
-#: by their coordinates' bytes, an order that follows each process's string
-#: hash seed (``tech-debt-tracker.md``).
-UNSTABLE_ACROSS_PROCESSES = frozenset({"ConvexHull", "ConvexHull3D"})
-
-
 class EveryMobject(Scene):
     """One mobject of every class the engine exports, in the scene, and the
     mobjects made with options (:data:`MADE_WITH_OPTIONS`).
     """
 
-    left_out: frozenset[str] = frozenset()
-
     def construct(self):
-        self.made = [
-            make(cls)
-            for cls in public_mobject_classes()
-            if cls.__qualname__ not in self.left_out
-        ]
+        self.made = [make(cls) for cls in public_mobject_classes()]
         self.made.extend(factory() for factory in MADE_WITH_OPTIONS.values())
         self.add(*self.made)
         self.wait(0.25)
-
-
-class EveryMobjectMadeAlike(EveryMobject):
-    """One mobject of every class the engine exports whose points are the
-    same in every process.
-    """
-
-    left_out = UNSTABLE_ACROSS_PROCESSES
