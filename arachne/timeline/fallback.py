@@ -477,7 +477,12 @@ def _forward(
 
     # The scene file as the session's caller named it, known before the run.
     named = source.path if session._opened is None else session._opened["named"]
-    with _kept():
+    from arachne.frame_ir.painter import owning
+
+    # The run's painters, its execution's and those drawing its answers
+    # after it (the scene as its script left it), are the run's own: let go
+    # of once it has answered, not kept with the session.
+    with _kept(), owning():
         try:
             _, module = execute(
                 source.path,
