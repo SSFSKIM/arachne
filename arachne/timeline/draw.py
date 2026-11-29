@@ -37,6 +37,7 @@ __all__ = [
 ]
 
 import contextlib
+import functools
 import operator
 import weakref
 from collections import deque
@@ -255,29 +256,45 @@ class CameraExtras:
             camera.image_mobjects_from_cameras = list(self.displays)  # type: ignore[attr-defined]
 
 
-#: Per camera, by identity, the last set of mobjects fixed in its frame
-#: observed, while a CameraExtras still holds it.
-_FIXED_IN_FRAME: weakref.WeakValueDictionary[int, frozenset[Mobject]] = (
-    weakref.WeakValueDictionary()
-)
+#: Per camera, by identity: the camera, weakly, and the last set of mobjects
+#: fixed in its frame observed, weakly, so that the table keeps neither alive.
+#: An entry goes with its camera.
+_FIXED_IN_FRAME: dict[
+    int, tuple[weakref.ref[Any], weakref.ref[frozenset[Mobject]]]
+] = {}
+
+
+def _forget_camera(key: int, owner: weakref.ref[Any]) -> None:
+    entry = _FIXED_IN_FRAME.get(key)
+    if entry is not None and entry[0] is owner:
+        del _FIXED_IN_FRAME[key]
 
 
 def _fixed_in_frame(camera: Any) -> frozenset[Mobject]:
     """The mobjects fixed in ``camera``'s frame now. With the speed levers
-    on, the set last observed of it when it holds the same mobjects: a
-    camera observed at every play holds one set until the set changes,
-    rather than one per observation.
+    on, the set last observed of this camera when it holds the very same
+    mobjects (compared by identity): a camera observed at every play holds
+    one set until the set changes, rather than one per observation.
     """
     from arachne import config
 
-    now = camera.fixed_in_frame_mobjects
+    fixed = frozenset(camera.fixed_in_frame_mobjects)
     if not config.speed_levers:
-        return frozenset(now)
-    last = _FIXED_IN_FRAME.get(id(camera))
-    if last is not None and last == now:
-        return last
-    fixed = frozenset(now)
-    _FIXED_IN_FRAME[id(camera)] = fixed
+        return fixed
+    key = id(camera)
+    entry = _FIXED_IN_FRAME.get(key)
+    if entry is not None and entry[0]() is camera:
+        last = entry[1]()
+        if (
+            last is not None
+            and len(last) == len(fixed)
+            and {id(mob) for mob in last} == {id(mob) for mob in fixed}
+        ):
+            return last
+        owner = entry[0]
+    else:
+        owner = weakref.ref(camera, functools.partial(_forget_camera, key))
+    _FIXED_IN_FRAME[key] = (owner, weakref.ref(fixed))
     return fixed
 
 
