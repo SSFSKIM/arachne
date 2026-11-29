@@ -343,8 +343,10 @@ def _graph_crossing(view: View) -> str | None:
     shown = tuple(int(v) for v in view.frame()[y, x])
     nearer = tuple(int(v) for v in view.frame(("far",))[y, x])
     farther = tuple(int(v) for v in view.frame(("near",))[y, x])
-    if nearer == farther:
-        return f"at {x},{y} either edge alone draws {nearer}: the check reads nothing"
+    if not near(nearer, rgba(RED)):
+        return f"at {x},{y} the nearer edge alone draws {nearer}, not its own stroke"
+    if not near(farther, rgba(BLUE)):
+        return f"at {x},{y} the farther edge alone draws {farther}, not its own stroke"
     if shown != nearer:
         return f"at {x},{y}: {shown}, where the nearer edge alone draws {nearer}"
     return None
@@ -369,8 +371,9 @@ class GraphDeclared(Probe):
             _graph_vertices,
         ),
         Check(
-            "at the pixel where the edges cross in the frame, the nearer edge is on "
-            "top: the pixel the graph draws without the farther edge",
+            "at the pixel where the edges cross in the frame, each edge alone draws "
+            "its own stroke, and with both the nearer is on top: the pixel the graph "
+            "draws without the farther edge",
             _graph_crossing,
         ),
     )

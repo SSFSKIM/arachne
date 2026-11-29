@@ -411,6 +411,33 @@ def _compare(frames: np.ndarray, reference: np.ndarray) -> str | None:
     return None
 
 
+def _load_reference(
+    path: Path, entry: dict[str, Any]
+) -> tuple[np.ndarray | None, str | None]:
+    """A fixture's reference frames, or what is wrong with the file: it holds
+    ``frame_data`` alone, uint8, one frame per instant at the entry's size,
+    four channels.
+    """
+    width, height = entry["size"]
+    expected = (len(entry["instants"]), height, width, 4)
+    try:
+        with np.load(path) as stored:
+            names = list(stored.files)
+            if names != ["frame_data"]:
+                return None, f"the reference holds {names}, not frame_data alone"
+            reference = stored["frame_data"]
+    except (OSError, ValueError) as error:
+        return None, f"the reference cannot be read: {error}"
+    if reference.dtype != np.uint8:
+        return None, f"the reference's frames are {reference.dtype}, not uint8"
+    if reference.shape != expected:
+        return None, (
+            f"the reference's frames are of shape {reference.shape}, where the index "
+            f"implies {expected}"
+        )
+    return reference, None
+
+
 def verify_one(entry: dict[str, Any], root: Path) -> tuple[bool, str]:
     """Whether a fixture passes, and the line that says how."""
     name = entry["name"]
@@ -433,19 +460,16 @@ def verify_one(entry: dict[str, Any], root: Path) -> tuple[bool, str]:
         failures.append(f"no reference at {path}")
         bytes_held = False
     else:
-        with np.load(path) as stored:
-            reference = stored["frame_data"]
-        bytes_held = same_platform(here, entry["platform"])
-        if bytes_held:
+        reference, malformed = _load_reference(path, entry)
+        bytes_held = malformed is None and same_platform(here, entry["platform"])
+        if malformed is not None:
+            failures.append(malformed)
+        elif bytes_held:
             differs = _compare(frames, reference)
             if differs:
                 failures.append(
                     f"{differs}, compared byte for byte on {_platform_name(here)}"
                 )
-        elif frames.shape != reference.shape:
-            failures.append(
-                f"frames of shape {frames.shape} against the reference's {reference.shape}"
-            )
     if failures:
         return False, f"FAIL {name}: " + "; ".join(failures)
     if bytes_held:

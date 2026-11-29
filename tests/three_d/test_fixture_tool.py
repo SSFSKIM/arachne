@@ -217,3 +217,33 @@ def test_list_names_every_known_probe(published):
 def test_the_tool_refuses_to_run_under_another_hash_seed(monkeypatch):
     monkeypatch.setenv("PYTHONHASHSEED", "1")
     assert run("list") == (2, "fixtures: run with PYTHONHASHSEED=0\n")
+
+
+@pytest.mark.parametrize(
+    ("frames", "said"),
+    [
+        (lambda f: f.astype(np.uint16), "are uint16, not uint8"),
+        (lambda f: f[..., :3], "where the index implies"),
+        (lambda f: np.concatenate([f, f]), "where the index implies"),
+    ],
+    ids=["not uint8", "three channels", "a frame too many"],
+)
+def test_verify_rejects_a_reference_in_another_form(copy, frames, said):
+    path = fixtures.reference_path(copy, NAME)
+    with np.load(path) as stored:
+        changed = frames(stored["frame_data"])
+    np.savez_compressed(path, frame_data=changed)
+    code, out = run("verify", "--root", copy)
+    assert out.splitlines()[0].startswith(f"FAIL {NAME}: the reference's frames ")
+    assert said in out
+    assert code == 1
+
+
+def test_verify_rejects_a_reference_holding_more_than_its_frames(copy):
+    path = fixtures.reference_path(copy, NAME)
+    with np.load(path) as stored:
+        frames = stored["frame_data"]
+    np.savez_compressed(path, frame_data=frames, extra=frames)
+    code, out = run("verify", "--root", copy)
+    assert "not frame_data alone" in out
+    assert code == 1

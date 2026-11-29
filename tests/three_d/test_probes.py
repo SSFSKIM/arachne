@@ -54,3 +54,15 @@ def test_every_probe_has_a_name_of_its_own_and_checks():
     assert len(set(names)) == len(names)
     assert all(names)
     assert all(probe.CHECKS for probe in scenes.PROBES)
+
+
+def test_the_crossing_check_fails_where_the_farther_edge_is_absent():
+    probe = scenes.GraphDeclared
+
+    def without_far(hide: tuple[str, ...]) -> list[np.ndarray]:
+        return _frames(probe, tuple(sorted({*hide, "far"})))
+
+    (crossing,) = [c for c in probe.CHECKS if "cross" in c.what]
+    failed = crossing.test(scenes.View(probe, without_far))
+    assert failed is not None
+    assert "the farther edge alone draws" in failed
