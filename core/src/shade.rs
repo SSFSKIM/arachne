@@ -7,7 +7,7 @@
 //!   the camera's `shading_factor`, as CE does.
 //! - Soft diffuse light, in linear light: diffuse light that wraps past the terminator, over an
 //!   ambient floor, lit on the side the eye sees. Its parameters are the view's ([`SOFT_DIFFUSE`]
-//!   by default). A surface's face is lit by its four corner normals, smooth across its grid
+//!   unless a render sets others). A surface's face is lit by its four corner normals, smooth across its grid
 //!   ([`crate::normals`]), its share of light interpolated over the face ([`FaceShares`]); any
 //!   other path at its centroid ([`soft_face_stops`]), one colour where it lies in one plane.
 //! - A lit mesh triangle ([`Light::triangle`]): each corner lit by the view's model, then the
@@ -143,10 +143,35 @@ pub fn decided_normals(points: &[V3], grid: f64) -> [V3; 2] {
     })
 }
 
-/// [`ce_face_stops`] with the corners' normals its writer decided ([`decided_normals`]): each as
-/// carried, or at a degenerate corner (the zero vector) the face's Newell normal over `points`,
-/// oriented as CE's corner normal is on a face it winds about; where that cancels too, CE's own
-/// normal from `points`.
+/// [`decided_normals`] for a path that is not a face of a surface (its record a `path`, or an
+/// instances record's member): where one of a lit corner's two vectors is exactly zero and the
+/// other is not short, CE's own normal there, the other vector turned 90° toward +Z
+/// (`get_unit_normal`'s branch for a null vector), which no snap or machine moves. `Text` closes
+/// each glyph's contours with a cubic of no length, so a glyph of one contour has one at its first
+/// corner, and a path given its first point again has one too; CE lights them by that normal, not
+/// by the face's. A vector short but not zero (a float's noise) and two short vectors keep the
+/// degenerate rule, and so does every face of a surface (a cone's apex is exactly one point, where
+/// CE's normals would be a star of chords; [`decided_normals`] there).
+pub fn decided_path_normals(points: &[V3], grid: f64) -> [V3; 2] {
+    let mut decided = decided_normals(points, grid);
+    if points.is_empty() || anchors(points.len()) <= 2 {
+        return decided;
+    }
+    let short = |v: V3| max_abs(v) < grid;
+    let zero = |v: V3| max_abs(v) == 0.0;
+    for (normal, i) in decided.iter_mut().zip(lit_corners(points.len())) {
+        let (v1, v2) = corner_vectors(points, i);
+        if *normal == [0.0; 3] && ((zero(v1) && !short(v2)) || (zero(v2) && !short(v1))) {
+            *normal = face_unit_normal(points, i);
+        }
+    }
+    decided
+}
+
+/// [`ce_face_stops`] with the corners' normals its writer decided ([`decided_normals`],
+/// [`decided_path_normals`]): each as carried, or at a degenerate corner (the zero vector) the
+/// face's Newell normal over `points`, normalised, its sign the outline's winding; where that
+/// cancels too, CE's own normal from `points`.
 pub fn ce_face_stops_decided(
     points: &[V3],
     rgbas: &[[f64; 4]],
@@ -235,8 +260,8 @@ pub struct SoftDiffuse {
     pub wrap: f64,
 }
 
-/// The soft light a 3D scene is drawn in by default (Arachne's `core_light=soft`), and the one
-/// place its parameters are set: a stylized look, soft and even. A surface facing the light shows
+/// The soft light's parameters where a render chooses it (Arachne's `core_light=soft`) and sets
+/// none, and the one place they are set: a stylized look, soft and even. A surface facing the light shows
 /// its own colour, never lighter; one facing away keeps half its light, so its colour stays
 /// legible; the wrap of 1 (half Lambert) carries the light all the way round, so only a surface
 /// facing straight away falls to the ambient share and a curved surface's shading runs long and
