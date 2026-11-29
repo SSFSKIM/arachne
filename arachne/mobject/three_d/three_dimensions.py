@@ -27,7 +27,7 @@ from arachne.mobject.geometry.arc import Circle
 from arachne.mobject.geometry.polygram import Square
 from arachne.mobject.mobject import *
 from arachne.mobject.types.vectorized_mobject import VectorizedPoint, VGroup, VMobject
-from arachne.mobject.values import FrozenPoints, adopt
+from arachne.mobject.values import FrozenArray, FrozenPoints, Paint, _immutable, adopt
 from arachne.utils.color import (
     BLUE,
     BLUE_D,
@@ -55,6 +55,70 @@ class ThreeDVMobject(VMobject):
 
     def __init__(self, shade_in_3d: bool = True, **kwargs: Any):
         super().__init__(shade_in_3d=shade_in_3d, **kwargs)
+
+
+def _array_key(value: FrozenArray) -> tuple[Any, ...]:
+    """What makes two read-only arrays one value: kind, dtype, shape, layout,
+    flags and bytes.
+    """
+    flags = value.flags
+    return (
+        type(value),
+        value.dtype.str,
+        value.shape,
+        value.strides,
+        flags.writeable,
+        flags.c_contiguous,
+        flags.f_contiguous,
+        flags.owndata,
+        flags.aligned,
+        value.tobytes(),
+    )
+
+
+#: The scalar types a paint field holds that are values, compared by type and
+#: ``repr`` (which tells ``-0.0`` from ``0.0``).
+_SCALARS = (type(None), bool, int, float, complex, str, np.generic)
+
+
+def _share_equal_values(mobjects: Iterable[Mobject]) -> None:
+    """Give the VMobjects among ``mobjects`` whose paints are equal one
+    :class:`~.Paint`, and paints' equal colour arrays and sheen directions
+    one array.
+
+    Equal means exactly so: the fields in the same order, each array of the
+    same kind, dtype, shape, layout, flags and bytes, each scalar of the
+    same type and ``repr``. A paint holding anything else (a width given as
+    a list, which someone could change) is left as it is. Every value is
+    immutable, so a mobject holding a shared one reads what it read before,
+    and a change on any side replaces its own value.
+    """
+    arrays: dict[tuple[Any, ...], FrozenArray] = {}
+    paints: dict[tuple[Any, ...], Paint] = {}
+    for mob in mobjects:
+        paint = mob.__dict__.get("_paint")
+        if paint is None:
+            continue
+        changes: dict[str, FrozenArray] = {}
+        signature: list[tuple[Any, ...]] = []
+        for name, value in paint.__dict__.items():
+            if name == "_key":
+                continue
+            if isinstance(value, FrozenArray):
+                if not _immutable(value):
+                    break
+                shared = arrays.setdefault(_array_key(value), value)
+                if shared is not value:
+                    changes[name] = shared
+                signature.append((name, id(shared)))
+            elif isinstance(value, _SCALARS):
+                signature.append((name, type(value), repr(value)))
+            else:
+                break
+        else:
+            if changes:
+                paint = paint.replace(**changes)
+            mob.__dict__["_paint"] = paints.setdefault(tuple(signature), paint)
 
 
 def _scale_handles(points: np.ndarray, factor: float) -> np.ndarray:
@@ -207,9 +271,19 @@ class Surface(VGroup):
             self.apply_function(function)
         if self.should_make_jagged:
             self.make_jagged()
+        self._share_equal_values()
 
     def func(self, u: float, v: float) -> np.ndarray:
         return self._func(u, v)
+
+    def _share_equal_values(self) -> None:
+        """With the speed levers on, give the family's VMobjects whose paints
+        are equal one paint, and its paints' equal colour arrays and sheen
+        directions one array (:func:`_share_equal_values`): what each face
+        built for itself, held once.
+        """
+        if config.speed_levers:
+            _share_equal_values(self.get_family())
 
     def _apply_function_at_once(self, function: Callable[[np.ndarray], Any]) -> bool:
         """``self.apply_function(function)`` on the faces' points as one array:
@@ -647,6 +721,7 @@ class Dot3D(Sphere):
     ) -> None:
         super().__init__(center=point, radius=radius, resolution=resolution, **kwargs)
         self.set_color(color)
+        self._share_equal_values()
 
 
 class Cube(VGroup):
@@ -829,6 +904,7 @@ class Cone(Surface):
             self.add(self.base_circle)
 
         self._rotate_to_direction()
+        self._share_equal_values()
 
     def func(self, u: float, v: float) -> Point3D:
         """Converts from spherical coordinates to cartesian.
@@ -979,6 +1055,7 @@ class Cylinder(Surface):
         self._current_phi = 0
         self._current_theta = 0
         self.set_direction(direction)
+        self._share_equal_values()
 
     def func(self, u: float, v: float) -> np.ndarray:
         """Converts from cylindrical coordinates to cartesian.
@@ -1133,6 +1210,7 @@ class Line3D(Cylinder):
         self.set_start_and_end_attrs(start, end, **kwargs)
         if color is not None:
             self.set_color(color)
+        self._share_equal_values()
 
     def set_start_and_end_attrs(
         self, start: Point3DLike, end: Point3DLike, **kwargs: Any
@@ -1393,6 +1471,7 @@ class Arrow3D(Line3D):
         self.end_point = VectorizedPoint(np_end)
         self.add(self.end_point, self.cone)
         self.set_color(color)
+        self._share_equal_values()
 
     def get_end(self) -> np.ndarray:
         return self.end_point.get_center()
