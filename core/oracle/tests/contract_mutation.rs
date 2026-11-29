@@ -432,31 +432,28 @@ fn depth_witnesses() -> Vec<Witness> {
     let r = b.fill(rect([-6.0, 6.0], [-6.0, 6.0], 0.0), [0.0, 1.0, 0.0, 0.0]);
     r.paint.stroke = Paint::One([0.0, 1.0, 0.0, 0.0]);
     r.paint.stroke_width = 0.5;
-    out.push(Witness {
-        twin: Verdict::Mismatch("invisible_registry_offer"),
-        ..witness(
-            "invisible_registry_reference",
-            "registry_eligibility",
-            registry_reference(),
-            (80, 45),
-            Samples::Covered(vec![stroke(0), stroke(1)]),
-            None,
-        )
-    });
+    // W17's two scenes agree: the core no longer offers a record that paints nothing to its
+    // plane registry (`Lowering::coplanar` offers a path only where a layer of it is drawn), so
+    // it ties the lines by paint order as the oracle does. The deviation stays named by its
+    // synthetic form below.
+    out.push(witness(
+        "invisible_registry_reference",
+        "registry_eligibility",
+        registry_reference(),
+        (80, 45),
+        Samples::Covered(vec![stroke(0), stroke(1)]),
+        None,
+    ));
     // W17's primary form: its scene as the engine draws it at the label head
-    // (`engine_stream`). The oracle's pair is an `ExactTie`; the core, with the polygon that
-    // paints nothing in its registry, orders the lines by depth.
-    out.push(Witness {
-        twin: Verdict::Mismatch("invisible_registry_offer"),
-        ..witness(
-            "invisible_registry_engine",
-            "registry_eligibility",
-            engine_stream("invisible_registry_engine"),
-            (80, 45),
-            Samples::Covered(vec![engine_stroke(0), engine_stroke(1)]),
-            None,
-        )
-    });
+    // (`engine_stream`). The oracle's pair is an `ExactTie`, and so is the core's.
+    out.push(witness(
+        "invisible_registry_engine",
+        "registry_eligibility",
+        engine_stream("invisible_registry_engine"),
+        (80, 45),
+        Samples::Covered(vec![engine_stroke(0), engine_stroke(1)]),
+        None,
+    ));
     out.push(witness(
         "invisible_registry_offer",
         "registry_eligibility",
