@@ -848,8 +848,10 @@ class Drawing:
         if draw_path is None:
             draw_path = config.draw_path
         from arachne.frame_ir.painter import (
+            Owner,
             camera_path,
             captured,
+            owner_entered,
             painter_for,
             user_camera,
         )
@@ -873,8 +875,13 @@ class Drawing:
         #: frames are described from the camera's captures): one for frames,
         #: one for the plays' static pictures.
         painted = "cairo" if self.captured else draw_path
-        self.painter = painter_for(record, painted)
-        self.static_painter = painter_for(record, painted, "static")
+        #: Outside any owner (a render, a session), the drawing owns its
+        #: painters, the live one included, and lets go of them on leaving:
+        #: a painter's stream holds what it drew, which can reach the scene.
+        self._owner = None if owner_entered() else Owner()
+        with self._owner or contextlib.nullcontext():
+            self.painter = painter_for(record, painted)
+            self.static_painter = painter_for(record, painted, "static")
         #: The painter that drew last, which settles the cameras on exit.
         self._painted_by: Any = None
         self.camera: Camera = record._scene.renderer.camera
@@ -905,6 +912,8 @@ class Drawing:
         self._image_reads_saved: dict[tuple[int, str], tuple[Any, Any, Any]] = {}
 
     def __enter__(self) -> Drawing:
+        if self._owner is not None:
+            self._owner.__enter__()
         return self
 
     def __exit__(
@@ -927,7 +936,12 @@ class Drawing:
             for sub_camera, picture in self._pictures_saved.values():
                 sub_camera.pixel_array = picture
             self._pictures_saved.clear()
-            self._settle_image_reads()
+            try:
+                self._settle_image_reads()
+            finally:
+                if self._owner is not None:
+                    self._owner.__exit__(kind, error, traceback)
+                    self._owner.release()
 
     def _settle_image_reads(self) -> None:
         """Leave each camera given an image read holding, under the image's

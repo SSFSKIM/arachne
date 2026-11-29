@@ -132,6 +132,7 @@ def test_a_camera_patched_on_its_instance_draws_its_record_s_final_frame_whole(
     camera reset before the capture's live scope, which is told of it, is
     whole, and it neither falls back nor is refused.
     """
+    keep_painters(monkeypatch)
     from arachne import tempconfig
     from arachne.frame_ir import lint
     from arachne.timeline.draw import Drawing
