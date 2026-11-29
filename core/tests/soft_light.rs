@@ -614,9 +614,10 @@ fn corner_normals_are_xf_1_6_and_an_older_reader_skips_them() {
     assert_eq!(encode_delta(&back), bytes);
 }
 
-/// A delta carrying corner normals and an instances record's member widths (XF 1.7), read as XF
-/// 1.6 reads it: the normals kept, the widths skipped with the section after XF 1.6's, and the
-/// members bit, which XF 1.6 does not know, kept on the record for its drawer to refuse.
+/// A delta carrying corner normals and an instances record's member widths (XF 1.7), one the
+/// current reader reads and applies, read as XF 1.6 reads it: the normals kept, the widths skipped
+/// with the section after XF 1.6's, and the members bit, which XF 1.6 does not know, kept on the
+/// record for its drawer to refuse.
 #[test]
 fn an_xf_1_6_reader_keeps_corner_normals_and_skips_members() {
     let d = sphere_delta(soft_view());
@@ -628,18 +629,24 @@ fn an_xf_1_6_reader_keeps_corner_normals_and_skips_members() {
     let mut batch = Record::new(RecordKind::Instances, 2, 2);
     batch.geometry.shape_a = d.set[0].geometry.shape_a;
     batch.features = FEATURE_MEMBERS;
-    let fills = d.upload_paints[0].key();
+    // A row a placement.
+    let two = Stops::new(vec![[0.9, 0.4, 0.2, 1.0], [0.3, 0.8, 0.4, 1.0]]);
     batch.body = Body::Instances(Instances {
         placements: vec![IDENTITY; 2],
-        fill: fills,
-        stroke: fills,
+        fill: two.key(),
+        stroke: two.key(),
         objects: vec![201, 202],
         parts: Vec::new(),
         widths: vec![1.0, 2.0],
     });
     carried.set.push(batch.clone());
+    carried.upload_paints.push(two);
     let bytes = encode_delta(&carried);
-    assert_eq!(decode_delta(&bytes).unwrap().version, (1, 7));
+    let current = decode_delta(&bytes).unwrap();
+    assert_eq!(current.version, (1, 7));
+    Stream::new()
+        .apply(&current)
+        .expect("the delta the current reader reads applies");
     let read = arachne_core::xf::wire::decode_delta_as(&bytes, 6).unwrap();
     assert_eq!(read.set[0].corner_normals.as_deref(), Some(&normals[..]));
     let mut plain = batch;
