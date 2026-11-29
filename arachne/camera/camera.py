@@ -424,8 +424,10 @@ class Camera:
         """
         if _picture_reads:
             _read_picture(self)
+        # Its storage, read as a plain attribute is: the read of
+        # ``pixel_array`` itself, not a read of the camera's whole state.
         try:
-            return self.__dict__["pixel_array"]
+            return object.__getattribute__(self, "__dict__")["pixel_array"]
         except KeyError:
             raise AttributeError(
                 f"{type(self).__name__!r} object has no attribute 'pixel_array'"
@@ -434,7 +436,7 @@ class Camera:
     @pixel_array.setter
     def pixel_array(self, value: PixelArray) -> None:
         # Kept where a plain attribute is: the camera's state is read whole.
-        self.__dict__["pixel_array"] = value
+        object.__getattribute__(self, "__dict__")["pixel_array"] = value
 
     def get_image(
         self, pixel_array: PixelArray | list | tuple | None = None

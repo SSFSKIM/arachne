@@ -402,6 +402,7 @@ class Manager(Generic[SceneT]):
         """Execute the scene's script once, recording it."""
         timeline = self.scene._arachne_timeline
         timeline.begin_run()
+        self.renderer.begin_script()
         try:
             self.setup()
             # Reaching the configured animation boundary ends the scene normally.

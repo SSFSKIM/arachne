@@ -244,6 +244,18 @@ class CairoRenderer:
             self._by_workers = False
             self._fall_back(live)
 
+    def begin_script(self) -> None:
+        """The scene's script is about to run, in a render: from here its
+        plays wait for its record, and a read of the picture of a camera they
+        paint into draws them first; unless the render is live
+        (:meth:`resume`), which draws each play as it runs. A scene made and
+        not rendered, or played outside a render, waits for nothing.
+        """
+        if self._live is not None or self._deferred is not None:
+            return
+        self._deferred = []
+        self._hook()
+
     def _hook(self) -> None:
         """Tell every camera whose picture the waiting plays draw (the
         renderer's, and the cameras it paints into: a MultiCamera's display
@@ -286,9 +298,8 @@ class CairoRenderer:
         # the same render resumes its own (:meth:`resume`).
         self._live = self._carried = self._route = self._pin = None
         self._unhook()
-        self._deferred = []
-        # A read of a camera's picture while plays wait draws them first.
-        self._hook()
+        # Nothing waits before the script begins (:meth:`begin_script`).
+        self._deferred = None
         if config.render_workers > 1:
             reason = self._no_workers(self.file_writer.output_spec)
             if reason is None:

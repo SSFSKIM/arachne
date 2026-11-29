@@ -23,6 +23,7 @@ from arachne.routing import GpuLive, GpuRequired
 from arachne.scene.scene_file_writer import SceneFileWriter
 from arachne.server import render as server_render
 from arachne.session import Session
+from arachne.timeline.camera_code import drawn_cameras
 
 from .compose_scenes import (
     BLUR_LATER,
@@ -361,7 +362,8 @@ def test_a_render_refused_as_its_script_ends_leaves_no_camera_told_to_draw(
         clear(calls)
         made.camera.pixel_array  # noqa: B018 (the read is the test)
         made.camera.get_image()
-    assert camera_module._picture_reads == {}
+    told = camera_module._picture_reads
+    assert not [c for c in drawn_cameras(made.renderer.camera) if id(c) in told]
     assert calls == {"lookups": [], "drawings": [], "written": []}
     assert (renderer._live, renderer._route, renderer.num_plays) == state
 
@@ -462,3 +464,17 @@ def test_a_render_drawn_by_workers_carries_its_route_into_its_process(
             workers=2,
             route=route,
         )
+
+
+def test_a_scene_made_and_not_rendered_tells_no_camera_to_draw(tmp_path):
+    """Nothing waits before a render's script begins: a read of a scene's
+    camera made and not rendered, or a camera put in its renderer's place,
+    leaves the render to come as it would have been.
+    """
+    with config_of(tmp_path):
+        made = Sectioned()
+        assert id(made.camera) not in camera_module._picture_reads
+        made.camera.pixel_array  # noqa: B018 (the read is the test)
+        made.renderer.camera = made.renderer.camera.__class__()
+        made.render()
+    assert made.renderer._live is None
