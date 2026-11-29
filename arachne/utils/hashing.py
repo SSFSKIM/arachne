@@ -16,7 +16,7 @@ import numpy as np
 
 from arachne._config import config, logger
 from arachne.mobject.placement import Placement
-from arachne.mobject.values import FrozenArray, Paint
+from arachne.mobject.values import FrozenArray, Paint, is_shared
 
 if TYPE_CHECKING:
     from arachne.animation.animation import Animation
@@ -210,6 +210,11 @@ class _Memoizer:
             # It makes no sense (and it'd slower) to memoize objects of these primitive
             # types.  Hence, we simply return the object.
             return obj
+        if isinstance(obj, FrozenArray) and is_shared(obj):
+            # One array standing for equal arrays that were each holder's own
+            # (values.mark_shared): read by content each time it is met, as
+            # those distinct arrays were, never as a repeat of an earlier one.
+            return default_function(obj)
         if isinstance(obj, Hashable):
             try:
                 return self._return(obj, hash, default_function)
