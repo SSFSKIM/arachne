@@ -24,7 +24,7 @@ def run(kit: Path, **kwargs) -> tuple[bool, list[str]]:
 
 def test_the_core_passes_every_fixture():
     names = [f[0] for f in arachne_core.probe_fixtures()]
-    assert len(names) == 10
+    assert len(names) == 11
     ok, lines = run(KIT)
     assert ok, lines
     assert lines == [f"PASS {n}" for n in names] + [
@@ -65,7 +65,7 @@ def test_a_pixel_beyond_its_class_bound_fails_its_fixture(tmp_path):
                 )
                 for line in lines
             ), lines
-            assert lines[-1] == "parity: 9/10 pass"
+            assert lines[-1] == "parity: 10/11 pass"
 
 
 def test_a_pixel_resolved_in_another_class_fails_the_cpu_backend(tmp_path):
@@ -88,7 +88,7 @@ def test_a_pixel_resolved_in_another_class_fails_the_cpu_backend(tmp_path):
         )
         for line in lines
     ), lines
-    assert lines[-1] == "parity: 9/10 pass"
+    assert lines[-1] == "parity: 10/11 pass"
 
 
 def test_a_reference_from_another_stream_fails_until_regenerated(tmp_path):
@@ -114,7 +114,7 @@ def test_references_are_one_uint8_frame_array_per_file():
     # The only .npz the repository's leak check admits (scripts/leak_check.py): one uint8
     # `frame_data` of frames x height x width x 3 or 4.
     refs = sorted((KIT / "references").glob("*.npz"))
-    assert len(refs) == 20
+    assert len(refs) == 22
     for path in refs:
         with np.load(path) as ref:
             assert list(ref.keys()) == ["frame_data"]
