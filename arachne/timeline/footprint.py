@@ -939,7 +939,11 @@ class ReportUnavailable(Exception):
 class ReportedFrame:
     """One frame drawn by the core and what that draw reported.
 
-    ``pixels`` is the frame drawn (RGBA, read-only); ``map`` is complete: a
+    ``pixels`` is the frame drawn (RGBA, read-only), and ``core_pixels`` the
+    core's frame alone, before Cairo paints the overlay over it: the core's
+    stream drawn again as the draw left it, nothing applied between, which
+    gives the same bytes; ``pixels`` itself where the frame has no overlay
+    leaf. ``map`` is complete: a
     footprint for every drawable the frame's stream orders, a pixel in it
     where a leaf of the drawable is reported shown, and examined and empty
     where none is (:func:`reported_frame`). ``overlay`` holds the drawables
@@ -956,6 +960,7 @@ class ReportedFrame:
     """
 
     pixels: np.ndarray = field(repr=False)
+    core_pixels: np.ndarray = field(repr=False)
     map: ObjectMap = field(repr=False)
     overlay: frozenset[str]
     delta: Delta = field(repr=False)
@@ -1093,6 +1098,19 @@ def _draw_reported(
         found, overlay = _report_map(painter, parts)
     except LiveFrame as error:
         return pixels, ReportUnavailable("partial_capture", str(error))
+    core_pixels = pixels
+    if painter.core.overlay_entries():
+        view = painter.state.view
+        assert view is not None
+        core_pixels = np.array(
+            painter.core.draw(
+                view["pixel_width"],
+                view["pixel_height"],
+                threads=painter.threads,
+                overlay=False,
+            )
+        )
+        core_pixels.setflags(write=False)
     delta = painter.last
     provenance = {
         "painter": "core",
@@ -1103,6 +1121,7 @@ def _draw_reported(
     }
     return pixels, ReportedFrame(
         pixels=pixels,
+        core_pixels=core_pixels,
         map=found,
         overlay=overlay,
         delta=delta,

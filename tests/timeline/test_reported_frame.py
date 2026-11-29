@@ -177,6 +177,31 @@ def test_an_opaque_label_owns_its_pixels_and_a_translucent_one_shares_them(
     assert found.overlay == {opaque, clear}
 
 
+def test_the_core_s_frame_alone_differs_only_under_the_overlay(session_of):
+    """Labels fixed in the frame are painted by Cairo over the core's frame:
+    the core's frame alone differs from the frame only where they lie, and
+    is the frame where there is no overlay.
+    """
+    session = session_of("Labelled", SCENES, **CORE)
+    t = Fraction(0)
+    found = footprint.reported_frame(session, t)
+    shape = found.pixels.shape[:2]
+    assert found.core_pixels.shape == found.pixels.shape
+    under = np.zeros(shape, dtype=bool)
+    for name in found.overlay:
+        under |= _canvas(found.map.objects[name], shape)
+    differs = np.any(found.core_pixels != found.pixels, axis=2)
+    assert differs.any()
+    assert not (differs & ~under).any()
+    opaque = _canvas(found.map.objects[_id(session, t, "Square")], shape)
+    inside = opaque[1:-1, 1:-1] & opaque[:-2, 1:-1] & opaque[2:, 1:-1]
+    inside &= opaque[1:-1, :-2] & opaque[1:-1, 2:]
+    assert differs[1:-1, 1:-1][inside].all()
+    plain = footprint.reported_frame(session_of("Crossed", SCENES, **CORE), t)
+    assert not plain.overlay
+    np.testing.assert_array_equal(plain.core_pixels, plain.pixels)
+
+
 def test_a_whole_capture_of_a_camera_drawn_from_its_captures_is_reported(
     session_of,
 ):
