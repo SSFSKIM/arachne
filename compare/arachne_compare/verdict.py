@@ -14,6 +14,7 @@ PRESENCE_EXTRA = "gate.presence.extra"
 CLUSTER = "gate.cluster"
 FLICKER = "gate.flicker"
 EDGE_OVER_BUDGET = "gate.edge.over_budget"
+STALE = "gate.stale"
 
 FIXES = {
     PRESENCE_MISSING: "Draw the object in the candidate: the reference shows it and the candidate draws nothing there.",
@@ -21,6 +22,7 @@ FIXES = {
     CLUSTER: "Find what draws differently inside the box: the difference is large and strong enough to see.",
     FLICKER: "Find what repaints the box between these two frames: no object drawn there changed.",
     EDGE_OVER_BUDGET: "Check how the object's edges are rasterized: more of them differ than the budget allows.",
+    STALE: "Find why the object is painted from an earlier state: the record moved it between these two frames and its picture did not change.",
 }
 
 COUNTS = (
@@ -34,6 +36,7 @@ COUNTS = (
     "flicker_unjudged",
     "undecided_objects",
     "objects_unexamined",
+    "stale_untested",
 )
 
 

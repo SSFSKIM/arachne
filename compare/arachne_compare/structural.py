@@ -1,18 +1,19 @@
-"""The structural pass: one sampled frame with each side's object map, and flicker."""
+"""The structural pass: one sampled frame with each side's object map, flicker and stale."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from fractions import Fraction
 
 import numpy as np
 
-from .model import ChangedSet, Footprint, Group, Mode, ObjectMap, Thresholds
+from .model import Box, ChangedSet, Footprint, Group, Mode, ObjectMap, Thresholds
 from .pixels import (
     boxes_meet,
+    clusters,
     footprints_union,
-    label_groups,
     map_edges,
     peak_difference,
     tight_box,
@@ -231,10 +232,8 @@ def structural(
                         },
                     )
                 )
-    clusters = tuple(
-        g for g in label_groups(members, peak, thresholds, keep_masks=True) if g.cluster
-    )
-    for group in clusters:
+    groups = clusters(members, peak, thresholds)
+    for group in groups:
         name, source = _drawn_by(group, (reference_map, candidate_map))
         findings.append(
             Finding(
@@ -247,7 +246,7 @@ def structural(
                 detail={"pixels": group.pixels, "peak": group.peak},
             )
         )
-    return Structural(tuple(findings), clusters, edges, edge_counts, counts)
+    return Structural(tuple(findings), groups, edges, edge_counts, counts)
 
 
 def flicker(
@@ -283,6 +282,84 @@ def flicker(
     members = (peak > 0) & ~footprints_union(footprints, peak.shape, grow=True)
     if exempt is not None:
         members &= ~exempt
-    return tuple(
-        g for g in label_groups(members, peak, thresholds, keep_masks=True) if g.cluster
+    return clusters(members, peak, thresholds)
+
+
+def _known_whole(footprint: Footprint | None) -> bool:
+    """Whether a footprint is the drawable's whole picture: a mask its producer marks
+    ``whole``, with a pixel in it.
+    """
+    return (
+        footprint is not None
+        and footprint.whole is True
+        and footprint.mask is not None
+        and bool(footprint.mask.any())
     )
+
+
+def _same_pixels(a: Footprint, b: Footprint) -> bool:
+    """Whether two drawn footprints cover the same pixels, whatever box each mask is over."""
+    assert a.mask is not None
+    assert b.mask is not None
+    box = tight_box(a.mask, a.box[:2])
+    if box != tight_box(b.mask, b.box[:2]):
+        return False
+    x0, y0, x1, y1 = box
+    ax, ay = a.box[:2]
+    bx, by = b.box[:2]
+    return bool(
+        np.array_equal(
+            a.mask[y0 - ay : y1 - ay, x0 - ax : x1 - ax],
+            b.mask[y0 - by : y1 - by, x0 - bx : x1 - bx],
+        )
+    )
+
+
+def stale(
+    previous: np.ndarray,
+    current: np.ndarray,
+    moved: Mapping[str, float],
+    at_previous: Mapping[str, Footprint],
+    at_current: Mapping[str, Footprint],
+    *,
+    thresholds: Thresholds = Thresholds(),
+) -> tuple[dict[str, Box], int]:
+    """Drawables the record moved between two consecutive frames of one sequence that
+    are painted where they were.
+
+    ``moved`` gives, per drawable, the size of its move in pixels of these frames
+    (infinite when the picture it shows changed content rather than place). A
+    drawable is read when its move is at least ``stale_move``. It is stale when its
+    footprint is known whole at both frames, is painted where it was (the same pixels,
+    or, for a change of content, drawn at both), and no pixel inside its footprints
+    differs by more than ``stale_floor``. A read drawable whose footprint is not known
+    whole at both frames (unknown, hidden in part, clipped by the frame, or empty) is
+    untested: never flagged and never passed. A camera move changes nothing here: it
+    moves every drawable's own box.
+
+    Returns each stale drawable with the box of its footprint at the current frame,
+    and how many read drawables were untested.
+    """
+    held: dict[str, Box] = {}
+    untested = 0
+    peak: np.ndarray | None = None
+    for name in sorted(moved):
+        move = moved[name]
+        if not move >= thresholds.stale_move:
+            continue
+        before, after = at_previous.get(name), at_current.get(name)
+        if not (_known_whole(before) and _known_whole(after)):
+            untested += 1
+            continue
+        assert before is not None
+        assert after is not None
+        assert after.mask is not None
+        if not (math.isinf(move) or _same_pixels(before, after)):
+            continue
+        if peak is None:
+            peak = peak_difference(previous, current, "consecutive frames")
+        inside = footprints_union((before, after), peak.shape, grow=False)
+        if (peak[inside] > thresholds.stale_floor).any():
+            continue
+        held[name] = tight_box(after.mask, after.box[:2])
+    return held, untested

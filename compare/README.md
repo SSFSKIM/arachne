@@ -7,6 +7,8 @@ Compares two sequences of frames and blocks only on differences a viewer could s
 - **Cluster**: an 8-connected cluster of changed pixels covering more than 0.02% of the frame,
   in which some pixel changed by more than 16 of 255 in any channel.
 - **Flicker**: such a cluster between consecutive frames, at pixels of no object that changed.
+- **Stale**: an object the record moved between two consecutive frames that is painted where it
+  was. Tested only when the caller gives the moved set.
 
 Everything smaller is counted and never blocks. Two modes say what "changed" means. `same`
 compares one renderer with itself: any difference counts. `cross` compares two renderers or
@@ -39,6 +41,19 @@ verdict = compare(
 )
 print(verdict.verdict, verdict.to_json())
 ```
+
+The stale test (`stale`, or `compare(..., moved=...)`) reads, per pair of frames, how far the
+record moved each object, in pixels of the compared frame (infinite when the picture an object
+shows changed content rather than place). An object moved by at least `stale_move` (1 pixel) is
+stale when its footprint is marked `whole` at both frames, covers the same pixels (or, for a
+change of content, is drawn at both), and no pixel inside it changed by more than `stale_floor`
+(0). A moved object whose picture is not known whole at both frames is counted in
+`stale_untested`, never flagged and never passed. A camera move does not exempt it.
+
+A caller that has decided which frames the structural pass reads passes them as
+`compare(..., sampled=[...])`, strictly increasing; the pass reads exactly those, and
+`Verdict.sampled` is that list. `clusters(members, strength, thresholds)` applies the cluster
+rule to a mask the caller computed, by the same code both passes use.
 
 `python -m arachne_compare.calibration <base 1920x1080 png> <base 480x270 png> <out dir>`
 writes pairs of frames just under and just over each threshold, with the verdict in each mode.
