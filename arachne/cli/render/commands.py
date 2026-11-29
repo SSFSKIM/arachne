@@ -20,6 +20,7 @@ from arachne._config import (
     error_console,
     tempconfig,
 )
+from arachne.cli.process_exit import note_rendered
 from arachne.cli.render.ease_of_access_options import ease_of_access_options
 from arachne.cli.render.global_options import global_options
 from arachne.cli.render.output_options import output_options
@@ -78,6 +79,11 @@ def render(**kwargs: Any) -> ClickArgs | dict[str, Any]:
     FILE is the file path of the script or a config file.
 
     SCENES is an optional list of scenes in the file.
+
+    Once every scene is rendered, the process ends without the
+    interpreter's final garbage collection and module teardown, after
+    running its exit functions. Set ARACHNE_NO_FAST_EXIT=1 to end it the
+    normal way, as for a profiler.
     """
     click_args = ClickArgs(kwargs)
     if kwargs["jupyter"]:
@@ -99,4 +105,5 @@ def render(**kwargs: Any) -> ClickArgs | dict[str, Any]:
         error_console.print_exception()
         sys.exit(1)
 
+    note_rendered()
     return kwargs
