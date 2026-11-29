@@ -1,4 +1,5 @@
-"""Where each object of a recorded frame draws, found by drawing it again.
+"""Where each object of a recorded frame draws: found by drawing it again
+on Cairo, or read from the core's own report of the frame it drew.
 
 A comparison of two renders asks, on sampled frames, which pixels each object
 covers and which objects changed between two frames (:mod:`arachne_compare`).
@@ -15,11 +16,22 @@ submobjects of its own is one drawable, for its own painting. A grouping
 node's id is accepted wherever ids are asked and stands for the drawables
 under it; it is never an entry of a map or of a changed set.
 
-Cairo only: on another draw path, under a camera that draws into displays
-(a ``MultiCamera``), or for a scene or an instant the record cannot draw,
-every call raises :class:`ReplayUnsupported`, and so does making a
-:class:`SessionFrames` or :class:`ReplayMaps` of such a session. A frame on
-the ``gpu`` route is drawn again as the session draws it, its runs by Cairo.
+Drawing again is Cairo's: on another draw path, under a camera that draws
+into displays (a ``MultiCamera``), or for a scene or an instant the record
+cannot draw, every call raises :class:`ReplayUnsupported`, and so does
+making a :class:`SessionFrames` or :class:`ReplayMaps` of such a session. A
+frame on the ``gpu`` route is drawn again as the session draws it, its runs
+by Cairo. The changed set (:func:`changed_between`) answers on every draw
+path of the ``cpu`` route, the same for one scene on each: it is read from
+the record, never from pixels.
+
+The core reports which leaves it composited at each pixel
+(:meth:`~arachne.frame_ir.core_painter.CorePainter.contributors`), with the
+stable ids of the Frame IR's object table. :func:`reported_frame` draws a
+frame on the core and reads that report of the same draw, so a frame's
+pixels and its map never come from two draws; :class:`ReportedMaps` is the
+comparator's map source built on it. What cannot be answered so is refused
+by name (:class:`ReportUnavailable`).
 
 An object drawn only through another, as its capture dependency (a layer's
 mask, a window's content; :data:`~.record.DEPENDENCIES`), is no drawable: it
@@ -33,20 +45,26 @@ from __future__ import annotations
 __all__ = [
     "ReplayMaps",
     "ReplayUnsupported",
+    "ReportUnavailable",
+    "ReportedFrame",
+    "ReportedMaps",
     "SessionFrames",
     "changed_between",
     "drawables",
     "frame_without",
     "object_map",
+    "reported_frame",
 ]
 
 import bisect
 import contextlib
 import hashlib
 import math
+from collections import OrderedDict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass
 from fractions import Fraction
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -61,8 +79,9 @@ from arachne.camera.projection import (
     record_view,
     render_mapping_centre,
 )
+from arachne.frame_ir.contributors import LiveFrame
 from arachne.frame_ir.extract import FrameStream
-from arachne.frame_ir.painter import camera_path
+from arachne.frame_ir.painter import camera_path, fell_back
 from arachne.mobject.mobject import Mobject
 from arachne.utils.family import extract_mobject_family_members
 
@@ -71,11 +90,15 @@ from .draw import CameraExtras, _constant, _same_value
 from .record import SAMPLE_DECIMALS, NodeState, content_fields, dependencies
 from .restore import Unrestorable
 from .routes import RecordRefused, _resolve
+from .routes import _draw as _draw_answer
 
 if TYPE_CHECKING:
+    from arachne.frame_ir.core_painter import CorePainter
+    from arachne.frame_ir.xf import Delta
     from arachne.session import Session
 
-    from .record import Capture, Record
+    from .draw import Drawing
+    from .record import Capture, PlayRecord, Record
     from .routes import _Resolved
 
 
@@ -219,6 +242,7 @@ class _Filter:
         *,
         remove: bool,
         watch: bool = False,
+        paint: bool = True,
     ) -> None:
         self.record = session.record
         self.camera = session.scene.renderer.camera
@@ -227,6 +251,9 @@ class _Filter:
         self.ids = frozenset(ids)
         self.remove = remove
         self.watch = watch
+        #: Whether the capture paints what it keeps: a draw whose pixels
+        #: nothing reads paints nothing.
+        self.paint = paint
         self.seen = _Seen()
         #: The tree's members the asked ids name, found at the first capture.
         self._named: list[Mobject] | None = None
@@ -269,6 +296,8 @@ class _Filter:
                 out.add(id(owner))
         if self.watch:
             self._note(leaves, owners, drawn)
+        if not self.paint:
+            return []
         if not self.remove:
             return leaves
         return [
@@ -533,6 +562,49 @@ def _draw(
     return seen
 
 
+def _described(session: Session) -> bool:
+    """Whether the session's frames are painted from their XF description on
+    the ``cpu`` route (``ir_cairo`` or ``core``), where no capture filter
+    reaches what is painted.
+    """
+    from arachne.compose.session import route_of
+
+    camera = session.scene.renderer.camera
+    path = session.draw_path if session.draw_path is not None else config.draw_path
+    return camera_path(camera, path) != "cairo" and route_of(session).name == "cpu"
+
+
+def _watch(session: Session, t: Fraction, quality: str | None) -> _Seen:
+    """What the frame at ``t`` paints, noted from the record (:class:`_Seen`,
+    without pixels where the session's frames are described): drawn as the
+    session draws it on Cairo, else drawn on Cairo painting nothing, since
+    nothing of its pixels is read. The record, the capture lists and the
+    camera's inputs are the same on every draw path, and so is what is
+    noted.
+    """
+    if not _described(session):
+        return _draw(session, t, quality, watch=True)
+    camera = session.scene.renderer.camera
+    if isinstance(camera, MultiCamera):
+        raise ReplayUnsupported(
+            "the session's camera draws into displays of other cameras"
+        )
+    if session.record.refusal is not None:
+        raise ReplayUnsupported(session.record.refusal)
+    try:
+        resolved = _resolve(session.record, t)
+        watch = _Filter(session, resolved, (), remove=False, watch=True, paint=False)
+        session._drawing(
+            quality,
+            lambda drawing: _draw_answer(drawing, resolved, lambda play: None),
+            leave_out=watch,
+            draw_path="cairo",
+        )
+    except (RecordRefused, Unrestorable) as error:
+        raise ReplayUnsupported(str(error)) from error
+    return watch.seen
+
+
 def drawables(
     session: Session, t: Fraction | float, quality: str | None = None
 ) -> Mapping[str, Box]:
@@ -625,7 +697,8 @@ def _map(
 def changed_between(
     session: Session, t0: Fraction | float, t1: Fraction | float
 ) -> ChangedSet:
-    """The drawables that changed between the frames at ``t0`` and ``t1``.
+    """The drawables that changed between the frames at ``t0`` and ``t1``,
+    for a session on any draw path of the ``cpu`` route.
 
     A drawable changed when the record holds another version of it, or of a
     leaf it paints, at one capture than at the other, or when it is drawn
@@ -637,8 +710,8 @@ def changed_between(
     holds fixed-orientation mobjects at.
     """
     quality = session._current_draw_quality()
-    a = _draw(session, exact(t0), quality, watch=True)
-    b = _draw(session, exact(t1), quality, watch=True)
+    a = _watch(session, exact(t0), quality)
+    b = _watch(session, exact(t1), quality)
     changed = set(a.versions).symmetric_difference(b.versions)
     undecided: set[str] = set()
     for name in set(a.versions) & set(b.versions):
@@ -703,6 +776,40 @@ def _same_versions(
     return len(a) == len(b) and all(x is y for x, y in zip(a, b, strict=True))
 
 
+def _render_grid(
+    session: Session,
+) -> tuple[Fraction, tuple[Fraction, ...], tuple[tuple[int, int], ...]]:
+    """The frames a render of the session writes: the frame rate, each
+    frame's instant, and each play's frames as a half-open span of frame
+    numbers (:class:`SessionFrames`).
+    """
+    rates = {
+        play.frame_rate
+        for play in session.record.plays
+        if not play.skipped and play.frame_rate is not None
+    }
+    if len(rates) > 1:
+        raise ReplayUnsupported(
+            "the scene's plays were drawn at different frame rates: "
+            + ", ".join(str(rate) for rate in sorted(rates))
+        )
+    fps: Fraction = rates.pop() if rates else session._render_frame_rate()
+    instants: list[Fraction] = []
+    plays: list[tuple[int, int]] = []
+    for play in session.record.plays:
+        if play.skipped:
+            continue
+        found = frames_in(play.start, play.end, fps)
+        if found:
+            plays.append((len(instants), len(instants) + len(found)))
+            instants.extend(found)
+    if not session.record.plays:
+        final = session.record.final
+        assert final is not None, "the scene has not finished"
+        instants, plays = [final.instant], [(0, 1)]
+    return fps, tuple(instants), tuple(plays)
+
+
 class SessionFrames:
     """A session's frames as a render writes them (``arachne_compare.Frames``):
     each play's frames of the global grid at the frame rate the render draws
@@ -718,32 +825,7 @@ class SessionFrames:
         _check(session)
         self.session = session
         self.quality = quality
-        rates = {
-            play.frame_rate
-            for play in session.record.plays
-            if not play.skipped and play.frame_rate is not None
-        }
-        if len(rates) > 1:
-            raise ReplayUnsupported(
-                "the scene's plays were drawn at different frame rates: "
-                + ", ".join(str(rate) for rate in sorted(rates))
-            )
-        self.fps: Fraction = rates.pop() if rates else session._render_frame_rate()
-        instants: list[Fraction] = []
-        plays: list[tuple[int, int]] = []
-        for play in session.record.plays:
-            if play.skipped:
-                continue
-            found = frames_in(play.start, play.end, self.fps)
-            if found:
-                plays.append((len(instants), len(instants) + len(found)))
-                instants.extend(found)
-        if not session.record.plays:
-            final = session.record.final
-            assert final is not None, "the scene has not finished"
-            instants, plays = [final.instant], [(0, 1)]
-        self.instants: tuple[Fraction, ...] = tuple(instants)
-        self.plays: Sequence[tuple[int, int]] = tuple(plays)
+        self.fps, self.instants, self.plays = _render_grid(session)
 
     def __len__(self) -> int:
         return len(self.instants)
@@ -798,6 +880,421 @@ class ReplayMaps:
         if ids is None:
             ids = list(drawables(session, t, self.quality))
         return object_map(session, t, ids, self.quality)
+
+    def changed(self, i: int, j: int) -> ChangedSet:
+        frames = self.frames["candidate"]
+        return changed_between(
+            self.sessions["candidate"], frames.instant(i), frames.instant(j)
+        )
+
+
+#: Why a frame has no report of its own (:class:`ReportUnavailable`).
+REFUSALS = frozenset(
+    {"partial_capture", "no_report", "multi_camera", "record_refused", "not_core"}
+)
+
+#: The side of the squares of pixels the core's report is read in, one at a
+#: time, each reduced to masks before the next is read.
+_TILE = 64
+
+
+class ReportUnavailable(Exception):
+    """A frame whose pixels and object map cannot come from one draw by the
+    core, and why (``reason``, one of :data:`REFUSALS`):
+
+    - ``partial_capture``: a capture of a camera drawn from its own captures
+      was drawn over an earlier picture, whose leaves its report cannot name
+      (:class:`~arachne.frame_ir.contributors.LiveFrame`);
+    - ``no_report``: the frame was drawn by a painter whose report is not
+      read, such as one made for a single restored frame;
+    - ``multi_camera``: the camera draws into displays of other cameras;
+    - ``record_refused``: the record cannot draw the scene or the instant;
+    - ``not_core``: the session's frames are not drawn by the core; on Cairo
+      their maps come from drawing them again (:class:`ReplayMaps`).
+    """
+
+    def __init__(self, reason: str, detail: str) -> None:
+        assert reason in REFUSALS, reason
+        super().__init__(f"{reason}: {detail}")
+        self.reason = reason
+        self.detail = detail
+
+
+@dataclass(frozen=True)
+class ReportedFrame:
+    """One frame drawn by the core and what that draw reported.
+
+    ``pixels`` is the frame drawn (RGBA, read-only); ``map`` is complete: a
+    footprint for every drawable the frame's stream orders, a pixel in it
+    where a leaf of the drawable is reported shown, and examined and empty
+    where none is (:func:`reported_frame`). ``overlay`` holds the drawables
+    Cairo painted over the core's frame (fixed in the frame, images, fills
+    through a background image). ``delta`` is the last XF delta the draw
+    handed the core, its geometry snapped, and ``seq`` its sequence number
+    in the painter's stream: consecutive from 0 while every frame of the
+    stream is drawn through this call. ``provenance`` says where the answer
+    came from: ``painter`` (``"core"``), ``fresh`` (the frame was drawn by
+    the call, not taken from kept frames), ``instant``, ``live_whole``
+    (whether it was a whole capture of a camera drawn from its own captures)
+    and ``deltas`` (how many deltas the draw handed the core: one, or one per
+    capture of such a camera, of which ``delta`` is the last).
+    """
+
+    pixels: np.ndarray = field(repr=False)
+    map: ObjectMap = field(repr=False)
+    overlay: frozenset[str]
+    delta: Delta = field(repr=False)
+    seq: int
+    provenance: Mapping[str, object]
+
+
+def reported_frame(
+    session: Session,
+    t: Fraction | float,
+    quality: str | None = None,
+    *,
+    parts: bool = False,
+) -> ReportedFrame:
+    """The frame at ``t`` drawn by the core at ``quality``, with its object
+    map from the same draw's report (:class:`ReportedFrame`).
+
+    The frame is drawn by the call, on a drawing it holds while it runs,
+    taking no frame from those the session keeps and keeping none, and the
+    painter that drew it is read before anything else draws; neither the
+    session's kept frames nor what any painter drew last is consulted. A
+    pixel is in a drawable's footprint where a leaf of it is reported shown
+    there; the footprint is ``whole`` when the drawable is shown at every
+    pixel the report places it at and none of those lies on the frame's
+    outermost rows or columns. With ``parts``, each face of a face group
+    is an entry too, named ``"<id>#<part>"``, its ``parent`` the group's id.
+
+    Raises :class:`ReportUnavailable` with its reason where the frame cannot
+    be answered so.
+    """
+    _, found = _reported(session, exact(t), quality, parts)
+    if isinstance(found, ReportUnavailable):
+        raise found
+    return found
+
+
+def _unreportable(session: Session) -> ReportUnavailable | None:
+    """Why no frame of ``session`` can be reported, before anything is
+    drawn; ``None`` when one may be.
+    """
+    from arachne.compose.session import route_of
+
+    if route_of(session).name != "cpu":
+        return ReportUnavailable(
+            "not_core", f"the session draws on the {route_of(session).name} route"
+        )
+    camera = session.scene.renderer.camera
+    if isinstance(camera, MultiCamera):
+        return ReportUnavailable(
+            "multi_camera", "the session's camera draws into displays of other cameras"
+        )
+    path = session.draw_path if session.draw_path is not None else config.draw_path
+    drawn = camera_path(camera, path)
+    if drawn != "core":
+        return ReportUnavailable(
+            "not_core", f"the session draws on {drawn!r}, not on 'core'"
+        )
+    if session.record.refusal is not None:
+        return ReportUnavailable("record_refused", session.record.refusal)
+    return None
+
+
+def _reported(
+    session: Session, t: Fraction, quality: str | None, parts: bool
+) -> tuple[np.ndarray | None, ReportedFrame | ReportUnavailable]:
+    """The frame at ``t`` drawn by the core, and its report or why there is
+    none; the pixels are ``None`` where nothing was drawn.
+    """
+    from arachne.compose.session import refuse_pictures
+
+    refused = _unreportable(session)
+    if refused is not None:
+        return None, refused
+    refuse_pictures(session, session.record)
+    try:
+        found: tuple[np.ndarray | None, ReportedFrame | ReportUnavailable] = (
+            session._drawing(quality, lambda drawing: _draw_reported(drawing, t, parts))
+        )
+    except (RecordRefused, Unrestorable) as error:
+        return None, ReportUnavailable("record_refused", str(error))
+    return found
+
+
+def _no_static(play: PlayRecord) -> None:
+    """No static picture: a painter describes every frame whole."""
+    return None
+
+
+def _draw_reported(
+    drawing: Drawing, t: Fraction, parts: bool
+) -> tuple[np.ndarray | None, ReportedFrame | ReportUnavailable]:
+    """Draw the frame at ``t`` with ``drawing`` and read its painter's
+    report before the drawing ends.
+    """
+    from arachne.frame_ir.core_painter import CorePainter
+    from arachne.frame_ir.live import live_painter
+
+    if drawing.draw_path != "core" or drawing.stack is not None:
+        return None, ReportUnavailable(
+            "not_core", f"the session draws on {drawing.draw_path!r}, not on 'core'"
+        )
+    resolved = _resolve(drawing.record, t)
+    before = CorePainter.drawn_total
+    framed = drawing.painter.frames if drawing.painter is not None else 0
+    # A camera drawn from its own captures draws the play's static picture
+    # first, fresh, and the frame's captures over it.
+    static = drawing.static if drawing.captured else _no_static
+    pixels = np.array(_draw_answer(drawing, resolved, static))
+    pixels.setflags(write=False)
+    painter: object = None
+    if drawing.captured:
+        # Each capture of the scene's camera is one frame of the core, but
+        # in a scene that fell back to the camera's own draw.
+        sent = CorePainter.drawn_total - before
+        live = live_painter(drawing.camera)
+        if sent and live is not None and not fell_back(drawing.camera, "core"):
+            painter = live.painter(drawing.camera)
+    else:
+        # A restored frame is drawn by a painter of its own (``restored``):
+        # the drawing's painter has then drawn nothing.
+        sent = drawing.painter.frames - framed if drawing.painter is not None else 0
+        if sent:
+            painter = drawing.painter
+    if not isinstance(painter, CorePainter) or painter.last is None:
+        return pixels, ReportUnavailable(
+            "no_report",
+            "the frame was not drawn by the core painter whose report is read"
+            " (a painter made for one restored frame, or the camera's own draw)",
+        )
+    if not painter.whole:
+        return pixels, ReportUnavailable(
+            "partial_capture",
+            "the camera's capture was drawn over an earlier picture",
+        )
+    try:
+        found, overlay = _report_map(painter, parts)
+    except LiveFrame as error:
+        return pixels, ReportUnavailable("partial_capture", str(error))
+    delta = painter.last
+    provenance = {
+        "painter": "core",
+        "fresh": True,
+        "instant": t,
+        "live_whole": bool(drawing.captured),
+        "deltas": sent,
+    }
+    return pixels, ReportedFrame(
+        pixels=pixels,
+        map=found,
+        overlay=overlay,
+        delta=delta,
+        seq=delta.seq,
+        provenance=MappingProxyType(provenance),
+    )
+
+
+def _report_map(painter: CorePainter, parts: bool) -> tuple[ObjectMap, frozenset[str]]:
+    """The complete map of the painter's last frame from its report, read in
+    tiles, and the drawables of its overlay.
+    """
+    state = painter.state
+    view = state.view
+    assert view is not None
+    width, height = int(view["pixel_width"]), int(view["pixel_height"])
+    objects = state.objects
+    # Every drawable the stream orders, in paint order, with its source.
+    held: dict[str, str | None] = {}
+    groups: dict[str, list[int]] = {}
+    for _, slot, part in state.order:
+        stable, line = objects[slot]
+        held.setdefault(stable, line or None)
+        if parts and state.records[slot].kind == "face_group":
+            groups.setdefault(stable, []).append(part)
+    overlay = frozenset(
+        objects[slot][0] for _, slot, _ in painter.core.overlay_entries()
+    )
+    shown: dict[str, list[int]] = {}
+    hidden: set[str] = set()
+    edge: set[str] = set()
+    last_x, last_y = width - 1, height - 1
+    for y0 in range(0, height, _TILE):
+        for x0 in range(0, width, _TILE):
+            box = (x0, y0, min(x0 + _TILE, width), min(y0 + _TILE, height))
+            for (x, y), pixel in painter.contributors(box).items():
+                here: set[str] = set()
+                seen_here: set[str] = set()
+                for leaf in pixel.leaves:
+                    owner = leaf.id
+                    if owner is None:
+                        owner = objects.get(leaf.object, (None,))[0]
+                    if owner is None:
+                        continue
+                    held.setdefault(owner, None)
+                    names = [owner]
+                    if owner in groups:
+                        names.append(f"{owner}#{leaf.part}")
+                    here.update(names)
+                    if leaf.shown:
+                        seen_here.update(names)
+                at = y * width + x
+                for shown_name in seen_here:
+                    shown.setdefault(shown_name, []).append(at)
+                hidden |= here - seen_here
+                if x in (0, last_x) or y in (0, last_y):
+                    edge |= here
+    footprints: dict[str, Footprint] = {}
+    entries: list[tuple[str, str | None, str | None]] = []
+    for name, source in held.items():
+        entries.append((name, None, source))
+        entries.extend(
+            (f"{name}#{part}", name, source)
+            for part in sorted(set(groups.get(name, ())))
+        )
+    for name, parent, source in entries:
+        found = shown.get(name)
+        if not found:
+            footprints[name] = Footprint(
+                _NO_BOX,
+                np.zeros((0, 0), dtype=bool),
+                parent=parent,
+                source=source,
+                whole=False,
+            )
+            continue
+        ys, xs = np.divmod(np.asarray(found, dtype=np.int64), width)
+        box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+        mask = np.zeros((box[3] - box[1], box[2] - box[0]), dtype=bool)
+        mask[ys - box[1], xs - box[0]] = True
+        footprints[name] = Footprint(
+            box,
+            mask,
+            parent=parent,
+            source=source,
+            whole=name not in hidden and name not in edge,
+        )
+    return ObjectMap((height, width), footprints, complete=True), overlay
+
+
+class _ReportedFrames:
+    """One side's frames of a :class:`ReportedMaps` (``arachne_compare.
+    Frames``): each frame's pixels from the draw its map comes from.
+    """
+
+    def __init__(self, maps: ReportedMaps, side: str) -> None:
+        self._maps = maps
+        self.side = side
+        self.fps, self.instants, self.plays = _render_grid(maps.sessions[side])
+
+    def __len__(self) -> int:
+        return len(self.instants)
+
+    def instant(self, i: int) -> Fraction:
+        return self.instants[i]
+
+    def frame(self, i: int) -> np.ndarray:
+        pixels, found = self._maps._entry(self.side, i)
+        if pixels is None:
+            assert isinstance(found, ReportUnavailable)
+            raise found
+        return pixels
+
+
+class ReportedMaps:
+    """The object maps of two sessions' frames drawn by the core, each from
+    the core's report of the draw that made the frame: the comparator's map
+    source (``arachne_compare.MapSource``) for a reference and a candidate
+    drawn at ``quality``, frame ``i`` being the ``i``-th frame of each as a
+    render writes them (:class:`SessionFrames`).
+
+    ``frames`` holds each side's frames, whose pixels are those of the
+    :class:`ReportedFrame` its map comes from, so the comparator's frame
+    ``i`` and map ``i`` are one draw. The last :attr:`keep` frames of each
+    session are kept by frame number, and a frame asked again after that is
+    drawn again, in any order. :meth:`boxes` answers ``None``, so each map
+    is asked whole; :meth:`map` answers ``None`` for a frame with no report,
+    whose reason is kept in ``refused`` by side and frame number. Such a
+    frame's pixels are the ones its draw made, where it made any.
+    :meth:`changed` is the candidate's changed set between two frames.
+    ``plays`` and ``fps`` are the candidate's. With ``parts``, faces are
+    entries of the maps (:func:`reported_frame`).
+    """
+
+    #: Frames kept per session.
+    keep = 4
+
+    def __init__(
+        self,
+        reference: Session,
+        candidate: Session,
+        quality: str | None = None,
+        *,
+        parts: bool = False,
+    ) -> None:
+        for session in (reference, candidate):
+            refused = _unreportable(session)
+            if refused is not None:
+                raise refused
+        self.quality = quality
+        self.parts = parts
+        self.sessions = {"reference": reference, "candidate": candidate}
+        self.refused: dict[tuple[str, int], str] = {}
+        shared: OrderedDict[
+            int, tuple[np.ndarray | None, ReportedFrame | ReportUnavailable]
+        ] = OrderedDict()
+        self._kept = {
+            "reference": shared,
+            "candidate": shared if candidate is reference else OrderedDict(),
+        }
+        self.frames = {
+            "reference": _ReportedFrames(self, "reference"),
+            "candidate": _ReportedFrames(self, "candidate"),
+        }
+        self.plays: Sequence[tuple[int, int]] = self.frames["candidate"].plays
+        self.fps: Fraction = self.frames["candidate"].fps
+
+    def _entry(
+        self, side: str, frame: int
+    ) -> tuple[np.ndarray | None, ReportedFrame | ReportUnavailable]:
+        kept = self._kept[side]
+        found = kept.get(frame)
+        if found is None:
+            found = _reported(
+                self.sessions[side],
+                self.frames[side].instant(frame),
+                self.quality,
+                self.parts,
+            )
+            kept[frame] = found
+            while len(kept) > self.keep:
+                kept.popitem(last=False)
+        else:
+            kept.move_to_end(frame)
+        pixels, answer = found
+        if isinstance(answer, ReportUnavailable):
+            self.refused[(side, frame)] = answer.reason
+        return pixels, answer
+
+    def reported(self, side: str, frame: int) -> ReportedFrame:
+        """The side's frame ``frame`` with its report; raises
+        :class:`ReportUnavailable` for a frame with none.
+        """
+        _, found = self._entry(side, frame)
+        if isinstance(found, ReportUnavailable):
+            raise found
+        return found
+
+    def boxes(self, frame: int) -> None:
+        return None
+
+    def map(self, side: str, frame: int, ids: Sequence[str] | None) -> ObjectMap | None:
+        _, found = self._entry(side, frame)
+        if isinstance(found, ReportUnavailable):
+            return None
+        return found.map
 
     def changed(self, i: int, j: int) -> ChangedSet:
         frames = self.frames["candidate"]

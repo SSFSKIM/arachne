@@ -92,7 +92,10 @@ class Footprint:
     was examined and draws nothing. ``grow`` is the declared radius, in pixels, of a
     blur or glow on the object. ``parent`` is set on a part (a face of a surface): a
     part gives edges and is not tested for presence. ``source`` is the object's
-    source line, where the map's producer knows it.
+    source line, where the map's producer knows it. ``whole`` says whether the
+    mask is the object's whole picture: true when nothing hides any of it and it
+    lies inside the frame, false when something hides part of it, the frame
+    clips it or it draws nothing, ``None`` where the producer does not know.
     """
 
     box: Box
