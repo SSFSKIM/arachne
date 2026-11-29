@@ -180,7 +180,7 @@ gates:
     timeout: 30
   - name: gpu-binding
     run: bash gpu/ci/binding.sh gpu/tests/python tests/routing tests/compose tests/media tests/effects
-    env: {UV_PYTHON: "3.12"}
+    env: {UV_PYTHON: "3.12", PYTHONHASHSEED: "0"}
     timeout: 30
   - name: cpu-bytes
     run: bash gpu/ci/cpu_bytes.sh
