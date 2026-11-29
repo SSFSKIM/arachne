@@ -30,8 +30,9 @@ diagnostics, credited in ``NOTICE.md``.
 
 from __future__ import annotations
 
-__all__ = ["Leaf", "Part", "Parts", "PartsCache", "Unit", "build_parts"]
+__all__ = ["Leaf", "Part", "Parts", "PartsCache", "Unit", "build_parts", "source_of"]
 
+import weakref
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from fractions import Fraction
@@ -47,6 +48,7 @@ from arachne.camera.projection import (
     held_still,
     hold_rotation,
     member_place,
+    picture_place,
     point_thickness,
     record_view,
     view_of,
@@ -218,6 +220,19 @@ class Part:
         )
 
 
+@dataclass(frozen=True)
+class Landing:
+    """A leader an annotation declares, as a frame holds it: ``leader`` is
+    its stable id, ``target`` the stable ids of the family of the object
+    its anchor belongs to, and ``outline`` whether the anchor lies on that
+    object's outline rather than inside it.
+    """
+
+    leader: str
+    target: frozenset[str]
+    outline: bool
+
+
 @dataclass(frozen=True, eq=False)
 class Parts:
     """The parts drawn at ``t``, in paint order: ``play`` holds ``t``
@@ -226,7 +241,8 @@ class Parts:
     is the picture's box in home-frame units; ``target`` the resolution
     pixel boxes are given at, ``(width, height)``: the session's.
     ``fixed`` holds the stable ids of what a ThreeDCamera keeps fixed in
-    the frame there (empty under any other camera).
+    the frame there (empty under any other camera). ``landings`` are the
+    leaders the frame's annotations declare (:class:`Landing`).
     """
 
     t: Fraction
@@ -236,6 +252,7 @@ class Parts:
     parts: tuple[Part, ...]
     target: tuple[int, int]
     fixed: frozenset[str] = frozenset()
+    landings: tuple[Landing, ...] = ()
 
     @property
     def frame(self) -> Box:
@@ -444,7 +461,68 @@ def _read(
     fixed = frozenset(
         record.origin(m).id for m in (extras.fixed_in_frame if extras else ())
     )
-    return Parts(t, index, answer, view, tuple(parts), target, fixed)
+    landings = _landings(record, chains)
+    built = Parts(
+        t, index, answer, view, tuple(parts), target, fixed, landings=landings
+    )
+    _SOURCES[built] = (record, capture)
+    return built
+
+
+#: The record and the capture each :class:`Parts` was read from (a forward
+#: run's, when it answered the frame), kept beside it, not in it, so that
+#: parts read alike stay alike.
+_SOURCES: weakref.WeakKeyDictionary[Parts, tuple[Record, Capture]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def source_of(parts: Parts) -> tuple[Record, Capture] | None:
+    """The record and capture ``parts`` were read from; ``None`` for parts
+    :func:`build_parts` did not read.
+    """
+    return _SOURCES.get(parts)
+
+
+def _landings(
+    record: Record, chains: dict[int, tuple[Mobject, tuple[Mobject, ...]]]
+) -> tuple[Landing, ...]:
+    """The leaders the annotations among ``chains`` declare, each read off
+    the annotation and its anchor's object as the frame holds them: none
+    whose anchor's object the frame does not hold, whose members it cannot
+    give as they were.
+    """
+    annotation, attached, inside, box_point = _annotation_types()
+    found: list[Landing] = []
+    for mob, _ in chains.values():
+        if not isinstance(mob, annotation) or mob.leader is None:
+            continue
+        held = mob.attached
+        if not isinstance(held, attached) or held.anchor.attachment is None:
+            continue
+        if id(held.anchor.mobject) not in chains:
+            continue
+        how = held.anchor.attachment
+        within = isinstance(how, inside) or (
+            isinstance(how, box_point) and not any(how.direction)
+        )
+        family = held.anchor.mobject.get_family()
+        found.append(
+            Landing(
+                record.origin(mob.leader).id,
+                frozenset(record.origin(m).id for m in family),
+                not within,
+            )
+        )
+    return tuple(found)
+
+
+@cache
+def _annotation_types() -> tuple[type[Any], type[Any], type[Any], type[Any]]:
+    from arachne.assets.anchor import Inside
+    from arachne.mobject.annotation.attach import Annotation, Attached, BoxPoint
+
+    return Annotation, Attached, Inside, BoxPoint
 
 
 def _viewing_nodes(camera: Any) -> set[int]:
@@ -640,8 +718,9 @@ class _Reader:
         """``mob`` as drawn, held by ``chain`` (outermost first), or
         ``None`` when it draws nothing.
         """
-        kind = draw_kind(mob)
-        assert kind is not None
+        drawn_as = draw_kind(mob)
+        assert drawn_as is not None
+        kind = read_as(mob, drawn_as)
         points = np.asarray(mob.points, dtype=float)
         if not len(points):
             return None
@@ -653,10 +732,13 @@ class _Reader:
             lays = viewing.lays(node, lambda: _lays(mob, kind, points))
         if kind == "points" and lays.stroke <= 0:
             return None
-        if viewing is None or node is None or kind == "image":
-            placed = self._place(mob)
+        # A path whose fill is a picture is placed as its picture's image,
+        # its place kept as a path's is.
+        picture = kind != drawn_as
+        if viewing is None or node is None or drawn_as == "image":
+            placed = self._place(mob, picture)
         else:
-            placed = viewing.placed(node, lambda: self._place(mob))
+            placed = viewing.placed(node, lambda: self._place(mob, picture))
         if placed is None:
             return None
         # Stroke widths as drawn: Cairo's units per width, on the home frame.
@@ -692,11 +774,14 @@ class _Reader:
             depth=placed.depth,
         )
 
-    def _place(self, mob: Mobject) -> Placed | None:
+    def _place(self, mob: Mobject, picture: bool = False) -> Placed | None:
         """Where the camera puts ``mob``, or ``None`` when its draw paints
-        nothing.
+        nothing. A ``picture`` (a path whose fill is a picture) is placed,
+        and is there or not, as the image of its picture is
+        (:func:`~arachne.camera.projection.picture_place`).
         """
-        found = member_place(self.camera, self.view, mob)
+        place = picture_place if picture else member_place
+        found = place(self.camera, self.view, mob)
         if found is None:
             return None
         ink, pixels, depth = found
@@ -838,6 +923,18 @@ class _Reader:
             )
             self._holders[id(mob)] = found
         return found
+
+
+def read_as(mob: Mobject, drawn_as: str) -> str:
+    """How the lint reads ``mob``, which the camera draws as ``drawn_as``
+    (:func:`~arachne.camera.projection.draw_kind`): as drawn, but a path
+    whose fill is a picture (its class's ``fill_is_picture``, as a raster
+    member of a rig has it) is read as an image, as a still is: in no unit,
+    laying its picture over its box, its paint unread.
+    """
+    if drawn_as == "path" and getattr(mob, "fill_is_picture", False):
+        return "image"
+    return drawn_as
 
 
 def _lays(mob: Mobject, kind: str, points: np.ndarray) -> Lays:

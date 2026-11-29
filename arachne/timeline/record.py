@@ -15,6 +15,7 @@ and stores nothing.
 from __future__ import annotations
 
 __all__ = [
+    "DEPENDENCIES",
     "Capture",
     "DepthReference",
     "Identity",
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     from arachne.scene.scene import Scene
 
     from .admission import Admission
+    from .bake import Bakes
     from .bodies import Exit
     from .camera_code import Replaced
     from .draw import CameraExtras
@@ -60,6 +62,13 @@ if TYPE_CHECKING:
     from .recorder import Bridge
     from .state import State
     from .ticking import TickPlan
+
+#: The attribute of a mobject holding its capture dependencies: objects it
+#: draws only through itself (a mask, the content of a window), which need
+#: not be in the scene. Every capture that reaches the mobject records them
+#: too, as it records its submobjects, and walks from them as from any node
+#: (:func:`dependencies`); nothing paints them on their own.
+DEPENDENCIES = "_capture_dependencies"
 
 #: How many decimals :meth:`PlayRecord.sample_keys` compares numbers to: a
 #: callback stepping skips computes the same values along another float path
@@ -131,6 +140,16 @@ class NodeState:
         updaters = own.get("updaters")
         if updaters is not None:
             updaters[:] = self.updaters
+
+
+def dependencies(state: NodeState) -> tuple[Mobject, ...]:
+    """The capture dependencies a mobject holds in ``state``
+    (:data:`DEPENDENCIES`): ``()`` for nearly every mobject.
+    """
+    if DEPENDENCIES not in state.keys:
+        return ()
+    found: tuple[Mobject, ...] = state.get(DEPENDENCIES)
+    return found
 
 
 class _Node:
@@ -435,6 +454,9 @@ class PlayRecord:
     random_state: tuple[Any, Any] | None = field(default=None, repr=False)
     #: The partial movie key its frames are cached under, if any.
     cache_key: str | None = None
+    #: The frame rate its frames are drawn at: its camera's as it began, which
+    #: the renderer reads then; ``None`` for a renderer with no camera rate.
+    frame_rate: Fraction | None = None
     #: Why its frames can't be drawn from the record though they were to be:
     #: a mobject joined while it ran whose drawing runs the scene's code.
     draw_refusal: str | None = None
@@ -708,14 +730,17 @@ def _omitted_fields(mob: Mobject) -> frozenset[str]:
     typesetting's (a hash CE gives it in ``tex_dir`` or ``text_dir``, another
     the shared directory gives it), so the same formula keys apart by the
     lever that typeset it; its points and the string it was typeset from are
-    keyed, and they carry its content.
+    keyed, and they carry its content. A class names more of its own
+    fields that are not content in ``_content_key_omits`` (a media object's
+    asset, which its digest stands for).
     """
     from arachne.mobject.text.tex_mobject import SingleStringMathTex
     from arachne.mobject.text.text_mobject import MarkupText, Text
 
+    declared: frozenset[str] = getattr(type(mob), "_content_key_omits", frozenset())
     if isinstance(mob, (SingleStringMathTex, Text, MarkupText)):
-        return _TYPESET_FILE
-    return frozenset()
+        return _TYPESET_FILE | declared
+    return declared
 
 
 def _value_key(value: Any, decimals: int | None = None) -> bytes:
@@ -757,6 +782,10 @@ class Record:
     #: The assertion bridge's calls, per play (:class:`.recorder.Bridge`),
     #: given by the recorder that makes the record.
     bridge: Bridge
+    #: The record's bakes (:class:`.bake.Bakes`): immutable contents by
+    #: digest, and the occurrences that place them in this execution;
+    #: ``None`` on a record of a scene that made none.
+    bakes: Bakes | None = None
 
     def __init__(
         self,
@@ -929,6 +958,7 @@ class Record:
                 if names is None:
                     names = draw_names(scene.renderer.camera)
                 self._entry_refusal = draw_member_refusal(names, mob, classes)
+            stack.extend(reversed(dependencies(state)))
             stack.extend(reversed(state.submobjects))
         if not drawn:
             return Capture(
@@ -1167,7 +1197,8 @@ class Record:
         self, capture: Capture, roots: Iterable[Mobject]
     ) -> Iterator[tuple[Mobject, NodeState]]:
         """The nodes reachable from ``roots`` at ``capture``, depth first,
-        each once, with their states there.
+        each once, with their states there: through submobjects, and through
+        capture dependencies, each after its holder's family.
         """
         seen: set[int] = set()
         stack = list(roots)
@@ -1181,6 +1212,7 @@ class Record:
             if state is None:
                 continue
             yield mob, state
+            stack.extend(reversed(dependencies(state)))
             stack.extend(reversed(state.submobjects))
 
     def play_at(self, t: Fraction) -> PlayRecord | None:

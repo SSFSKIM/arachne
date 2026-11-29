@@ -34,6 +34,33 @@ def _field(point: np.ndarray) -> np.ndarray:
     return np.array([-point[1], point[0], 0.0])
 
 
+def _raster_part() -> Mobject:
+    from arachne.assets import load_asset
+
+    asset = load_asset("fixture:hinged-flap")
+    part = asset.manifest.parts[0]
+    return RasterPart(
+        part.box,
+        asset_digest=asset.digest,
+        file=part.file,
+        digest=part.digest,
+        asset=asset.name,
+        directory=asset.directory,
+    ).scale(0.02)
+
+
+def _body_readout() -> Mobject:
+    world = World(gravity=DOWN * 9.8)
+    body = world.body(Dot(UP), shape=None, mass=1.0)
+    return world.readout(body, "velocity")
+
+
+def _world() -> World:
+    world = World(gravity=DOWN * 9.8)
+    world.body(Circle(radius=0.25), velocity=RIGHT)
+    return world
+
+
 #: A factory for every mobject class the engine exports, by class name.
 #: The classes taking no argument are made with their defaults; the others
 #: with the smallest arguments that make one.
@@ -46,10 +73,12 @@ MADE_WITH_ARGUMENTS = {
         _field, x_range=[-1, 1, 1], y_range=[-1, 1, 1]
     ),
     "BarChart": lambda: BarChart([1, 2, 3]),
+    "BodyReadout": _body_readout,
     "Brace": lambda: Brace(Square()),
     "BraceBetweenPoints": lambda: BraceBetweenPoints(LEFT, RIGHT),
     "BraceLabel": lambda: BraceLabel(Square(), "a"),
     "BraceText": lambda: BraceText(Square(), "a"),
+    "Callout": lambda: Callout("a"),
     "Code": lambda: Code(code_string="x = 1\n", language="python"),
     "ConvexHull": lambda: ConvexHull(LEFT, RIGHT, UP),
     "ConvexHull3D": lambda: ConvexHull3D(LEFT, RIGHT, UP, OUT),
@@ -64,7 +93,9 @@ MADE_WITH_ARGUMENTS = {
     # A circular layout: a spring layout's is drawn from its own generator.
     "DiGraph": lambda: DiGraph([1, 2], [(1, 2)], layout="circular"),
     "Difference": lambda: Difference(*_two_squares()),
+    "DottedTrail": lambda: DottedTrail(Dot()),
     "Exclusion": lambda: Exclusion(*_two_squares()),
+    "Flow": lambda: Flow(Line(LEFT, RIGHT)),
     "FunctionGraph": lambda: FunctionGraph(np.sin, x_range=[-1, 1]),
     "Graph": lambda: Graph([1, 2, 3], [(1, 2), (2, 3)], layout="circular"),
     "ImageMobject": lambda: ImageMobject(np.zeros((4, 4, 3), dtype=np.uint8)),
@@ -76,6 +107,7 @@ MADE_WITH_ARGUMENTS = {
     "IntegerTable": lambda: IntegerTable([[1, 2]]),
     "Intersection": lambda: Intersection(*_two_squares()),
     "Label": lambda: Label("a"),
+    "LabelPill": lambda: LabelPill("a"),
     "LabeledArrow": lambda: LabeledArrow("a"),
     "LabeledDot": lambda: LabeledDot("a"),
     "LabeledLine": lambda: LabeledLine("a"),
@@ -94,10 +126,14 @@ MADE_WITH_ARGUMENTS = {
         [[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]],
         [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]],
     ),
+    "RasterPart": _raster_part,
     "RegularPolygram": lambda: RegularPolygram(5),
+    "Rig": lambda: Rig("fixture:lidded-box"),
     "RightAngle": lambda: RightAngle(Line(ORIGIN, RIGHT), Line(ORIGIN, UP)),
     "SVGMobject": lambda: SVGMobject(SVG),
     "SingleStringMathTex": lambda: SingleStringMathTex("x"),
+    "Sprite": lambda: Sprite("fixture:stepper"),
+    "Still": lambda: Still("fixture:swatch"),
     "StreamLines": lambda: StreamLines(
         _field, x_range=[-1, 1, 1], y_range=[-1, 1, 1], virtual_time=0.5
     ),
@@ -113,6 +149,9 @@ MADE_WITH_ARGUMENTS = {
     "VMobjectFromSVGPath": lambda: SVGMobject(SVG).family_members_with_points()[0],
     "Variable": lambda: Variable(1.5, "x"),
     "VectorField": lambda: VectorField(_field),
+    "VideoMobject": lambda: VideoMobject("fixture:numbered-clip"),
+    "Window": lambda: Window(Square(), width=1, height=1),
+    "World": _world,
 }
 
 
