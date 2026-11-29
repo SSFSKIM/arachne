@@ -932,6 +932,8 @@ class Drawing:
         #: painters, the live one included, and lets go of them on leaving:
         #: a painter's stream holds what it drew, which can reach the scene.
         self._owner = None if owner_entered() else Owner()
+        #: Whether :attr:`_owner` is entered (within the ``with`` block).
+        self._owning = False
         with self._owner or contextlib.nullcontext():
             self.painter = painter_for(record, painted)
             self.static_painter = painter_for(record, painted, "static")
@@ -967,6 +969,7 @@ class Drawing:
     def __enter__(self) -> Drawing:
         if self._owner is not None:
             self._owner.__enter__()
+            self._owning = True
         return self
 
     def __exit__(
@@ -993,7 +996,9 @@ class Drawing:
                 self._settle_image_reads()
             finally:
                 if self._owner is not None:
-                    self._owner.__exit__(kind, error, traceback)
+                    if self._owning:
+                        self._owning = False
+                        self._owner.__exit__(kind, error, traceback)
                     self._owner.release()
 
     def _settle_image_reads(self) -> None:
