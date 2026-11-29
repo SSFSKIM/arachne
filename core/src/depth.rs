@@ -635,17 +635,6 @@ struct Bucket {
     groups: Cells<[i64; 3], Group>,
 }
 
-impl Bucket {
-    /// Every identity it holds.
-    fn every(&self) -> impl Iterator<Item = usize> + '_ {
-        self.always.iter().copied().chain(
-            self.groups
-                .values()
-                .flat_map(|g| g.by_offset.iter().map(|&(_, i)| i)),
-        )
-    }
-}
-
 /// Identities of one bucket whose planes' unrounded normals share a cell, ordered by their
 /// unrounded offset, with the largest over them of what bounds their corners' reach
 /// ([`Group::reach`]).
@@ -1210,7 +1199,7 @@ impl Registry {
         for o in flat {
             tolerances.clear();
             let candidates = if self.plain {
-                self.near(&index, o)
+                self.near(&ids, o)
             } else {
                 self.candidates(&index, o, &mut tolerances)
             };
@@ -1357,16 +1346,15 @@ impl Registry {
     /// founds identities from records with the least spread first, so twice its spread reaches
     /// across both, and the offset as far as that tilts the plane at its farthest point, with its
     /// tolerance, both ways.
-    fn near(&self, index: &Partition, o: usize) -> Vec<usize> {
-        let mut found = Vec::new();
-        for key in self.near_buckets(o) {
-            if let Some(bucket) = index.buckets.get(&key) {
-                found.extend(bucket.every());
-            }
-        }
-        found.sort_unstable();
-        found.dedup();
-        found
+    ///
+    /// The plain scan ([`Registry::plain`]), which the tests pin the index against: it reads every
+    /// identity's bucket from its plane as it stands, never the partition's storage, so an
+    /// identity the partition lost or held in a stale bucket shows.
+    fn near(&self, ids: &[Identity], o: usize) -> Vec<usize> {
+        let keys: std::collections::HashSet<[i64; 4]> = self.near_buckets(o).into_iter().collect();
+        (0..ids.len())
+            .filter(|&i| keys.contains(&Registry::bucket(&ids[i].plane)))
+            .collect()
     }
 
     /// The buckets [`Registry::near`] reads for flat offer `o`, its own plane's and its turned
@@ -5361,8 +5349,9 @@ mod tests {
     }
 
     /// What a settled registry decided: each record's identities, whether it attached, each
-    /// identity's plane to the bit, and how many records were capped.
-    type Decided = (Vec<[u32; 4]>, Vec<bool>, Vec<[u64; 8]>, usize);
+    /// identity's plane to the bit (its unrounded offset's bound too), and how many records were
+    /// capped.
+    type Decided = (Vec<[u32; 4]>, Vec<bool>, Vec<[u64; 9]>, usize);
 
     fn decided(r: &Registry) -> Decided {
         let planes = r
@@ -5379,6 +5368,7 @@ mod tests {
                     u.normal[1].to_bits(),
                     u.normal[2].to_bits(),
                     u.offset.to_bits(),
+                    u.offset_err.to_bits(),
                 ]
             })
             .collect();
@@ -5541,5 +5531,21 @@ mod tests {
             }
         });
         assert_eq!(r.planes.len(), 2);
+    }
+
+    /// A triangle on z = 0, the plane of an identity at the origin, whose first point lies 2^520
+    /// out: its distance from the origin overflows, so the index's room for it is no number
+    /// (nothing turns, and nothing times infinity is NaN). It joins the identity, as the scan
+    /// finds. Its own plane is the identity's (a fit through its points overflows).
+    #[test]
+    fn the_index_decides_as_the_plain_scan_for_a_record_too_far_to_bound() {
+        let far = libm::ldexp(1.0, 520);
+        let points = [[far, 0.0, 0.0], [far, 1.0, 0.0], [0.0, 0.0, 0.0]];
+        let own = WorldPlane::fit(&TRIANGLE, Planarity::Newell).expect("a plane");
+        let r = pinned(|r| {
+            flat(r, &TRIANGLE);
+            r.offer_flat(own, &points, &NONE, &points);
+        });
+        assert_eq!(r.sets[1], r.sets[0]);
     }
 }
