@@ -157,19 +157,9 @@ def _decode(c: float) -> float:
     return c / 12.92 if c <= 0.04045 else math.pow((c + 0.055) / 1.055, 2.4)
 
 
-def _encode_exact(v: float) -> float:
-    return 12.92 * v if v <= 0.0031308 else 1.055 * math.pow(v, 1 / 2.4) - 0.055
-
-
-_STEPS = 4096
-_TABLE = [_encode_exact(i / _STEPS) for i in range(_STEPS + 1)]
-
-
 def _encode(v: float) -> float:
-    """sRGB's encoding as the core reads it, from a table at 4096 steps."""
-    at = min(max(v, 0.0), 1.0) * _STEPS
-    i = min(int(at), _STEPS - 1)
-    return _TABLE[i] + (_TABLE[i + 1] - _TABLE[i]) * (at - i)
+    v = min(max(v, 0.0), 1.0)
+    return 12.92 * v if v <= 0.0031308 else 1.055 * math.pow(v, 1 / 2.4) - 0.055
 
 
 def _share(point, normal, ambient: float = 0.5, wrap: float = 1.0) -> float:
