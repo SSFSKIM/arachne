@@ -629,7 +629,8 @@ type Held = ([i64; 4], Option<([i64; 3], i64)>);
 
 #[derive(Debug, Default)]
 struct Bucket {
-    /// Identities read whatever offer is tried: their corners decide nothing.
+    /// Identities read whatever offer is tried: their corners decide nothing, or their plane has
+    /// a part that is no finite number.
     always: Vec<usize>,
     /// The others, by the cell of their plane's unrounded normal.
     groups: Cells<[i64; 3], Group>,
@@ -724,7 +725,12 @@ impl Partition {
         let key = Registry::bucket(&id.plane);
         let bucket = self.buckets.entry(key).or_default();
         let u = id.plane.unrounded;
-        let place = match id.bounds.as_ref().and_then(Group::bounds) {
+        // A plane with a part that is no finite number is ordered and bounded by nothing.
+        let finite = u.normal.iter().all(|c| c.is_finite())
+            && u.offset.is_finite()
+            && u.offset_err.is_finite();
+        let bounds = id.bounds.as_ref().and_then(Group::bounds);
+        let place = match bounds.filter(|_| finite) {
             Some((reach, growth, centre)) => {
                 let bits = u.normal.map(|c| (c / NORMAL_CELL).floor() as i64);
                 let group = bucket.groups.entry(bits).or_insert_with(|| Group {
@@ -1414,12 +1420,19 @@ impl Registry {
                     .or_insert_with(|| self.tolerance(offer, n));
                 let at = dot(n, first);
                 let room = group.room(tolerance, offer.widest, radius);
-                found.extend(
-                    group
-                        .by_offset
-                        .range((ordered(at - room), 0)..=(ordered(at + room), usize::MAX))
-                        .map(|&(_, i)| i),
-                );
+                let (low, high) = (at - room, at + room);
+                if low.is_finite() && high.is_finite() {
+                    found.extend(
+                        group
+                            .by_offset
+                            .range((ordered(low), 0)..=(ordered(high), usize::MAX))
+                            .map(|&(_, i)| i),
+                    );
+                } else {
+                    // No range is decided (an infinite or NaN end, as nothing times an overflowed
+                    // distance gives): the whole group, as the scan reads it.
+                    found.extend(group.by_offset.iter().map(|&(_, i)| i));
+                }
             }
         }
         found.sort_unstable();
