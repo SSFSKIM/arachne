@@ -1464,9 +1464,16 @@ class ManimConfig(MutableMapping):
         the reference render each lever's frames are checked against.
 
         It alone also gates what is exact and has nothing to tune, so needs
-        no lever of its own: on, whether each updater takes ``dt`` is read
-        once while the updater is unchanged (:mod:`.updater_kind`), not at
-        every call.
+        no lever of its own. On:
+
+        - whether each updater takes ``dt`` is read once while the updater
+          is unchanged (:mod:`.updater_kind`), not at every call;
+        - a :class:`~.Surface` maps its faces' points as one array, adopted
+          once, each face holding a slice of it; its faces whose paints,
+          colour arrays or sheen directions are equal hold one of each; and
+          while a scene records, its faces' scene line is found once;
+        - a ThreeDCamera observed again holds the set of mobjects fixed in
+          its frame it held last while that set is unchanged.
         """
         return self._d["speed_levers"]
 
