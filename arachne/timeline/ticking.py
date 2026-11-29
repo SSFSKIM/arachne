@@ -46,13 +46,24 @@ updaters no longer run where a tick could leave one out, which then ticks
 everything from that tick on; otherwise the tick steps as it would have: a
 structure change alone makes no tick full. Every plan a play stepped by is
 kept, with the tick it governed from (``PlayRecord.tick_plans``).
+
+With the speed levers on, the structure is read once into a
+:class:`Structure`, which then tells by identity alone whether anything it
+was read from changed (:meth:`Structure.holds`), and the plan is reused
+while nothing did, rather than the structure being read anew at every
+stepping tick. The decisions are the same: a structure that holds has the
+key it was read with. With :data:`CHECKS` on, every reuse is checked
+against a plan made afresh.
 """
 
 from __future__ import annotations
 
 __all__ = [
+    "CHECKS",
     "UNGOVERNED",
+    "Structure",
     "TickPlan",
+    "check_reuse",
     "current_structure",
     "loads_dt",
     "plan_ticks",
@@ -63,9 +74,11 @@ __all__ = [
 import contextlib
 import dis
 import functools
+import os
 import types
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from operator import is_not
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -75,6 +88,15 @@ if TYPE_CHECKING:
 #: The reason family of a play that ticks everything, its updaters not
 #: running where a stepping tick could leave one out.
 UNGOVERNED = "tick.ungoverned"
+
+#: Whether what the speed levers reuse on the stepping route is checked,
+#: at every use, against what the levers-off code computes in its place
+#: (set ``ARACHNE_CHECK_LEVERS=1``): a reused stepping plan against one made
+#: afresh, and the camera's inputs observed at a frame after ticks that
+#: observed none against those the observations of every tick lead to. A
+#: failed check raises ``AssertionError``. A verification mode, not a
+#: production path: it does the work the levers save.
+CHECKS = os.environ.get("ARACHNE_CHECK_LEVERS") == "1"
 
 
 @dataclass(frozen=True)
@@ -143,6 +165,99 @@ def current_structure(scene: Scene, animations: Iterable[Animation]) -> tuple[in
         found.append(len(members))
         pending.extend(reversed(members))
     return tuple(found)
+
+
+class Structure:
+    """The structure (:func:`current_structure`) as it was read, with every
+    list it was read from, to tell whether it changed without reading it
+    again.
+
+    Its :attr:`key` is :func:`current_structure`'s, from the same walk. What
+    counts as a change is what that key is made of: the scene's updaters,
+    the animations' copies (``get_all_mobjects_to_update``), the scene's
+    mobjects, and, for every mobject the walk enters, its updaters and its
+    members, each list compared item by item by identity, so whatever
+    changed one (``add``, ``remove``, ``become``, ``add_updater``,
+    ``remove_updater``, or the scene's code editing a list in place)
+    changes it. Suspension (``suspend_updating``) is no part of it: the key
+    does not hold it, and no plan reads it.
+    """
+
+    __slots__ = ("_copies", "_entries", "_roots", "_scene_updaters", "key")
+
+    def __init__(self, scene: Scene, animations: Iterable[Animation]) -> None:
+        # current_structure's walk, keeping each list it reads.
+        scene_updaters = tuple(scene.updaters)
+        copies = tuple(_copies(animations))
+        roots = tuple(scene.mobjects)
+        found: list[int] = [len(scene_updaters), *map(id, scene_updaters)]
+        pending = list(reversed((*copies, *roots)))
+        found.append(len(pending))
+        entries: list[tuple[Any, tuple[Any, ...], tuple[Any, ...]]] = []
+        while pending:
+            mob = pending.pop()
+            updaters, members = tuple(mob.updaters), tuple(mob.submobjects)
+            found.append(id(mob))
+            found.append(len(updaters))
+            found.extend(map(id, updaters))
+            found.append(len(members))
+            entries.append((mob, updaters, members))
+            pending.extend(reversed(members))
+        #: :func:`current_structure` as it was read.
+        self.key: tuple[int, ...] = tuple(found)
+        self._scene_updaters = scene_updaters
+        self._copies = copies
+        self._roots = roots
+        self._entries = entries
+
+    def holds(self, scene: Scene, animations: Iterable[Animation]) -> bool:
+        """Whether every list the structure was read from holds the same
+        items, in order, by identity: then :func:`current_structure` would
+        read :attr:`key` again (the walk meets the same mobjects, in the
+        same order, and reads the same lists of each). The structure holds
+        every item, so none can be freed and another take its identity:
+        where the levers-off code, which keeps identities only, meets a new
+        item that took a freed one's identity in its place, it reads the
+        structure as unchanged, and this sees the change. Every item of a
+        frame's capture is held by the record anyway, so only an item made
+        and dropped between two frames can differ so.
+        """
+        if not (
+            _same_items(scene.updaters, self._scene_updaters)
+            and _same_items(_copies(animations), self._copies)
+            and _same_items(scene.mobjects, self._roots)
+        ):
+            return False
+        for mob, updaters, members in self._entries:
+            now = mob.submobjects
+            if (now or members) and (
+                len(now) != len(members) or any(map(is_not, now, members))
+            ):
+                return False
+            now = mob.updaters
+            if (now or updaters) and (
+                len(now) != len(updaters) or any(map(is_not, now, updaters))
+            ):
+                return False
+        return True
+
+
+def _same_items(now: Sequence[Any], kept: Sequence[Any]) -> bool:
+    return len(now) == len(kept) and not any(map(is_not, now, kept))
+
+
+def check_reuse(scene: Scene, animations: Sequence[Animation], plan: TickPlan) -> None:
+    """With :data:`CHECKS` on: raise unless ``plan``, which a stepping tick
+    reuses, is the plan made afresh now, as the levers-off code compares
+    it: the same structure and the same reason to tick everything, if any.
+    """
+    fresh = plan_ticks(scene, list(animations))
+    if fresh.structure != plan.structure or fresh.unbounded != plan.unbounded:
+        raise AssertionError(
+            "a reused stepping plan is not the plan made afresh: "
+            f"{plan.unbounded!r} against {fresh.unbounded!r}, structures"
+            f" {'equal' if fresh.structure == plan.structure else 'unequal'}"
+        )
 
 
 # Which updaters integrate
@@ -280,7 +395,9 @@ def _copies(animations: Iterable[Animation]) -> list[Any]:
     return found
 
 
-def plan_ticks(scene: Scene, animations: list[Animation]) -> TickPlan:
+def plan_ticks(
+    scene: Scene, animations: list[Animation], structure: tuple[int, ...] | None = None
+) -> TickPlan:
     """The stepping plan of the ticked play ``scene`` is about to evaluate
     (its animations begun).
 
@@ -291,7 +408,8 @@ def plan_ticks(scene: Scene, animations: list[Animation]) -> TickPlan:
     everything when its updaters do not run through :meth:`.Mobject.update`
     and the body of :meth:`.Scene.update_self`, where nothing could leave one
     out. The scene's own frame hooks never run at a stepping tick
-    (:mod:`.hooks`), so they leave the plan as it is.
+    (:mod:`.hooks`), so they leave the plan as it is. ``structure`` is
+    :func:`current_structure` as just read, when it was.
     """
     from .admission import _update_replaced
 
@@ -305,4 +423,6 @@ def plan_ticks(scene: Scene, animations: list[Animation]) -> TickPlan:
         return unbounded(
             "the camera draws other cameras, whose inputs it does not weigh"
         )
-    return TickPlan(structure=current_structure(scene, animations))
+    if structure is None:
+        structure = current_structure(scene, animations)
+    return TickPlan(structure=structure)

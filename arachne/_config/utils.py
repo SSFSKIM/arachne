@@ -1473,7 +1473,14 @@ class ManimConfig(MutableMapping):
           a slice of it; its faces whose paints are equal hold one paint;
           and while a scene records, its faces' scene line is found once;
         - a ThreeDCamera observed again holds the set of mobjects fixed in
-          its frame it held last while that set is unchanged.
+          its frame it held last while that set is unchanged;
+        - a ticked play reuses its stepping plan while every list the
+          plan's structure was read from holds the same items, rather than
+          reading the structure anew at every stepping tick
+          (:class:`~.ticking.Structure`);
+        - a tick of a ticked play that the record does not keep observes
+          the camera's inputs only when observing them calls the scene's
+          code (a centre function, a display's camera).
         """
         return self._d["speed_levers"]
 

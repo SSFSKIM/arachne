@@ -187,6 +187,23 @@ class CameraExtras:
             return previous
         return cls(values, fixed, centers, background, displays, sub_cameras, bindings)
 
+    @staticmethod
+    def calls_code(camera: Any) -> bool:
+        """Whether :meth:`observe` may call code of the scene's on
+        ``camera``: a ThreeDCamera's centre functions of its
+        fixed-orientation mobjects, or, on a camera that keeps a list of
+        displays (a MultiCamera, even with none), its displays' cameras' own
+        observations. Every other input it reads is an attribute's value.
+        """
+        from arachne.camera.camera import Camera
+        from arachne.camera.three_d_camera import ThreeDCamera
+
+        if not isinstance(camera, Camera):
+            return False
+        if isinstance(camera, ThreeDCamera) and camera.fixed_orientation_mobjects:
+            return True
+        return vars(camera).get("image_mobjects_from_cameras") is not None
+
     def bound(self) -> tuple[Any, ...]:
         """The camera's own mobjects, and its displays' cameras', by
         identity: what a rebinding changes.

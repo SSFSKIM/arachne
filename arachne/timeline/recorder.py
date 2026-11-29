@@ -29,7 +29,7 @@ import numpy as np
 from arachne._config import config, logger
 from arachne.camera.projection import configured_home
 
-from . import rebuilds
+from . import rebuilds, ticking
 from .admission import (
     PlayIdentity,
     admit,
@@ -59,7 +59,9 @@ from .source import (
     scene_location,
 )
 from .ticking import (
+    Structure,
     TickPlan,
+    check_reuse,
     current_structure,
     plan_ticks,
 )
@@ -272,6 +274,14 @@ class PlayRun:
         self.end = play.requested_end
         self.live = live
         self._extras: CameraExtras | None = None
+        #: With :data:`.ticking.CHECKS` on, the camera's inputs as observing
+        #: them at every tick since the last observation leads to, while a
+        #: tick no frame reads observed none (:meth:`sample`).
+        self._every_tick: CameraExtras | None = None
+        #: With the speed levers on, the structure the play's current plan
+        #: was last found to be made for, with that plan
+        #: (:meth:`stepping_plan`).
+        self._structure: tuple[TickPlan, Structure] | None = None
         #: Whether the play plans its ticks once evaluated at its start.
         self.plans = False
         #: The play's last frame-read instant, once it has one.
@@ -321,12 +331,29 @@ class PlayRun:
 
         The camera's executable inputs are evaluated at every instant, kept
         or not, so a stateful one is called as often whatever the record keeps.
+        With the speed levers on, an instant the record does not keep
+        observes the camera only when that calls the scene's code
+        (:meth:`.CameraExtras.calls_code`): otherwise the observation would
+        be read by nothing but the next one, which reads the camera anew
+        and only shares with it what is unchanged.
         """
         recorder = self.recorder
-        self._extras = CameraExtras.observe(self.scene.renderer.camera, self._extras)
+        kept = keep or recorder.keeps(instant, until)
+        camera = self.scene.renderer.camera
+        if kept or not config.speed_levers or CameraExtras.calls_code(camera):
+            every_tick = self._every_tick
+            self._extras = CameraExtras.observe(camera, self._extras)
+            if every_tick is not None:
+                self._every_tick = None
+                _check_observed(camera, every_tick, self._extras)
+        elif ticking.CHECKS:
+            # What the levers-off code would hold here, for the next
+            # observation to be checked against.
+            previous = self._extras if self._every_tick is None else self._every_tick
+            self._every_tick = CameraExtras.observe(camera, previous)
         if self.live is not None:
             self.live.pending(instant, until)
-        if not (keep or recorder.keeps(instant, until)):
+        if not kept:
             return
         play = self.play
         capture = recorder.capture("sample", instant, play, self._extras, until)
@@ -386,6 +413,8 @@ class PlayRun:
         plan = play.tick_plan
         if plan is None or not plan.steps_only:
             return None
+        if config.speed_levers:
+            return self._reused_plan(plan, tick)
         structure = current_structure(self.scene, play._animations)
         if structure != plan.structure:
             plan = plan_ticks(self.scene, list(play._animations))
@@ -393,6 +422,30 @@ class PlayRun:
                 self._unbounded(plan.unbounded, tick)
                 return None
             self._set_plan(plan, tick)
+        return plan if plan.steps_only and self.recorder.stepping else None
+
+    def _reused_plan(self, plan: TickPlan, tick: Fraction) -> TickPlan | None:
+        """:meth:`stepping_plan` with the speed levers on: the structure is
+        read anew only when the one the plan was last found to be made for
+        no longer holds (:meth:`.Structure.holds`). Reading it then, the
+        play plans again exactly where :meth:`stepping_plan` does, from
+        the key just read.
+        """
+        scene, animations = self.scene, self.play._animations
+        held = self._structure
+        if held is not None and held[0] is plan and held[1].holds(scene, animations):
+            if ticking.CHECKS:
+                check_reuse(scene, animations, plan)
+            return plan if self.recorder.stepping else None
+        structure = Structure(scene, animations)
+        if structure.key != plan.structure:
+            plan = plan_ticks(scene, list(animations), structure.key)
+            if plan.unbounded is not None:
+                self._unbounded(plan.unbounded, tick)
+                return None
+            self._set_plan(plan, tick)
+        assert self.play.tick_plan is not None
+        self._structure = (self.play.tick_plan, structure)
         return plan if plan.steps_only and self.recorder.stepping else None
 
     def _set_plan(self, plan: TickPlan, first: Fraction) -> None:
@@ -456,6 +509,29 @@ class PlayRun:
             play.admission = replace(
                 play.admission, reasons=(*play.admission.reasons, reason)
             )
+
+
+def _check_observed(
+    camera: Any, every_tick: CameraExtras, observed: CameraExtras | None
+) -> None:
+    """With :data:`.ticking.CHECKS` on: raise unless ``observed``, the
+    camera's inputs observed after ticks that observed none, are what
+    observing them at every tick leads to (``every_tick`` the last of
+    those observations). Unchecked when observing calls the scene's code
+    (it ran once already).
+    """
+    if CameraExtras.calls_code(camera):
+        return
+    expected = CameraExtras.observe(camera, every_tick)
+    if expected is None or observed is None:
+        same = expected is observed
+    else:
+        same = expected.same(observed)
+    if not same:
+        raise AssertionError(
+            "the camera's inputs observed after ticks no frame reads are not"
+            " those observing them at every tick leads to"
+        )
 
 
 class Recorder:
