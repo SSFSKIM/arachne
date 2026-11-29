@@ -25,10 +25,13 @@ __all__ = [
     "adopt",
     "count_work",
     "freeze",
+    "is_shared",
+    "mark_shared",
 ]
 
 import copy
 import hashlib
+import weakref
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, NoReturn, TypeVar, cast
 
@@ -340,6 +343,26 @@ def adopt(array: np.ndarray, kind: type[_Kind]) -> _Kind:
             break
         owner = owner.base
     return cast(_Kind, array.view(kind))
+
+
+#: The arrays equal-value sharing gave more than one holder, by identity:
+#: the values one object stands for where each holder had its own.
+_SHARED: weakref.WeakValueDictionary[int, FrozenArray] = weakref.WeakValueDictionary()
+
+
+def mark_shared(array: FrozenArray) -> None:
+    """Record that ``array`` stands for equal values that were distinct
+    objects, one per holder (:func:`is_shared`).
+    """
+    _SHARED[id(array)] = array
+
+
+def is_shared(value: object) -> bool:
+    """Whether ``value`` is an array :func:`mark_shared` marked: one that
+    must be read by content wherever it is met, as each holder's own
+    distinct array was.
+    """
+    return _SHARED.get(id(value)) is value
 
 
 def _immutable(value: np.ndarray) -> bool:
