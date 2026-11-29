@@ -12,6 +12,7 @@ import gc
 import struct
 from collections import Counter
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -27,6 +28,7 @@ from arachne import (
     Arrow3D,
     Cone,
     Cylinder,
+    Dot,
     Dot3D,
     Line3D,
     Rotate,
@@ -35,6 +37,7 @@ from arachne import (
     Surface,
     ThreeDScene,
     Torus,
+    UpdateFromAlphaFunc,
     VMobject,
     tempconfig,
 )
@@ -500,3 +503,55 @@ def test_the_segment_cache_keys_a_surface_play_the_same_with_the_levers_on_and_o
     paints were, and each face's points are still an array of its own.
     """
     assert _segment_key(True) == _segment_key(False)
+
+
+def _sampling_key(levers: bool, last: int) -> str:
+    """The segment key of a play whose updater closes over three faces' fill
+    arrays: the first two faces' and face ``last``'s.
+    """
+    with tempconfig({"speed_levers": levers}):
+        surface = Surface(_wave, resolution=(4, 3))
+        faces = surface.family_members_with_points()
+        samples = [faces[0].fill_rgbas, faces[1].fill_rgbas, faces[last].fill_rgbas]
+
+        def tint(mob, alpha):
+            mob.set_fill(samples[int(alpha * 2.999)][0, :3])
+
+        return get_hash_from_play_call(
+            surface,
+            ThreeDCamera(),
+            [UpdateFromAlphaFunc(Dot(), tint)],
+            [surface],
+            backend="cairo",
+            encoder_fingerprint="test",
+            renderer_state=None,
+        )
+
+
+def test_shared_colour_arrays_a_play_closes_over_key_it_by_content():
+    """On a checkerboard, face 2's fill equals face 0's and face 3's face
+    1's. With the levers on each pair is one array; the key must still tell
+    the two sample lists apart, as it does with the levers off.
+    """
+    assert _sampling_key(True, 2) != _sampling_key(True, 3)
+    assert _sampling_key(True, 2) == _sampling_key(False, 2)
+    assert _sampling_key(True, 3) == _sampling_key(False, 3)
+
+
+def _scene_keys(scene_class: type, levers: bool) -> list[str]:
+    keys: list[str] = []
+
+    def recorded(*args, **kwargs):
+        key = get_hash_from_play_call(*args, **kwargs)
+        keys.append(key)
+        return key
+
+    with patch("arachne.renderer.cairo_renderer.get_hash_from_play_call", recorded):
+        render(scene_class, 5, disable_caching=False, speed_levers=levers)
+    return keys
+
+
+def test_every_segment_key_of_the_surface_scene_is_the_same_with_the_levers_on_and_off():
+    on, off = _scene_keys(Surfaces, True), _scene_keys(Surfaces, False)
+    assert len(on) == 3  # two plays and a wait
+    assert on == off
