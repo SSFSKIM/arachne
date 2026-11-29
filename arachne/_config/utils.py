@@ -1468,10 +1468,10 @@ class ManimConfig(MutableMapping):
 
         - whether each updater takes ``dt`` is read once while the updater
           is unchanged (:mod:`.updater_kind`), not at every call;
-        - a :class:`~.Surface` maps its faces' points as one array, adopted
-          once, each face holding a slice of it; its faces whose paints,
-          colour arrays or sheen directions are equal hold one of each; and
-          while a scene records, its faces' scene line is found once;
+        - a :class:`~.Surface` pulls its faces' handles in and pushes them
+          out on their points as one array, adopted once, each face holding
+          a slice of it; its faces whose paints are equal hold one paint;
+          and while a scene records, its faces' scene line is found once;
         - a ThreeDCamera observed again holds the set of mobjects fixed in
           its frame it held last while that set is unchanged.
         """
