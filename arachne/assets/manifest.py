@@ -25,6 +25,18 @@ none); ``media.frames`` the frame files in order, each with its frame
 digest (:func:`arachne.mobject.media.frames.frame_digest`). A still has
 one frame.
 
+The kind ``model``, from version :data:`MODEL_VERSION`, is a 3D model in
+one file of glTF 2.0's binary form (:mod:`.gltf`), described by the member
+``model`` (:class:`ModelSpec`): its ``file``; its ``scale``, scene units to
+the file's metre (the file's units and axes are glTF's own, mapped to the
+scene's by one fixed rule, :data:`.gltf.SCENE_AXES`); its ``parts``, each a
+``name`` a producer says and the index of the ``node`` of the file it is
+(the node's own name in the file is never the interface); and its
+``anchors``, each a ``name``, a ``part`` and a point ``at`` in that part's
+own coordinates (its node's, in the file's units). Its ``size`` is its box
+in scene units (:class:`Box`): ``width`` along the scene's x, ``height``
+along its z (up) and ``depth`` along its y. A model has no canvas.
+
 In the kind ``parts``, two members each change what is drawn, so a manifest
 carrying one lists its feature name in ``requires``, and a manifest that
 carries the member without the name is refused (a reader that knows
@@ -61,6 +73,8 @@ __all__ = [
     "MAJOR",
     "MANIFEST",
     "MEDIA_KINDS",
+    "MODEL_KIND",
+    "MODEL_VERSION",
     "NAME",
     "PROVENANCE",
     "RIGID_DRIVERS",
@@ -68,6 +82,7 @@ __all__ = [
     "UNIT",
     "AnchorKey",
     "AnchorSpec",
+    "Box",
     "DrawingSpec",
     "DriverSpec",
     "Extent",
@@ -76,6 +91,9 @@ __all__ = [
     "Lattice",
     "Manifest",
     "Media",
+    "ModelAnchorSpec",
+    "ModelPartSpec",
+    "ModelSpec",
     "ParameterSpec",
     "PartSpec",
     "Size",
@@ -109,8 +127,13 @@ MANIFEST = "manifest.json"
 MAJOR = 1
 #: The kinds of media asset this reader reads: frames of pixels.
 MEDIA_KINDS = ("still", "clip", "sprite")
+#: The kind of a 3D model asset: one binary glTF file (:mod:`.gltf`).
+MODEL_KIND = "model"
+#: The manifest version that brought the kind ``model``, which the engine's
+#: own model fixtures write.
+MODEL_VERSION = "1.2"
 #: The kinds of asset this reader reads.
-KINDS = ("parts", *MEDIA_KINDS)
+KINDS = ("parts", *MEDIA_KINDS, MODEL_KIND)
 #: The feature names a manifest may require that this reader knows, from
 #: 1.1: raster members and depths in the kind ``parts``.
 FEATURES: frozenset[str] = frozenset({"raster", "depth"})
@@ -153,6 +176,15 @@ class Extent:
 
 
 @dataclass(frozen=True)
+class Box(Extent):
+    """A model's natural box in scene units: ``width`` along the scene's
+    x, ``height`` along its z (up), and ``depth`` along its y.
+    """
+
+    depth: float
+
+
+@dataclass(frozen=True)
 class Size(Extent):
     """Where the canvas of an asset of the kind ``parts`` sits in a scene:
     ``scene_units_per_unit`` scene units to a canvas unit, the canvas point
@@ -186,6 +218,44 @@ class Media:
     alpha: bool
     rate: Fraction | None
     frames: tuple[FrameSpec, ...]
+
+
+@dataclass(frozen=True)
+class ModelPartSpec:
+    """A part of a model: the ``name`` a producer says, and the index of
+    the ``node`` of the file it is.
+    """
+
+    name: str
+    node: int
+
+
+@dataclass(frozen=True)
+class ModelAnchorSpec:
+    """A named point of a model's part: ``at``, in the part's own
+    coordinates (its node's, in the file's units).
+    """
+
+    name: str
+    part: str
+    at: tuple[float, float, float]
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    """The member ``model`` of an asset of the kind ``model``: its
+    ``file``, its ``scale`` (scene units to the file's metre), its
+    ``parts`` and its ``anchors``.
+    """
+
+    file: str
+    scale: float
+    parts: tuple[ModelPartSpec, ...]
+    anchors: tuple[ModelAnchorSpec, ...]
+
+    def part(self, name: str) -> ModelPartSpec | None:
+        """The part ``name``, or ``None``."""
+        return next((p for p in self.parts if p.name == name), None)
 
 
 @dataclass(frozen=True)
@@ -355,6 +425,8 @@ class Manifest:
     document: Mapping[str, Any]
     #: The frames of a media kind; ``None`` for the kind ``parts``.
     media: Media | None = None
+    #: The member ``model`` of the kind ``model``; ``None`` for any other.
+    model: ModelSpec | None = None
 
     @property
     def size(self) -> Size:
@@ -366,6 +438,7 @@ class Manifest:
                 f"the asset {self.name} is a {self.kind}, which has no canvas: a"
                 " rig is made of an asset of the kind parts, and a still, a clip"
                 " or a sprite is shown by a Still, a VideoMobject or a Sprite"
+                + ("; a model is not a rig" if self.kind == MODEL_KIND else "")
             )
         return self.extent
 
@@ -375,6 +448,8 @@ class Manifest:
         """
         if self.media is not None:
             return tuple(dict.fromkeys(frame.file for frame in self.media.frames))
+        if self.model is not None:
+            return (self.model.file,)
         named: list[str] = [part.file for part in self.parts]
         named += [d.file for slot in self.slots for d in slot.drawings]
         named += [
@@ -667,6 +742,7 @@ class _Reader:
         name = self.name(self.member(top, "name", ""), "name")
         number = self.integer(self.member(top, "version", ""), "version", 0)
         media: Media | None = None
+        model: ModelSpec | None = None
         parts: tuple[PartSpec, ...] = ()
         slots: tuple[SlotSpec, ...] = ()
         parameters: tuple[ParameterSpec, ...] = ()
@@ -675,6 +751,9 @@ class _Reader:
         if kind in MEDIA_KINDS:
             extent = self.media_size(self.member(top, "size", ""))
             media = self.media(self.member(top, "media", ""), kind)
+        elif kind == MODEL_KIND:
+            extent = self.box(self.member(top, "size", ""))
+            model = self.model(self.member(top, "model", ""))
         else:
             extent = self.size(self.member(top, "size", ""))
             parts = tuple(
@@ -722,6 +801,7 @@ class _Reader:
             provenance=frozen(provenance),
             document=frozen(top),
             media=media,
+            model=model,
         )
 
     def size(self, value: Any) -> Size:
@@ -744,6 +824,73 @@ class _Reader:
         if number < 0:
             self.invalid(member, "it must be 0 or more")
         return number
+
+    # Models
+
+    def box(self, value: Any) -> Box:
+        """A model's ``size``: its width, height and depth, each 0 or more
+        and not all 0, and no canvas.
+        """
+        size = self.object(value, "size")
+        for canvas in ("scene_units_per_unit", "origin"):
+            if canvas in size:
+                self.invalid(
+                    f"size.{canvas}",
+                    "a model has no canvas: its size is its width, height and depth"
+                    " alone",
+                )
+        found = Box(
+            width=self.extent(self.member(size, "width", "size"), "size.width"),
+            height=self.extent(self.member(size, "height", "size"), "size.height"),
+            depth=self.extent(self.member(size, "depth", "size"), "size.depth"),
+        )
+        if found.width == found.height == found.depth == 0:
+            self.invalid("size", "width, height and depth are all 0")
+        return found
+
+    def model(self, value: Any) -> ModelSpec:
+        """The member ``model`` of an asset of the kind ``model``."""
+        entry = self.object(value, "model")
+        file = self.text(self.member(entry, "file", "model"), "model.file")
+        scale = self.positive(self.member(entry, "scale", "model"), "model.scale")
+        parts: list[ModelPartSpec] = []
+        for i, item in enumerate(
+            self.array(self.member(entry, "parts", "model"), "model.parts", empty=False)
+        ):
+            at = f"model.parts[{i}]"
+            part = self.object(item, at)
+            parts.append(
+                ModelPartSpec(
+                    name=self.name(self.member(part, "name", at), f"{at}.name"),
+                    node=self.integer(self.member(part, "node", at), f"{at}.node", 0),
+                )
+            )
+        self.unique(parts, "model.parts")
+        nodes = [part.node for part in parts]
+        for i, node in enumerate(nodes):
+            if node in nodes[:i]:
+                self.invalid(
+                    f"model.parts[{i}].node",
+                    f"the node {node} is named by another part",
+                )
+        names = {part.name for part in parts}
+        anchors: list[ModelAnchorSpec] = []
+        for i, item in enumerate(self.array(entry.get("anchors", []), "model.anchors")):
+            at = f"model.anchors[{i}]"
+            anchor = self.object(item, at)
+            name = self.name(self.member(anchor, "name", at), f"{at}.name")
+            part_name = self.text(self.member(anchor, "part", at), f"{at}.part")
+            if part_name not in names:
+                self.invalid(f"{at}.part", f"there is no part {part_name!r}")
+            point = self.member(anchor, "at", at)
+            if not isinstance(point, list) or len(point) != 3:
+                self.invalid(f"{at}.at", "it must be a point, three numbers")
+            x, y, z = (self.number(c, f"{at}.at") for c in point)
+            anchors.append(ModelAnchorSpec(name=name, part=part_name, at=(x, y, z)))
+        self.unique(anchors, "model.anchors")
+        return ModelSpec(
+            file=file, scale=scale, parts=tuple(parts), anchors=tuple(anchors)
+        )
 
     # Media
 

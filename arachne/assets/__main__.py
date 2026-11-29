@@ -1,5 +1,6 @@
 """``python -m arachne.assets admit <directory> [--write]``: admit an asset
-by its geometry, or a media asset by its frames (:mod:`.admission`).
+by its geometry, a media asset by its frames, or a model by its file
+(:mod:`.admission`).
 
 It prints, one per line: ``asset: <name> <version> (<kind>) <digest>``;
 ``PASS <check>`` or ``FAIL <check>: <what is wrong>`` for each check, by
@@ -15,8 +16,8 @@ import sys
 from collections.abc import Sequence
 
 from ..lint.raised import RaisedFinding
-from .admission import admit, write_checks
-from .reader import read_asset
+from .admission import _check, write_checks
+from .reader import _read_for_admission
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -25,7 +26,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(
         prog="python -m arachne.assets",
-        description="Admit an asset by its geometry, or a media asset by its frames.",
+        description=(
+            "Admit an asset by its geometry, a media asset by its frames, or a"
+            " model by its file."
+        ),
         epilog=(
             "Admission draws the asset at its default pose, at the lowest, middle"
             " and highest value of each parameter, and with each drawing of each"
@@ -34,7 +38,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             " alone. A still, a clip or a sprite is admitted by its frames: each"
             " must decode exactly, twice, to the digest its manifest lists, and"
             " have the manifest's size, and no pixel less than opaque where the"
-            " manifest says the asset has no alpha. The module's documentation"
+            " manifest says the asset has no alpha. A model is admitted by its"
+            " file: it must be a binary glTF the engine reads, every named part"
+            " must have triangles under it, and every anchor must lie on its"
+            " part. The module's documentation"
             " (python -m pydoc arachne.assets.admission) lists what the asset"
             " reader refuses and the two forms it passes that are drawn otherwise"
             " than SVG draws them."
@@ -50,11 +57,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     arguments = parser.parse_args(argv)
     try:
-        asset = read_asset(arguments.directory)
+        asset = _read_for_admission(arguments.directory)
     except RaisedFinding as finding:
         print(str(finding), file=sys.stderr)
         return 2
-    report = admit(asset)
+    report = _check(asset)
     for line in report.lines():
         print(line)
     if arguments.write:

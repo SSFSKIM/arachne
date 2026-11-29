@@ -6,7 +6,9 @@ admitted on its own and has the committed one's files, manifest (but its
 admission record) and frame digests; its files' bytes, and so its
 admission's digest, move with the PNG encoder's compression library, and are
 not compared. So it is with a rig of stills: each member's frame digest is
-the manifest's, and is its file's.
+the manifest's, and is its file's. The model fixtures are generated and
+never committed (a model's file is binary): each is built twice to the same
+bytes, at the digest its generator states.
 """
 
 from __future__ import annotations
@@ -18,6 +20,8 @@ from pathlib import Path
 import pytest
 
 from arachne.assets import admit
+from arachne.assets.fixtures import models
+from arachne.assets.manifest import digest
 from arachne.assets.reader import FIXTURES, read_asset
 from arachne.mobject.media.frames import decode, frame_digest
 
@@ -37,7 +41,9 @@ _NUMBER = re.compile(
 
 def _files(root: Path) -> list[str]:
     return sorted(
-        p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()
+        p.relative_to(root).as_posix()
+        for p in root.rglob("*")
+        if p.is_file() and "__pycache__" not in p.parts
     )
 
 
@@ -64,7 +70,9 @@ def _drawn_as_committed(drawn: Path, committed: Path) -> None:
 
 def test_the_pack_is_what_its_sequence_draws(tmp_path):
     draw_fixture_pack.draw(tmp_path)
-    assert sorted(p.name for p in FIXTURES.iterdir() if p.is_dir()) == sorted(
+    assert sorted(
+        p.name for p in FIXTURES.iterdir() if (p / "manifest.json").is_file()
+    ) == sorted(
         draw_fixture_pack.NAMES + draw_fixture_pack.MEDIA + draw_fixture_pack.RASTER
     )
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(draw_fixture_pack.NAMES)
@@ -153,6 +161,18 @@ def test_the_planted_defects_are_what_their_sequence_draws(tmp_path):
         draw_fixture_pack.DEFECTS
     )
     _drawn_as_committed(tmp_path, DEFECTS)
+
+
+@pytest.mark.parametrize("name", models.NAMES)
+def test_a_model_fixture_is_built_twice_to_the_same_bytes_at_its_digest(name):
+    files = models.build(name)
+    assert models.build(name) == files
+    document = json.loads(files["manifest.json"])
+    named = document["model"]["file"]
+    assert digest(document, {named: files[named]}) == models.DIGESTS[name]
+    assert document["checks"]["digest"] == models.DIGESTS[name]
+    # None of them is in the committed pack.
+    assert not (FIXTURES / name).exists()
 
 
 @pytest.mark.parametrize("root", [FIXTURES, DEFECTS, MEDIA_DEFECTS])
