@@ -1,5 +1,5 @@
 //! XF 1.5's source section, read by the oracle itself from `XF.md`'s binary form (the shared XF
-//! reader decodes everything before it and skips it as a newer minor's).
+//! reader is handed everything before it alone: it reads the section too, from XF 1.5 on).
 //!
 //! A file is split into its deltas here, each read as its own item: the file is refused only for
 //! its magic or its major, and a delta that does not read is refused alone (contract §11). Each
@@ -185,14 +185,26 @@ pub fn read_delta(bytes: &[u8]) -> WireDelta {
         s.u64().unwrap_or(u64::MAX)
     };
     let read = (|| {
-        let d = decode_delta(bytes).map_err(|e| ordinary(&e))?;
         if version.1 < 5 {
+            let d = decode_delta(bytes).map_err(|e| ordinary(&e))?;
             return Ok((d, None));
         }
-        let at = order_end(bytes).map_err(|e| Unread::Ordinary {
-            error: "Truncated".into(),
-            detail: e,
-        })?;
+        // The shared reader is given the fields up to the order alone, so that the section is
+        // read and checked here only. Where their framing does not hold, its refusal is the
+        // delta's.
+        let at = match order_end(bytes) {
+            Ok(at) => at,
+            Err(e) => {
+                return Err(match decode_delta(bytes) {
+                    Err(refused) => ordinary(&refused),
+                    Ok(_) => Unread::Ordinary {
+                        error: "Truncated".into(),
+                        detail: e,
+                    },
+                });
+            }
+        };
+        let d = decode_delta(&bytes[..at]).map_err(|e| ordinary(&e))?;
         let section = read_section(&bytes[at..], &d)?;
         Ok((d, Some(section)))
     })();
