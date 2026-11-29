@@ -1,6 +1,6 @@
 """The light the core draws a 3D scene in, as ``core_light`` and the soft
 light's parameters name it: from a config file's ``[CLI]`` section or set at
-run time, the soft light by default, CE's selectable, a value the core does
+run time, CE's by default, the soft light selectable, a value the core does
 not take refused.
 """
 
@@ -14,6 +14,10 @@ from arachne._config.utils import ManimConfig, make_config_parser
 from arachne.camera.three_d_camera import ThreeDCamera
 from arachne.frame_ir.canonical import RATIO_GRID
 from arachne.frame_ir.core_painter import CorePainter, light_model
+from arachne.mobject.three_d.three_d_utils import (
+    get_3d_vmob_end_corner_index,
+    get_3d_vmob_unit_normal,
+)
 
 arachne_core = pytest.importorskip("arachne_core")
 
@@ -30,19 +34,21 @@ def test_a_config_files_cli_section_names_the_light_and_its_parameters(tmp_path)
     assert (named.core_light_ambient, named.core_light_wrap) == (0.5, 0.25)
 
 
-def test_the_default_is_the_soft_light_at_the_cores_own_parameters():
+def test_the_default_is_ces_light_and_the_soft_light_takes_the_cores_own_parameters():
     default = ManimConfig().digest_parser(make_config_parser())
-    assert default.core_light == "soft"
+    assert default.core_light == "ce"
     assert (default.core_light_ambient, default.core_light_wrap) == (None, None)
+    with tempconfig({"core_light": default.core_light}):
+        assert light_model() is None
     with tempconfig({"core_light": "soft"}):
         assert light_model() == (1, arachne_core.SOFT_DIFFUSE)
 
 
 def test_a_parameter_set_at_run_time_is_the_light_the_core_is_handed():
     ambient, wrap = arachne_core.SOFT_DIFFUSE
-    with tempconfig({"core_light_ambient": 0.6}):
+    with tempconfig({"core_light": "soft", "core_light_ambient": 0.6}):
         assert light_model() == (1, (0.6, wrap))
-    with tempconfig({"core_light_wrap": "0"}):
+    with tempconfig({"core_light": "soft", "core_light_wrap": "0"}):
         assert light_model() == (1, (ambient, 0.0))
     with tempconfig({"core_light": "ce", "core_light_ambient": 0.6}):
         assert light_model() is None
@@ -78,7 +84,7 @@ def _face_group(delta):
 
 
 def test_a_surface_in_the_soft_light_carries_its_corners_smooth_normals():
-    sent, _ = _painted()
+    sent, _ = _painted(core_light="soft")
     assert sent.view["light_model"] == (1, arachne_core.SOFT_DIFFUSE)
     fields = _face_group(sent)
     assert "normals" not in fields
@@ -97,8 +103,8 @@ def test_a_surface_in_ces_light_is_handed_ces_normals_and_no_light_model():
 
 
 def test_a_higher_ambient_share_lightens_the_side_away_from_the_light():
-    _, dim = _painted(core_light_ambient=0.1)
-    _, bright = _painted(core_light_ambient=0.9)
+    _, dim = _painted(core_light="soft", core_light_ambient=0.1)
+    _, bright = _painted(core_light="soft", core_light_ambient=0.9)
     lit = dim[..., 3] > 0
     assert lit.sum() > 1000
     assert bright[lit, 0].astype(int).sum() > dim[lit, 0].astype(int).sum()
@@ -106,7 +112,40 @@ def test_a_higher_ambient_share_lightens_the_side_away_from_the_light():
 
 def test_an_ambient_share_outside_its_range_is_refused_by_the_core():
     with pytest.raises(arachne_core.XfError, match=r"ambient share in 0\.\.=1"):
-        _painted(core_light_ambient=1.5)
+        _painted(core_light="soft", core_light_ambient=1.5)
+
+
+def test_a_shaded_glyph_carries_ces_normals_in_the_field_it_always_had():
+    """A shaded glyph drawn on the core in CE's light carries, at both lit
+    corners, the normal CE lights it by there. A glyph of one contour (L)
+    closes with a cubic of no length, so its first corner's chord three back
+    is exactly zero: CE's normal there is the other chord turned toward +Z,
+    ``OUT`` for a label in the xy-plane, and the writer carries it, not the
+    zero vector. A glyph of several contours (B) has no such corner. Both
+    deltas are written at one XF version: the normal rides in ``normals``.
+    """
+    versions = []
+    for letter in "LB":
+        glyph = Text(letter, font_size=160).set_shade_in_3d(True)[0]
+        with tempconfig({**SMALL, "core_light": "ce"}):
+            camera = ThreeDCamera()
+            camera.set_phi(60 * DEGREES)
+            camera.set_theta(-60 * DEGREES)
+            painter = CorePainter()
+            painter.paint(camera, [("moving", [glyph])], roots=[glyph])
+        sent = painter.last
+        (record,) = [r for _, r in sent.set if r.kind == "path"]
+        corners = (0, get_3d_vmob_end_corner_index(glyph))
+        want = [get_3d_vmob_unit_normal(glyph, i) for i in corners]
+        np.testing.assert_allclose(
+            record.fields["normals"], want, rtol=0, atol=RATIO_GRID
+        )
+        if letter == "L":
+            points = glyph.points
+            assert (points[-4] == points[0]).all(), "the closing cubic's corner"
+            np.testing.assert_array_equal(record.fields["normals"][0], (0, 0, 1))
+        versions.append(bytes(sent.to_core().to_bytes())[:4])
+    assert versions[0] == versions[1], versions
 
 
 def _interior(frame: np.ndarray, margin: int = 2) -> np.ndarray:
