@@ -45,10 +45,12 @@ gates:
     timeout: 45
   # Every frame drawn from the record traced (tests/helpers/draw_reads.py): a read of what the
   # record does not hold for that frame fails the test that drew it. The graphical units run on
-  # both draw paths here too (tests/frame_ir/test_units.py inherits the variable).
+  # both draw paths here too (tests/frame_ir/test_units.py inherits the variable). What the speed
+  # levers reuse on the stepping route is checked at every use (ARACHNE_CHECK_LEVERS,
+  # arachne/timeline/ticking.py's CHECKS).
   - name: draw-reads
     run: uv run python -m pytest --ignore=tests/test_docs_examples
-    env: {UV_PYTHON: "3.14", PYTHONHASHSEED: "0", ARACHNE_DRAW_READS: "1"}
+    env: {UV_PYTHON: "3.14", PYTHONHASHSEED: "0", ARACHNE_DRAW_READS: "1", ARACHNE_CHECK_LEVERS: "1"}
     timeout: 60
   # Traced as draw-reads is (its workers inherit the variable), in its own lane: the
   # examples' frames are still compared with their control data, which tracing does not
