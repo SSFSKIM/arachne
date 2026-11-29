@@ -47,9 +47,11 @@ __all__ = [
     "MOST_PARTS",
     "Instancing",
     "expand",
+    "gating",
 ]
 
-from collections.abc import Mapping, Sequence
+import contextlib
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -69,6 +71,50 @@ FEWEST_FACTORED_GROUPS = 8
 #: Where the slots of instances records start: above every slot a stream
 #: gives a leaf.
 SLOT_BASE = 1 << 31
+
+#: The tallies :func:`gating` holds open, innermost last.
+_GATING: list[dict[str, int]] = []
+
+
+@contextlib.contextmanager
+def gating() -> Iterator[dict[str, int]]:
+    """Within: how the batchings of this process met the gate
+    (:meth:`Instancing._may_batch`), in the dictionary yielded. ``open`` and
+    ``closed`` count batchings by the gate; ``view_only`` the frames that
+    moved the view alone (a moving camera's, a batching unchanged), and
+    ``view_only_open`` those of them held or not by every leaf's joins (the
+    gate open); ``path_joins`` the leaves projected to decide their
+    joins; ``open_leaves`` and ``open_leaves_most`` the leaves, summed and at
+    most, of the frames that read the gate open (a batching or a view-only
+    frame). Scopes nest as :func:`.extract.batching`'s do. Nothing it counts
+    changes what is batched.
+    """
+    found = {
+        "open": 0,
+        "closed": 0,
+        "view_only": 0,
+        "view_only_open": 0,
+        "path_joins": 0,
+        "open_leaves": 0,
+        "open_leaves_most": 0,
+    }
+    _GATING.append(found)
+    try:
+        yield found
+    finally:
+        del _GATING[next(i for i, t in enumerate(_GATING) if t is found)]
+
+
+def _count_gating(name: str, by: int = 1) -> None:
+    for tally in _GATING:
+        tally[name] += by
+
+
+def _count_open_leaves(leaves: int) -> None:
+    for tally in _GATING:
+        tally["open_leaves"] += leaves
+        tally["open_leaves_most"] = max(tally["open_leaves_most"], leaves)
+
 
 #: The record fields a leaf may carry and still batch: a plain path's (CE's
 #: own), unshaded, not facing the camera, without a term.
@@ -226,6 +272,11 @@ class Instancing:
         #: The slots of the leaves the last batching left as they are for
         #: their joins.
         self._joined: set[int] = set()
+        #: Whether a run may form in the stream the last batching read
+        #: (:meth:`_may_batch`).
+        self._gate = False
+        #: The leaves it read, where it found the gate open.
+        self._gate_leaves = 0
         #: Each run's record, by its members' records, period and grid.
         self._runs: dict[
             tuple[tuple[int, ...], int, float], tuple[tuple[Record, ...], Record]
@@ -269,7 +320,13 @@ class Instancing:
             and grid == self._grid
         )
         if held and delta.view is not None:
-            # A view moves the join decisions of the leaves it strokes.
+            _count_gating("view_only")
+        if held and delta.view is not None and self._gate:
+            # A view moves the join decisions of the leaves it strokes. With
+            # the gate closed no run forms whatever they are, and the batching
+            # done again is the one held (:meth:`_may_batch`).
+            _count_gating("view_only_open")
+            _count_open_leaves(self._gate_leaves)
             held = self._joined == {
                 slot
                 for _, slot, part in self._in.order
@@ -280,7 +337,10 @@ class Instancing:
         if held:
             return delta if self._mirrors else found
         self._grid = grid
-        records, order = self._batched(grid)
+        # A held frame changes no record, shape or order: the gate it reads
+        # is the last batching's.
+        self._gate = self._may_batch()
+        records, order = self._batched(grid, self._gate)
         batched = any(record.kind == "instances" for record in records.values())
         if not batched and self._mirrors:
             # Nothing batches, and the core holds the stream as made: it is
@@ -390,14 +450,18 @@ class Instancing:
         if held is not None and held[0] is record and held[1] is view:
             return held[2]
         points = self._in.shapes[record.fields["shape"]].data
+        if view is not None:
+            _count_gating("path_joins")
         needs = view is not None and path_joins(record.fields, points, view) is not None
         self._joins[id(record)] = (record, view, needs)
         return needs
 
     def _batched(
-        self, grid: float
+        self, grid: float, gate: bool
     ) -> tuple[dict[int, Record], list[tuple[str, int, int]]]:
-        """The records and order the core is sent for the stream as made."""
+        """The records and order the core is sent for the stream as made;
+        ``gate`` whether a run may form in it (:meth:`_may_batch`).
+        """
         state = self._in
         entries = state.order
         leaves: list[_Leaf | None] = []
@@ -418,10 +482,13 @@ class Instancing:
             state.records[slot].fields.get("facing_group") for _, slot, _ in entries
         )
         joined: set[int] = set()
+        _count_gating("open" if gate else "closed")
+        if gate:
+            _count_open_leaves(self._gate_leaves)
         for _, slot, part in entries:
             record = state.records[slot]
             leaf = self._reading(record) if part == 0 else None
-            if leaf is not None and self._needs_joins(record):
+            if leaf is not None and gate and self._needs_joins(record):
                 joined.add(slot)
                 leaf = None
             if slot in named:
@@ -521,6 +588,70 @@ class Instancing:
         self._factored = {k: v for k, v in self._factored.items() if k in keys}
         self._joins = {k: v for k, v in self._joins.items() if k in live}
         return records, order
+
+    def _may_batch(self) -> bool:
+        """Whether a run may form in the stream held, whatever its leaves'
+        joins and whichever canonical keys may prototype: the gate. Closed,
+        a batching decides no leaf's joins.
+
+        Each leaf is read at its most permissive signature: its canonical
+        shape's key wherever its shape factors, its own elsewhere (two leaves
+        of one signature as the batching finds it, with any leaf left out for
+        its joins and any key barred from prototyping, are of one here). The
+        gate opens where, for some period up to :data:`MOST_PARTS`, a whole
+        group repeats with each place's leaf of one shape (a run of two
+        groups or more that is not factored), or a stretch repeats over
+        :data:`FEWEST_FACTORED_GROUPS` whole groups (a factored run's
+        fewest).
+
+        Closed, no run forms, whatever the joins: every record is sent as it
+        is, in the order held, so the batching is the one deciding every
+        leaf's joins makes. And a frame held is held alike: the gate reads
+        the stream alone, so it stays closed until a delta changes the stream,
+        which is batched again; a batching done again over the stream held
+        while closed sends its records as they are, which the core holds.
+        """
+        state = self._in
+        named = {
+            entry[1]
+            for record in state.records.values()
+            if record.fields.get("sub_frame") is not None
+            for entry in record.fields["sub_frame"][2]
+        }
+        labelled = any(
+            state.records[slot].fields.get("facing_group") for _, slot, _ in state.order
+        )
+        names: list[Any] = []
+        shapes: list[bytes | None] = []
+        for layer, slot, part in state.order:
+            leaf = (
+                self._reading(state.records[slot])
+                if part == 0 and slot not in named
+                else None
+            )
+            if leaf is None:
+                names.append(None)
+                shapes.append(None)
+                continue
+            factoring = self._factoring(leaf.shape)
+            prototype = leaf.shape if factoring is None else factoring[1]
+            names.append(
+                (layer, prototype, leaf.block, leaf.source if labelled else None)
+            )
+            shapes.append(leaf.shape)
+        n = len(names)
+        for period in range(1, MOST_PARTS + 1):
+            repeats = exact = 0
+            for k in range(n - period):
+                if names[k] is not None and names[k] == names[k + period]:
+                    repeats += 1
+                    exact = exact + 1 if shapes[k] == shapes[k + period] else 0
+                else:
+                    repeats = exact = 0
+                if exact >= period or repeats >= (FEWEST_FACTORED_GROUPS - 1) * period:
+                    self._gate_leaves = sum(name is not None for name in names)
+                    return True
+        return False
 
     def _run_record(
         self,
