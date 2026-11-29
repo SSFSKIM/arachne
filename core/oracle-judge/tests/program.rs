@@ -1,7 +1,8 @@
 //! The judging program as run: a frame whose digest is wrong is `unfaithful`; a stream of a newer
-//! XF minor than the oracle knows is `truth_unable` from that frame on; the command line writes
-//! every asked frame's files and refuses a seq it lacks; and its pictures are PNG files any reader
-//! takes.
+//! XF minor than the oracle knows is `truth_unable` from that frame on, the core's refusal to draw
+//! it notwithstanding; the command line writes every asked frame's files and refuses a seq it
+//! lacks; its digests are SHA-256 as another implementation computes them; and its pictures are
+//! PNG files any reader takes.
 
 #[path = "../../oracle/tests/common/scratch.rs"]
 mod scratch;
@@ -92,6 +93,77 @@ fn a_wrong_digest_is_unfaithful_and_a_newer_stream_is_truth_unable_from_that_fra
 }
 
 #[test]
+fn a_newer_wire_delta_the_core_cannot_draw_is_truth_unable_from_that_frame_on() {
+    use arachne_core::xf::wire;
+    let first = two_sheets();
+    // The red sheet set again by a delta of a newer minor, carrying a feature bit no reader
+    // knows: the core reads past what it does not know, and refuses to draw the record.
+    let mut newer = Delta::new(Time { num: 1, den: 15 }, 1);
+    newer.version = (KNOWN_XF.0, KNOWN_XF.1 + 1);
+    let mut record = first.set[0].clone();
+    record.features |= 1u64 << 40;
+    newer.set = vec![record];
+    let after = Delta::new(Time { num: 2, den: 15 }, 2);
+    // On the wire: the newer delta's bytes, then the source section minor 5 added (no class
+    // names, no rows); the file at the newer minor.
+    let mut newer_bytes = wire::encode_delta(&newer);
+    newer_bytes.extend([0u8; 8]);
+    let items = [
+        wire::encode_delta(&first),
+        newer_bytes,
+        wire::encode_delta(&after),
+    ];
+    let mut file = b"ARXF".to_vec();
+    file.extend(newer.version.0.to_le_bytes());
+    file.extend(newer.version.1.to_le_bytes());
+    file.extend((items.len() as u32).to_le_bytes());
+    for item in &items {
+        file.extend((item.len() as u32).to_le_bytes());
+        file.extend(item);
+    }
+    let (_, wire) = arachne_oracle::source::read_file_bytes(&file).unwrap();
+    let mut core = Stream::new();
+    for w in &wire[..2] {
+        core.apply(&w.read.as_ref().unwrap().0).unwrap();
+    }
+    assert!(core.render_under_overlay(64, 36, 1).is_err());
+    let asked: Asked = wire.iter().map(|w| (w.seq, None)).collect();
+    let mut got = Vec::new();
+    judge_stream(&wire, &asked, &Thresholds::default(), |f| {
+        got.push((f.seq, f.outcome));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(got.len(), 3);
+    assert_eq!(reasons(&got[0].1).0, "judged");
+    for (seq, o) in &got[1..] {
+        let (status, why) = reasons(o);
+        assert_eq!(status, "truth_unable", "seq {seq}: {why:?}");
+        assert!(why.iter().any(|w| w == "xf_newer"), "seq {seq}: {why:?}");
+    }
+}
+
+#[test]
+fn the_digest_is_sha256_as_another_implementation_computes_it() {
+    // Python's hashlib on the same bytes: two short messages, and a frame-sized buffer.
+    assert_eq!(
+        sha256::hex(b""),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert_eq!(
+        sha256::hex(b"abc"),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    let buffer: Vec<u8> = (0..480u32 * 270 * 4)
+        .map(|i| ((i * 31) + (i >> 8)) as u8)
+        .collect();
+    assert_eq!(
+        sha256::hex(&buffer),
+        "9f97f817085bebf2ffbed5a870931ce331cd45d5bd88ec5c24c630a358d9a4fa"
+    );
+}
+
+#[test]
 fn a_seq_the_stream_does_not_hold_is_refused_before_any_frame() {
     let wire = vec![WireDelta::of(two_sheets())];
     let err = judge_stream(
@@ -112,6 +184,21 @@ fn the_command_line_writes_every_asked_frame_s_files() {
     std::fs::write(&xf, arachne_core::xf::wire::encode_file(&deltas)).unwrap();
     let frames = dir.path().join("frames.json");
     let sha = digests(&deltas).remove(0);
+    // The digest the program checks frames against, as Python's hashlib computes it from the
+    // frame's bytes.
+    let mut core = Stream::new();
+    core.apply(&deltas[0]).unwrap();
+    let raw = dir.path().join("frame.rgba");
+    std::fs::write(&raw, core.render_under_overlay(64, 36, 1).unwrap().rgba).unwrap();
+    let hashed = Command::new("python3")
+        .args([
+            "-c",
+            "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())",
+        ])
+        .arg(&raw)
+        .output()
+        .expect("python3 hashes the frame");
+    assert_eq!(String::from_utf8_lossy(&hashed.stdout).trim(), sha);
     let listed = Json::Arr(vec![
         Json::obj([
             ("seq", Json::int(0)),
@@ -172,8 +259,10 @@ fn the_command_line_writes_every_asked_frame_s_files() {
     ] {
         assert!(frame.get(key).is_some(), "frame.json lacks {key}");
     }
-    assert!(frame.get("footprints").unwrap().get("probe-2").is_some());
-    for name in ["members.png", "classes.png", "aid.png"] {
+    let blue = frame.get("footprints").unwrap().get("probe-2").unwrap();
+    assert_eq!(blue.get("presence"), Some(&Json::Null));
+    assert!(frame.get("excess").unwrap().get("untested").is_some());
+    for name in ["members.png", "classes.png", "decisive.png", "aid.png"] {
         assert!(out.join("0").join(name).is_file(), "{name}");
     }
     // A seq neither the stream nor frames.json holds: a usage error, exit 2.

@@ -84,6 +84,7 @@ pub struct Counts {
     /// The core's depth reads tested against the oracle's band, and those above it.
     pub excess_reads: u64,
     pub excess_over: u64,
+    pub excess_untested: u64,
 }
 
 impl Counts {
@@ -130,6 +131,7 @@ pub struct Footprint {
     /// `must` and not `shown`, and `shown` and not `may`: presence the report gets wrong.
     pub missing: Option<Area>,
     pub extra: Option<Area>,
+    pub presence: Option<&'static str>,
     /// Where it was made (the stream's object table), if said.
     pub source: Option<String>,
 }
@@ -177,6 +179,7 @@ pub struct Reading {
     /// Row by row: 0 nothing drawn, 1 every sample decisive and agreeing, 2 some sample tied,
     /// 3 some sample unable or open, 4 some sample mismatched (the highest that applies).
     pub classes: Vec<u8>,
+    pub decisive: Vec<u8>,
 }
 
 /// The name an object is mapped by: its stable id in the stream's object table.
@@ -752,6 +755,7 @@ pub fn read_frame(
                 may: area(ma.iter(), width),
                 missing: area(mu.difference(sh), width),
                 extra: area(sh.difference(ma), width),
+                presence: None,
                 source,
             };
             (name, fp)
@@ -768,6 +772,7 @@ pub fn read_frame(
         by_object,
         members: member_bytes,
         classes,
+        decisive: vec![0; (width * height) as usize],
     }
 }
 

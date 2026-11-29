@@ -39,7 +39,13 @@ fn every_probe_frame_judges_with_no_mismatch_and_no_excess() {
         for f in frames.as_arr().unwrap() {
             let seq = f.get("seq").and_then(Json::as_u64).unwrap();
             let at = dir.path().join(name).join(seq.to_string());
-            for file in ["frame.json", "members.png", "classes.png", "aid.png"] {
+            for file in [
+                "frame.json",
+                "members.png",
+                "classes.png",
+                "decisive.png",
+                "aid.png",
+            ] {
                 assert!(at.join(file).is_file(), "{name} {seq}: {file}");
             }
         }
