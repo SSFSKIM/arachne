@@ -87,8 +87,11 @@ def test_a_3d_example_lit_by_ce_is_handed_and_draws_what_it_did(
     if batched:
         # Runs of like leaves reached the core as instances records, which the
         # revision recorded had not: the frames are still its own, and the
-        # stream as made, handed on unbatched, is still the stream it was.
-        entry["deltas"] = run(instancing=False)[0]["deltas"]
+        # stream as made, handed on unbatched, is still the stream it was and
+        # draws them too.
+        unbatched = run(instancing=False)[0]
+        assert unbatched["pixels"] == entry["pixels"]
+        entry["deltas"] = unbatched["deltas"]
     recorded = json.loads(DIGESTS.read_text())[example.name]
     if recorded["deltas"] is None:
         entry["deltas"] = None
