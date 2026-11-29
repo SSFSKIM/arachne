@@ -677,7 +677,7 @@ class ManimConfig(MutableMapping):
             setattr(self, key, parser["CLI"].getboolean(key, fallback=False))
         self.static_layer = parser["CLI"].getboolean("static_layer", fallback=True)
         self.draw_path = parser["CLI"].get("draw_path", fallback="cairo")
-        self.core_light = parser["CLI"].get("core_light", fallback="soft")
+        self.core_light = parser["CLI"].get("core_light", fallback="ce")
         self.core_light_ambient = parser["CLI"].get("core_light_ambient", fallback="")
         self.core_light_wrap = parser["CLI"].get("core_light_wrap", fallback="")
 
@@ -1411,11 +1411,11 @@ class ManimConfig(MutableMapping):
     @property
     def core_light(self) -> str:
         """The light the core draws a 3D scene's shaded surfaces and paths in
-        (``draw_path`` ``core``): ``soft``, the default, soft diffuse light in
-        linear light, smooth across a surface and flat across a solid's faces;
-        or ``ce``, CE's own per-face model, a diagnostic that draws the core's
-        frames as they were before the soft light, not a look the core
-        promises. Cairo draws CE's light whatever this is.
+        (``draw_path`` ``core``): ``ce``, the default, CE's own per-face
+        model, the light CE draws and Cairo draws whatever this is; or
+        ``soft``, soft diffuse light in linear light, smooth across a surface
+        and flat across a solid's faces, its parameters
+        ``core_light_ambient`` and ``core_light_wrap``.
         """
         return self._d["core_light"]
 

@@ -2,7 +2,7 @@
 
 ``core/tests/composite.rs`` holds the contract with synthetic producers. Here
 it is read from scenes made with the engine's API and drawn as a render
-draws them (``draw_path=core``, the soft light at its default parameters):
+draws them (``draw_path=core``, in the soft light at its default parameters):
 each pixel is held to the arithmetic the contract states, worked out here
 from the scene's colours, light and geometry, not to a golden frame.
 
@@ -142,6 +142,7 @@ def _frame(*parts: str) -> np.ndarray:
             _twin(*parts),
             FPS,
             draw_path="core",
+            core_light="soft",
             pixel_width=WIDTH,
             pixel_height=HEIGHT,
         )
