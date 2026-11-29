@@ -4,9 +4,12 @@ camera did not change, and are not when any one input did.
 
 from __future__ import annotations
 
+import gc
+import weakref
+
 import numpy as np
 
-from arachne import Dot, Square, VGroup
+from arachne import Dot, Square, VGroup, tempconfig
 from arachne.camera.camera import Camera
 from arachne.camera.three_d_camera import ThreeDCamera
 from arachne.timeline.draw import CameraExtras
@@ -74,3 +77,45 @@ def test_a_supplied_background_is_the_same_only_as_itself():
     before = _observed(camera)
     camera.set_background(np.zeros_like(camera.background))
     assert not before.same(_observed(camera))
+
+
+def test_with_the_levers_on_an_unchanged_fixed_in_frame_set_is_one_value():
+    camera = ThreeDCamera()
+    camera.add_fixed_in_frame_mobjects(VGroup(Square(), Dot()))
+    for levers in (True, False):
+        with tempconfig({"speed_levers": levers}):
+            first, again = _observed(camera), _observed(camera)
+        assert first.fixed_in_frame == again.fixed_in_frame
+        assert first.fixed_in_frame == frozenset(camera.fixed_in_frame_mobjects)
+        assert (first.fixed_in_frame is again.fixed_in_frame) is levers
+
+
+def test_a_changed_fixed_in_frame_set_is_observed_anew_with_the_levers_on():
+    camera = ThreeDCamera()
+    other = ThreeDCamera()
+    held, added = Square(), Dot()
+    camera.add_fixed_in_frame_mobjects(held)
+    other.add_fixed_in_frame_mobjects(held)
+    with tempconfig({"speed_levers": True}):
+        before = _observed(camera)
+        assert _observed(other).fixed_in_frame == before.fixed_in_frame
+        camera.add_fixed_in_frame_mobjects(added)
+        after = _observed(camera)
+        assert after.fixed_in_frame == frozenset({held, added})
+        assert before.fixed_in_frame == frozenset({held})
+        camera.remove_fixed_in_frame_mobjects(added)
+        assert _observed(camera).fixed_in_frame == before.fixed_in_frame
+        assert not after.same(_observed(camera))
+
+
+def test_a_fixed_in_frame_set_lives_only_as_long_as_what_observed_it():
+    camera = ThreeDCamera()
+    camera.add_fixed_in_frame_mobjects(Square())
+    with tempconfig({"speed_levers": True}):
+        extras = _observed(camera)
+    kept = weakref.ref(extras.fixed_in_frame)
+    owner = weakref.ref(camera)
+    del extras, camera
+    gc.collect()
+    assert kept() is None
+    assert owner() is None
