@@ -89,6 +89,7 @@ __all__ = [
     "frame_grid",
     "input_grid",
     "path_joins",
+    "projects_joins",
     "relative",
     "shades",
     "snap",
@@ -837,16 +838,14 @@ class Canonical:
         return path_joins(fields, points, view)
 
 
-def path_joins(
-    fields: Mapping[str, Any], points: np.ndarray, view: Mapping[str, Any]
-) -> tuple[int, ...] | None:
-    """The miter joins of a path record of ``fields`` drawing ``points`` (its
-    shape's, or what a reveal or a blend made of it), as Cairo decides them
-    through ``view`` (:func:`.joins.joins`), where a drawer handed them
-    snapped could decide otherwise; ``None`` elsewhere.
+def projects_joins(fields: Mapping[str, Any], view: Mapping[str, Any]) -> bool:
+    """Whether :func:`path_joins` projects a path record of ``fields``
+    through ``view`` to decide its joins: one stroked, with miter joins,
+    neither placed nor kept facing the camera, and of world space where a 3D
+    camera places its points.
     """
     if fields.get("joint", "auto") not in ("auto", "miter"):
-        return None
+        return False
     # Stroked at either end of a paint blend.
     if not any(
         block.get(paint) is not None and block.get(width)
@@ -856,19 +855,35 @@ def path_joins(
             ("background_stroke", "background_stroke_width"),
         )
     ):
-        return None
+        return False
     # A placed path, or one the camera keeps facing it, is placed by the
     # drawer otherwise than here: not decided.
     place = fields.get("place")
     if fields.get("fixed_orientation_centre") is not None or (
         place is not None and not np.array_equal(place, _IDENTITY)
     ):
+        return False
+    # The camera places a world-space path's points before Cairo strokes
+    # them; a path in any other space is not decided here.
+    return not (
+        fields.get("pre_projected") is None
+        and view.get("camera") == "three_d"
+        and fields.get("space", "world") != "world"
+    )
+
+
+def path_joins(
+    fields: Mapping[str, Any], points: np.ndarray, view: Mapping[str, Any]
+) -> tuple[int, ...] | None:
+    """The miter joins of a path record of ``fields`` drawing ``points`` (its
+    shape's, or what a reveal or a blend made of it), as Cairo decides them
+    through ``view`` (:func:`.joins.joins`), where a drawer handed them
+    snapped could decide otherwise; ``None`` elsewhere, and where it projects
+    nothing to decide (:func:`projects_joins`).
+    """
+    if not projects_joins(fields, view):
         return None
     if fields.get("pre_projected") is None and view.get("camera") == "three_d":
-        # The camera places a world-space path's points before Cairo
-        # strokes them; a path in any other space is not decided here.
-        if fields.get("space", "world") != "world":
-            return None
         points = _placed(view, points)
     return cairo_joins(points, view)
 
