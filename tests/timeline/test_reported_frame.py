@@ -1,0 +1,271 @@
+"""A frame drawn by the core with the core's own report of that draw: the
+object map is read from which leaves the core composited at each pixel, a
+frame's pixels and its map always come from one draw, what cannot be
+answered so is refused by name, and the comparator finds a missing object
+from the maps. The changed set is the record's on every draw path.
+
+Frames here are mostly 480 x 270 over CE's 8-unit frame height: 33.75 pixels
+a unit, the origin at the corner shared by pixels (239, 134) and (240, 135).
+"""
+
+from __future__ import annotations
+
+from fractions import Fraction
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+pytest.importorskip("arachne_compare")
+pytest.importorskip("arachne_core")
+
+from arachne_compare import compare
+
+from arachne.timeline import footprint
+
+from ..frame_ir import camera_scenes
+from . import footprint_scenes, reported_scenes
+
+SCENES = Path(reported_scenes.__file__)
+FOOTPRINT_SCENES = Path(footprint_scenes.__file__)
+CAMERA_SCENES = Path(camera_scenes.__file__)
+
+#: Large enough for a cluster to need 26 pixels (0.02% of the frame).
+FRAME = {"pixel_width": 480, "pixel_height": 270, "frame_rate": 15}
+CORE = {**FRAME, "draw_path": "core"}
+
+RED = (255, 0, 0)
+BLUE = (0, 0, 255)
+
+
+def _id(session, t, type_name: str) -> str:
+    (node,) = [n for n in session.state_at(t).nodes if n.type == type_name]
+    return node.id
+
+
+def _canvas(found, shape) -> np.ndarray:
+    """A footprint's mask over the whole frame."""
+    canvas = np.zeros(shape, dtype=bool)
+    x0, y0, x1, y1 = found.box
+    canvas[y0:y1, x0:x1] = found.mask
+    return canvas
+
+
+def _near(pixels: np.ndarray, colour, tolerance: int = 8) -> np.ndarray:
+    return np.all(
+        np.abs(pixels[..., :3].astype(int) - np.array(colour)) <= tolerance, axis=2
+    )
+
+
+def test_each_frame_s_map_describes_its_own_pixels(session_of):
+    """Frames asked out of order, again after others, and at instants whose
+    frames the session keeps: each answer's footprint of the square lies
+    where its own pixels show the square, and its pixels are the session's
+    frame there. The painter's last draw before each answer was of another
+    instant.
+    """
+    session = session_of("Sliding", SCENES, **CORE)
+    early, middle, late = (Fraction(k, 15) for k in (2, 7, 12))
+    square = _id(session, middle, "Square")
+    for t in (early, middle, late):
+        session.frame(t)  # kept for reuse
+    seqs = []
+    boxes = {}
+    for t in (late, early, late, middle, early):
+        session.frame(t)  # its kept pixels, drawing nothing
+        found = footprint.reported_frame(session, t)
+        assert found.provenance["fresh"] is True
+        assert found.provenance["instant"] == t
+        assert found.provenance["painter"] == "core"
+        np.testing.assert_array_equal(found.pixels, np.asarray(session.frame(t)))
+        where = _canvas(found.map.objects[square], found.pixels.shape[:2])
+        shows = _near(found.pixels, RED)
+        assert shows.sum() > 500
+        assert not (shows & ~where).any()
+        assert shows[where].mean() > 0.8
+        boxes.setdefault(t, set()).add(found.map.objects[square].box)
+        seqs.append(found.seq)
+    assert all(len(found) == 1 for found in boxes.values())
+    assert len(set().union(*boxes.values())) == 3
+    assert seqs == sorted(set(seqs))
+
+
+def test_the_plane_in_front_owns_each_side_of_a_crossing(session_of):
+    session = session_of("Crossed", SCENES, **CORE)
+    t = Fraction(0)
+    red, blue = _id(session, t, "Square"), _id(session, t, "Rectangle")
+    found = footprint.reported_frame(session, t)
+    shape = found.pixels.shape[:2]
+    on_red = _canvas(found.map.objects[red], shape)
+    on_blue = _canvas(found.map.objects[blue], shape)
+    left, right = (135, 210), (135, 270)
+    assert on_red[left]
+    assert not on_blue[left]
+    assert on_blue[right]
+    assert not on_red[right]
+    assert _near(found.pixels, RED)[left]
+    assert _near(found.pixels, BLUE)[right]
+    # Each footprint stops at the line where the planes meet.
+    rows = slice(100, 170)
+    assert np.flatnonzero(on_red[rows].any(axis=0)).max() <= 241
+    assert np.flatnonzero(on_blue[rows].any(axis=0)).min() >= 238
+    assert found.map.complete
+
+
+def test_a_thin_line_s_footprint_is_where_the_frame_shows_it(session_of):
+    session = session_of("Thin", SCENES, **CORE)
+    t = Fraction(0)
+    line = _id(session, t, "Line")
+    found = footprint.reported_frame(session, t)
+    where = _canvas(found.map.objects[line], found.pixels.shape[:2])
+    shows = np.any(found.pixels[..., :3] != found.pixels[0, 0, :3], axis=2)
+    assert where.any()
+    assert np.array_equal(where, shows)
+    assert where.sum(axis=0).max() <= 3
+
+
+def test_a_missing_thin_object_is_missing_and_a_hidden_one_is_empty(session_of):
+    """A scene and its variant without a short thin line, compared through
+    the core's maps: the line alone is missing. The square wholly behind
+    the wall is examined and empty, not whole, and in no finding.
+    """
+    reference = session_of("Walled", SCENES, **CORE)
+    candidate = session_of("WalledWithoutLine", SCENES, **CORE)
+    maps = footprint.ReportedMaps(reference, candidate)
+    first = maps.reported("reference", 0).map
+    (dropped,) = set(first.objects) - set(maps.reported("candidate", 0).map.objects)
+    assert dropped == _id(reference, 0, "Line")
+    hidden = first.objects[_id(reference, 0, "Rectangle")]
+    assert hidden.examined
+    assert hidden.empty
+    assert hidden.whole is False
+    assert first.objects[_id(reference, 0, "Square")].whole is True
+    verdict = compare(
+        maps.frames["reference"],
+        maps.frames["candidate"],
+        mode="same",
+        maps=maps,
+        changed=maps.changed,
+        plays=maps.plays,
+        fps=maps.fps,
+        seed=0,
+        key="reported",
+    )
+    assert {f.code for f in verdict.findings} == {"gate.presence.missing"}
+    assert {f.object for f in verdict.findings} == {dropped}
+    assert not maps.refused
+
+
+def test_an_opaque_label_owns_its_pixels_and_a_translucent_one_shares_them(
+    session_of,
+):
+    session = session_of("Labelled", SCENES, **CORE)
+    t = Fraction(0)
+    surface = _id(session, t, "Surface")
+    opaque, clear = _id(session, t, "Square"), _id(session, t, "Rectangle")
+    found = footprint.reported_frame(session, t)
+    shape = found.pixels.shape[:2]
+    on = {
+        name: _canvas(found.map.objects[name], shape)
+        for name in (surface, opaque, clear)
+    }
+    under_opaque, under_clear = (118, 189), (118, 291)
+    assert on[opaque][under_opaque]
+    assert not on[surface][under_opaque]
+    assert on[clear][under_clear]
+    assert on[surface][under_clear]
+    assert found.overlay == {opaque, clear}
+
+
+def test_a_whole_capture_of_a_camera_drawn_from_its_captures_is_reported(
+    session_of,
+):
+    session = session_of("PatchedSolids", CAMERA_SCENES, **CORE)
+    t = Fraction(1, 5)
+    found = footprint.reported_frame(session, t)
+    assert found.provenance["live_whole"] is True
+    surface = _id(session, t, "Surface")
+    assert found.map.objects[surface].mask.any()
+
+
+def test_a_partial_capture_is_refused_by_name(session_of, monkeypatch):
+    """Planted: the live painter never records a capture as whole, as when
+    a capture is drawn over an earlier picture.
+    """
+    from arachne.frame_ir.core_painter import CorePainter
+
+    monkeypatch.setattr(
+        CorePainter,
+        "whole",
+        property(lambda self: not self.live, lambda self, value: None),
+    )
+    session = session_of("PatchedSolids", CAMERA_SCENES, **CORE)
+    with pytest.raises(footprint.ReportUnavailable) as refused:
+        footprint.reported_frame(session, Fraction(1, 5))
+    assert refused.value.reason == "partial_capture"
+    maps = footprint.ReportedMaps(session, session)
+    assert maps.map("candidate", 3, None) is None
+    assert maps.refused[("candidate", 3)] == "partial_capture"
+    assert maps.frames["candidate"].frame(3).shape == (270, 480, 4)
+
+
+def test_frames_without_a_report_of_their_own_are_refused_by_name(session_of):
+    cairo = session_of("Sliding", SCENES, **FRAME)
+    with pytest.raises(footprint.ReportUnavailable) as refused:
+        footprint.reported_frame(cairo, Fraction(0))
+    assert refused.value.reason == "not_core"
+    with pytest.raises(footprint.ReportUnavailable):
+        footprint.ReportedMaps(cairo, cairo)
+    zoomed = session_of("Zoomed", FOOTPRINT_SCENES, draw_path="core")
+    with pytest.raises(footprint.ReportUnavailable) as refused:
+        footprint.reported_frame(zoomed, Fraction(0))
+    assert refused.value.reason == "multi_camera"
+    # A restored instant is drawn by a painter made for it alone.
+    updated = session_of("UpdatedDot", FOOTPRINT_SCENES, **CORE)
+    (play,) = updated.record.plays
+    t = play.start + play.duration * Fraction(3, 7)
+    assert updated.state_at(t).answer == "restored"
+    with pytest.raises(footprint.ReportUnavailable) as refused:
+        footprint.reported_frame(updated, t)
+    assert refused.value.reason == "no_report"
+
+
+def test_a_surface_s_faces_are_parts_when_asked(session_of):
+    session = session_of("Labelled", SCENES, **CORE)
+    t = Fraction(0)
+    surface = _id(session, t, "Surface")
+    plain = footprint.reported_frame(session, t).map
+    assert not [name for name in plain.objects if "#" in name]
+    found = footprint.reported_frame(session, t, parts=True)
+    faces = {
+        name: part
+        for name, part in found.map.objects.items()
+        if name.startswith(f"{surface}#")
+    }
+    assert len(faces) == 16
+    assert all(part.parent == surface for part in faces.values())
+    assert found.map.objects[surface].parent is None
+    shape = found.pixels.shape[:2]
+    union = np.zeros(shape, dtype=bool)
+    for part in faces.values():
+        union |= _canvas(part, shape)
+    assert np.array_equal(union, _canvas(found.map.objects[surface], shape))
+
+
+@pytest.mark.parametrize(
+    ("scene", "path"),
+    [("MovingSurface", FOOTPRINT_SCENES), ("Orbited", SCENES)],
+)
+def test_the_changed_set_is_the_same_on_both_paths(session_of, scene, path):
+    cairo = session_of(scene, path, frame_rate=15)
+    core = session_of(scene, path, frame_rate=15, draw_path="core")
+    frames = footprint.SessionFrames(cairo)
+    found = []
+    for i in range(1, len(frames)):
+        a, b = frames.instant(i - 1), frames.instant(i)
+        on_cairo = footprint.changed_between(cairo, a, b)
+        assert footprint.changed_between(core, a, b) == on_cairo
+        found.append(on_cairo)
+    assert any(pair.ids for pair in found)
+    if scene == "Orbited":
+        assert any(pair.camera for pair in found)
