@@ -133,6 +133,17 @@ fn an_orbiting_camera_keeps_the_ring_behind_the_sphere_in_every_frame() {
 }
 
 #[test]
+fn an_orbiting_camera_in_the_soft_light_keeps_the_ring_behind_the_sphere_in_every_frame() {
+    let probe = probes::orbit_soft(8, probes::WIDTH, probes::HEIGHT);
+    assert_eq!(probe.checks.len(), 8, "every frame is checked");
+    let Some(view) = &probe.deltas[0].view else {
+        unreachable!()
+    };
+    assert!(matches!(view.light, LightModel::SoftDiffuse { .. }));
+    run(probe);
+}
+
+#[test]
 fn the_orbit_reports_its_time_per_frame() {
     // Indicative only: whatever machine runs the tests. 854 x 480, one thread and two.
     let (w, h) = (854, 480);

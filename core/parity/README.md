@@ -5,7 +5,8 @@ frames, within a bound per resolve class.
 
 - `probes.rs`: the fixtures. The class probes (two surfaces crossing, a curve behind a surface,
   transparency over an opaque surface, a label fixed in frame over a surface, the depth rule both
-  ways, a stroke crossing a surface, a surface edge-on, an orbiting camera), the seam probe, and
+  ways, a stroke crossing a surface, a surface edge-on, an orbiting camera), the orbit again in
+  the soft light (`orbit_soft`; the others are in CE's), the seam probe, and
   `paint_kinds` (dashes, round and square caps, round and bevel joins, instances, point blocks),
   built in code as XF streams, with the pixels each class probe asserts where CE's painter order is
   wrong (`tests/probes.rs`). Compiled into the core as `arachne_core::probes`; the binding's
