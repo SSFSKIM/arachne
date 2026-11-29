@@ -39,12 +39,13 @@ def first_path_capture(record: Record) -> Capture | None:
     from arachne.camera.moving_camera import MovingCamera
 
     if record in _FIRST:
-        return _FIRST[record]
+        seq = _FIRST[record]
+        return None if seq is None else record._captures[seq]
     camera = record._scene.renderer.camera
     found = None if isinstance(camera, MovingCamera) else _first(record, camera)
     if record.final is not None:
         # A finished record draws no more frames.
-        _FIRST[record] = found
+        _FIRST[record] = None if found is None else found.drawn_seq
     return found
 
 
@@ -87,8 +88,11 @@ def freeze_mapping_centre(record: Record) -> None:
         _MADE[camera] = camera.get_cairo_context(array)
 
 
-#: Per finished record, its first path capture.
-_FIRST: weakref.WeakKeyDictionary[Record, Capture | None] = weakref.WeakKeyDictionary()
+#: Per finished record, its first path capture, by its place in the record's
+#: history of drawn captures: a capture holds the scene's mobjects, which can
+#: reach the record (an updater closing over the scene), and an entry whose
+#: value reaches its weak key is never let go of.
+_FIRST: weakref.WeakKeyDictionary[Record, int | None] = weakref.WeakKeyDictionary()
 #: Per camera, the context :func:`freeze_mapping_centre` made last.
 _MADE: weakref.WeakKeyDictionary[Camera, Any] = weakref.WeakKeyDictionary()
 

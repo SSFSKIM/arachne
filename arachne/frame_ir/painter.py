@@ -13,7 +13,8 @@ runs (``LiveFrames``, ``update_frame``) take the same path through
 :func:`~.live.live`, described from what the camera's own capture consumed.
 
 A painter and its stream are made in the process that draws, after any fork:
-:func:`painter_for` keeps one per record and process.
+:func:`painter_for` keeps one per record and process, for as long as the
+:class:`Owner` it was made under (a render, a session) draws.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ __all__ = [
     "CARRIED_MEMBERS",
     "PROVEN_ON_THE_GATE",
     "IrCairoPainter",
+    "Owner",
     "camera_path",
     "captured",
     "camera_changes",
@@ -32,6 +34,7 @@ __all__ = [
     "delivered",
     "fall_back",
     "fell_back",
+    "owned",
     "painter_kind",
     "painter_for",
     "scene_path",
@@ -767,30 +770,96 @@ class IrCairoPainter:
                 self.state, view, order, camera.background
             )
 
+    def close(self) -> None:
+        """Draw no more: its stream lets go of what it drew
+        (:meth:`.FrameStream.close`); what it sent and drew stays.
+        """
+        self.stream.close()
 
+
+class Owner:
+    """Whoever draws a scene's frames for a while: a render, or a session.
+    Every painter made while it is entered (``with``; owners nest, the
+    innermost owning) is its own, and :meth:`release` lets go of them all:
+    each registry entry is dropped and its painters closed, their streams
+    holding none of the scene's objects. A painter's stream holds the
+    mobjects it drew, and a mobject's updater can reach the scene, so an
+    entry kept past its owner, keyed by the scene's record or camera, would
+    keep the whole scene: its value reaches its own key.
+    """
+
+    def __init__(self) -> None:
+        #: Each entry made under it: a weak reference to the entry's key, and
+        #: what lets go of the key's entry.
+        self._made: list[tuple[weakref.ref[Any], Callable[[Any], None]]] = []
+
+    def __enter__(self) -> Owner:
+        _OWNERS.append(self)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        left = _OWNERS.pop()
+        assert left is self, "owners are left in the order they were entered"
+
+    def release(self) -> None:
+        """Let go of every painter made under it so far."""
+        made, self._made = self._made, []
+        for key, let_go in reversed(made):
+            found = key()
+            if found is not None:
+                let_go(found)
+
+
+#: The owners entered, innermost last.
+_OWNERS: list[Owner] = []
+
+
+def owned(key: Any, let_go: Callable[[Any], None]) -> None:
+    """An entry keyed by ``key`` was made in a painter registry: the
+    innermost :class:`Owner` lets go of it with ``let_go(key)`` when
+    released. With no owner entered, it stays for as long as its key lives.
+    """
+    if _OWNERS:
+        _OWNERS[-1]._made.append((weakref.ref(key), let_go))
+
+
+#: Per record: the process its painters were made in, their draw path, and
+#: each painter by its role (:func:`painter_for`).
 _PAINTERS: weakref.WeakKeyDictionary[Any, tuple[int, str, Any]] = (
     weakref.WeakKeyDictionary()
 )
 
 
-def painter_for(owner: Any, draw_path: str, role: str = "frames") -> Any:
-    """The painter of ``draw_path`` for ``owner`` (a record) in this process,
-    made on first use; ``None`` on ``cairo``. ``role`` keeps apart streams
-    that draw different things (a play's static pictures and its frames).
+def painter_for(record: Any, draw_path: str, role: str = "frames") -> Any:
+    """The painter of ``draw_path`` for ``record`` in this process,
+    made on first use and kept until the :class:`Owner` it was made under is
+    released; ``None`` on ``cairo``. ``role`` keeps apart streams that draw
+    different things (a play's static pictures and its frames).
     """
     if draw_path not in DRAW_PATHS:
         raise ValueError(f"draw_path {draw_path!r} is not one of {sorted(DRAW_PATHS)}")
     if not DRAW_PATHS[draw_path]:
         return None
-    painters = _PAINTERS.get(owner)
+    painters = _PAINTERS.get(record)
     pid = os.getpid()
     if painters is None or painters[0] != pid or painters[1] != draw_path:
         painters = (pid, draw_path, {})
-        _PAINTERS[owner] = painters
+        _PAINTERS[record] = painters
+        owned(record, _let_go)
     found = painters[2].get(role)
     if found is None:
         found = painters[2][role] = painter_class(draw_path)()
     return found
+
+
+def _let_go(record: Any) -> None:
+    """Drop the painters of ``record`` in this process, closed."""
+    painters = _PAINTERS.get(record)
+    if painters is None or painters[0] != os.getpid():
+        return
+    del _PAINTERS[record]
+    for painter in painters[2].values():
+        painter.close()
 
 
 def painter_class(draw_path: str) -> type:

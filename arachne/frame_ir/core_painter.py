@@ -322,3 +322,9 @@ class CorePainter:
             camera.pixel_array = self.drawer.capture(
                 self.made, view, order, camera.background
             )
+
+    def close(self) -> None:
+        """Draw no more: its stream lets go of what it drew
+        (:meth:`.FrameStream.close`); what it sent and drew stays.
+        """
+        self.stream.close()

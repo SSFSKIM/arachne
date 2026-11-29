@@ -322,6 +322,23 @@ class FrameStream:
         #: What each slot was sent (:data:`_Sent`).
         self._sent: dict[int, _Sent] = {}
 
+    def close(self) -> None:
+        """Let go of every object it holds only to describe the next frame
+        (the objects drawn, each by its slot, with their containment, cached
+        records, tokens and the displays of the last frame): what it sent
+        stays. A closed stream describes no more frames; its painter is
+        closed with it (:class:`~.painter.Owner`).
+        """
+        self._slots = {}
+        self._cache = {}
+        self._blends = {}
+        self._roots = []
+        self.last_sub_frames = []
+        self._tokens = {}
+        self._parents = {}
+        self._sources = {}
+        self._groups = {}
+
     # Slots
 
     def _slot(self, mob: Any, objects: list[tuple[int, str, str]]) -> int:
