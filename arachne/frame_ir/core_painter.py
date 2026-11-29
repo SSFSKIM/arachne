@@ -49,7 +49,12 @@ def light_model() -> tuple[int, tuple[float, float]] | None:
 
     if config.core_light == "ce":
         return None
-    import arachne_core
+    try:
+        import arachne_core
+    except ImportError as error:  # pragma: no cover - environment
+        raise ImportError(
+            "draw_path core needs arachne_core: install the 'core' extra"
+        ) from error
 
     ambient, wrap = arachne_core.SOFT_DIFFUSE
     if config.core_light_ambient is not None:
