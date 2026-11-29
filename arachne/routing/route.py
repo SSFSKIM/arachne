@@ -111,7 +111,8 @@ def route(record: Record) -> Route:
     """``"gpu"`` exactly when ``record`` holds a capability, else ``"cpu"``.
     Asked of a complete record only: a record of part of a script (a clip
     that ended early, a forward run that stopped) takes the route of the
-    scene's complete record and is never routed afresh.
+    scene's complete record and is never routed afresh. A still of a range
+    ends its script there, torn down, and is routed from that record.
     """
     if record.final is None:
         raise ValueError(

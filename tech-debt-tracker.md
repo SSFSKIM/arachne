@@ -670,13 +670,13 @@ lifted.
 
 ## Render workers (`arachne/renderer/cairo_renderer.py`)
 
-- **A camera the script puts in its renderer's place while plays wait is not told they wait.** Every render waits for
-  its scene's record before drawing, and a read of the camera's picture while plays wait (`pixel_array`, and through it
-  `get_image`, a capture, `Mobject.get_image(camera)`) draws them first (`camera.on_picture_read`). The renderer tells
-  the camera it holds when the script begins; a camera the script assigns to `renderer.camera` without reading a frame
-  first is not told, so a read of its picture before the next frame read finds the waiting plays undrawn. No engine
-  path does this (`VectorScene.lock_in_faded_grid` reads a frame before it replaces the camera). Direction: tell the
-  renderer's camera at each play, or make `camera` a property of the renderer that moves the hook.
+- **Camera code an updater puts in place while a play runs is found at the next play.** A render draws each play once
+  its scene's record is complete, unless the scene's code draws through its camera (a replaced camera method or
+  display function, a camera class of its own), which is looked for as each play begins: from that play on, the
+  render is drawn as it runs, and the plays that waited are drawn with the engine's camera they began with. A camera
+  method replaced by an updater midway through a waiting play is therefore not in that play's later frames, where
+  drawing it as it ran would show it. No engine path does this. Direction: look for camera code at each capture,
+  as the record notes it (`Record.camera_replaced`), and draw from the capture it was first found at.
 
 ## Test output
 

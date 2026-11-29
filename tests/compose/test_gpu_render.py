@@ -9,10 +9,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pytest
+from PIL import Image
 
-from arachne import config
+from arachne import FadeIn, config
 from arachne.compose import device
+from arachne.renderer.cairo_renderer import CairoRenderer
 from arachne.routing import cache_token
 from arachne.server.dispatch import Dispatcher
 from arachne.server.store import Store
@@ -130,25 +133,48 @@ def test_a_render_of_the_first_play_alone_draws_it_through_the_compositor(
 def test_a_server_clip_of_the_first_play_is_drawn_through_the_compositor(
     tmp_path, monkeypatch, software
 ):
-    """The clip ends at its range's last play, and draws on the route the
-    session's complete record chose.
+    """The clip ends at its range's last play, whose blur never begins,
+    and draws on the route the session's complete record chose.
     """
     monkeypatch.setenv(BLUR_LATER, "1")
     out = tmp_path / "clip.mp4"
     server = Dispatcher(Store())
+    begun: list[FadeIn] = []
+    begin = FadeIn.begin
+
+    def tripped(self):
+        begun.append(self)
+        return begin(self)
+
     try:
         server.handle(
             "open", {"file": str(SCENES), "scene": "BlurredLater", "config": SMALL}
         )
+        # The session's execution ran the whole script; the clip's runs its
+        # range alone.
+        monkeypatch.setattr(FadeIn, "begin", tripped)
         server.handle("clip", {"t0": 0, "t1": 0.5, "out": str(out)})
     finally:
         server.handle("close", {})
     assert out.is_file()
     assert software.draws == 15
+    assert begun == []
 
 
-def test_a_still_of_a_gpu_scene_is_the_stack_s_frame(tmp_path, software):
+def test_a_still_of_a_gpu_scene_is_the_stack_s_frame(tmp_path, monkeypatch, software):
+    drawn: list[np.ndarray] = []
+    draw_final = CairoRenderer._draw_final
+
+    def kept(self, scene):
+        pixels = draw_final(self, scene)
+        drawn.append(pixels)
+        return pixels
+
+    monkeypatch.setattr(CairoRenderer, "_draw_final", kept)
     rendered(BlurredEdge, tmp_path, format="png")
     found = [name for name in snapshot(tmp_path / "media") if name.endswith(".png")]
     assert len(found) == 1
     assert software.draws == 1
+    [pixels] = drawn
+    saved = np.asarray(Image.open(tmp_path / "media" / found[0]))
+    assert np.array_equal(saved, pixels)

@@ -11,10 +11,11 @@ from arachne.utils.hashing import get_hash_from_play_call
 
 from .. import config, logger, routing
 from .._config.video_encoder import video_encoder_fingerprint, with_thread_share
-from ..camera.camera import Camera, on_picture_read
+from ..camera.camera import Camera, _on_picture_read
 from ..compose.guard import check_render
 from ..mobject.mobject import Mobject, _AnimationBuilder
 from ..scene.scene_file_writer import SceneFileWriter, is_uncached, uncached_key
+from ..timeline.camera_code import as_the_engine_made, drawn_cameras
 from ..timeline.clock import TICK_RATE, exact, frames_in
 from ..timeline.draw import Drawing, DrawReuse, LiveFrames
 from ..timeline.execution import UNREPEATABLE, Reexecute
@@ -149,7 +150,13 @@ class CairoRenderer:
         # _instance construction_.
         self._file_writer_class = file_writer_class
         camera_cls = camera_class if camera_class is not None else Camera
-        self.camera = camera_cls()
+        #: The plays run so far, while their frames wait for the record;
+        #: ``None`` when each play is drawn as the render reaches it.
+        self._deferred: list[_Deferred] | None = None
+        self._camera = camera_cls()
+        #: The cameras told that a read of their picture draws the waiting
+        #: plays first (:meth:`_hook`).
+        self._hooked: list[Camera] = []
         self._original_skipping_status = skip_animations
         self.skip_animations = skip_animations
         self.animations_hashes: list[str | None] = []
@@ -160,9 +167,6 @@ class CairoRenderer:
         self.static_image: PixelArray | None = None
         self.draws = DrawReuse(1)
         self.frame_runs: dict[int, tuple[int, ...]] = {}
-        #: The plays run so far, while their frames wait for the workers;
-        #: ``None`` when each play is drawn as the render reaches it.
-        self._deferred: list[_Deferred] | None = None
         #: The scene being rendered (:meth:`init_scene`).
         self._scene: weakref.ref[Scene] | None = None
         self.drawn_by: tuple[workers.WorkerReport, ...] = ()
@@ -183,22 +187,80 @@ class CairoRenderer:
         #: on ``gpu`` the pin of the device this process draws on.
         self._route: Route | None = None
         self._pin: dict[str, str] | None = None
-        #: A still of a range of plays: the scene as the range ended.
-        self._range_end: PixelArray | None = None
+
+    @property
+    def camera(self) -> Camera:
+        """The camera the scene's frames are drawn with. Put in its place
+        while plays wait for the record, the plays are drawn first, with the
+        camera they ran with, and the render draws each play as it runs from
+        then on (:meth:`_draw_here`).
+        """
+        return self._camera
+
+    @camera.setter
+    def camera(self, camera: Camera) -> None:
+        if self._deferred is not None and camera is not self._camera:
+            scene = self._scene() if self._scene is not None else None
+            if scene is not None:
+                self._draw_here(
+                    scene, "the scene's code replaced the renderer's camera"
+                )
+        self._camera = camera
 
     def renew(self) -> None:
-        """Start afresh for another execution of the scene: a new camera of
-        the same class, no plays, the clock at zero; the render's live flag
-        and the route it carries are the render's, and are kept.
+        """Start afresh for another execution of a scene: a new camera of
+        the same class, no plays, the clock at zero, and nothing of an
+        earlier render. A render that executes its scene again hands its own
+        state to the renderer that draws the next execution
+        (:meth:`render_state`, :meth:`resume`).
         """
-        live, carried = self._live, self._carried
-        on_picture_read(self.camera, None)
+        self._unhook()
         self.__init__(  # type: ignore[misc]
             self._file_writer_class,
             type(self.camera),
             self._original_skipping_status,
         )
-        self._live, self._carried = live, carried
+
+    def render_state(self) -> tuple[str | None, Route | None]:
+        """What of this renderer is its render's rather than its execution's:
+        the live flag (:meth:`_draw_here`) and the route the render carries
+        (:meth:`carry`). An execution again of the render's scene, drawn by
+        this renderer renewed or by another, resumes it (:meth:`resume`).
+        """
+        return self._live, self._carried
+
+    def resume(self, state: tuple[str | None, Route | None]) -> None:
+        """Draw the execution about to run, its scene already initialised
+        with this renderer, as the render whose :meth:`render_state` is
+        ``state``: on the route it carries, and, where an earlier execution
+        drew before its record was complete, live from its first play.
+        """
+        live, self._carried = state
+        if live is None:
+            return
+        self._live = live
+        self._stop_waiting()
+        if self._by_workers:
+            self._by_workers = False
+            self._fall_back(live)
+
+    def _hook(self) -> None:
+        """Tell every camera whose picture the waiting plays draw (the
+        renderer's, and the cameras it paints into: a MultiCamera's display
+        cameras) that a read of its picture draws them first. A camera once
+        told stays told while plays wait, though it leaves the set: what it
+        shows was painted by them.
+        """
+        for camera in drawn_cameras(self._camera):
+            if not any(camera is each for each in self._hooked):
+                _on_picture_read(camera, self._camera_read)
+                self._hooked.append(camera)
+
+    def _unhook(self) -> None:
+        """No camera told by :meth:`_hook` is any longer."""
+        for camera in self._hooked:
+            _on_picture_read(camera, None)
+        self._hooked.clear()
 
     def carry(self, route: Route) -> None:
         """Draw on ``route``, the route the complete record of a session of
@@ -220,16 +282,13 @@ class CairoRenderer:
         self._scene = weakref.ref(scene)
         self._running = True
         self._by_workers = False
-        if self._live is not None:
-            # An earlier execution of this render drew before its record was
-            # complete: the render stays live.
-            self._deferred = None
-            if config.render_workers > 1:
-                self._fall_back(self._live)
-            return
+        # A render begins with nothing of another's: an execution again of
+        # the same render resumes its own (:meth:`resume`).
+        self._live = self._carried = self._route = self._pin = None
+        self._unhook()
         self._deferred = []
-        # A read of the camera's picture while plays wait draws them first.
-        on_picture_read(self.camera, self._camera_read)
+        # A read of a camera's picture while plays wait draws them first.
+        self._hook()
         if config.render_workers > 1:
             reason = self._no_workers(self.file_writer.output_spec)
             if reason is None:
@@ -298,6 +357,8 @@ class CairoRenderer:
                 self._stop_waiting()
             elif timeline.draws_live is not None:
                 self._draw_here(scene, timeline.draws_live)
+            else:
+                self._camera_code(scene)
 
         # The scene as the script called the play, before it adds what the
         # animations animate.
@@ -375,6 +436,9 @@ class CairoRenderer:
             self._register_play(cache_key)
             self._deferred.append(each)
             self._keep_static(None, each.drawing)
+            # The cameras its frames paint into, display cameras the script
+            # added among them.
+            self._hook()
         else:
             # A live execution: looked up and drawn now, as CE draws it.
             drawn = self._looked_up(each)
@@ -615,9 +679,12 @@ class CairoRenderer:
         that can execute its scene again, the scene's code reading a frame
         through the renderer (:meth:`_frame_read`) or writing one
         (:meth:`add_frame`), a read of the camera's picture
-        (:meth:`_camera_read`), and a run that draws as it runs from its
-        first play (``Recorder.draws_live``). Once the script has ended,
-        nothing waits and nothing is set.
+        (:meth:`_camera_read`), the scene's code drawing through its camera
+        (:meth:`_camera_code`) or putting another in its place
+        (:attr:`camera`), and a run that draws as it runs from its first
+        play (``Recorder.draws_live``). An execution again of a render that
+        set it is live from its start (:meth:`resume`). Once the script has
+        ended, nothing waits and nothing is set.
         """
         if not self._running:
             return
@@ -640,7 +707,26 @@ class CairoRenderer:
     def _stop_waiting(self) -> None:
         """Nothing of the render waits for the record from now on."""
         self._deferred = None
-        on_picture_read(self.camera, None)
+        self._unhook()
+
+    def _camera_code(self, scene: Scene) -> None:
+        """Before a play waits for the record: a camera the scene's code
+        draws through (a camera method or display function it replaced, a
+        camera class of its own: :func:`~.frame_ir.painter.user_camera`)
+        runs that code at each frame, which a record does not hold and which
+        can read the scene as the script leaves it. The play, and every one
+        after it, is drawn as it runs (:meth:`_draw_here`); the plays that
+        waited are drawn first, with the engine's camera they ran with
+        (:meth:`_draw_in_order`).
+        """
+        from ..frame_ir.painter import user_camera
+
+        own = user_camera(self.camera)
+        if own is not None:
+            self._draw_here(
+                scene,
+                f"the scene's code draws through its camera ({own[1].rstrip(',')})",
+            )
 
     def _frame_read(self) -> None:
         """The scene's code reads a frame through the renderer while plays
@@ -680,12 +766,15 @@ class CairoRenderer:
         cache just before it is drawn (a key repeating an earlier play's
         then finds that play's segment, in flight or written), or as
         ``drawn`` says where it was looked up already; leaving the renderer
-        and its camera as drawing each as it ran would have.
+        and its camera as drawing each as it ran would have. Each ran with
+        its cameras running the engine's code alone (:meth:`_camera_code`),
+        and is drawn so, whatever the script did to them since.
         """
         self._map_as_rendered(scene)
-        for index, each in enumerate(deferred):
-            found = self._looked_up(each) if drawn is None else drawn[index]
-            self._draw_one(scene, each, found)
+        with as_the_engine_made(drawn_cameras(self.camera)):
+            for index, each in enumerate(deferred):
+                found = self._looked_up(each) if drawn is None else drawn[index]
+                self._draw_one(scene, each, found)
 
     # Drawing once the record is complete
 
@@ -701,8 +790,18 @@ class CairoRenderer:
         self._stop_waiting()
         if self._on_gpu():
             deferred = self._qualified(deferred, routing.cache_token("gpu", self._pin))
+        by_workers = self._by_workers
+        if by_workers and any(
+            each.key is not None and not is_uncached(each.key) for each in deferred
+        ):
+            # Caching was turned on while the script ran: a play's segment
+            # may be in the cache, or another play's in this render.
+            by_workers = False
+            self._fall_back(
+                "caching is on for a play: its segment is looked up as it is drawn"
+            )
         try:
-            if self._by_workers:
+            if by_workers:
                 self._draw_by_workers(scene, deferred)
             else:
                 self._draw_in_order(scene, deferred)
@@ -1086,25 +1185,14 @@ class CairoRenderer:
             and self.num_plays > config.upto_animation_number
         ):
             self.skip_animations = True
-            if self._carried is not None:
-                # A run carrying its route ends at its range's last play.
+            if self._carried is not None or self.file_writer.output_spec.is_still:
+                # A run carrying its route ends at its range's last play, and
+                # so does a still of a range, which shows the scene as the
+                # range left it, torn down: each is drawn on the route of what
+                # it shows, the record of that prefix, or the one carried.
                 raise EndSceneEarlyException()
-            # Every other run executes the rest of the script, skipped, so
+            # A video of a range executes the rest of the script, skipped, so
             # that its record is complete and chooses the route.
-            if self.file_writer.output_spec.is_still and self._range_end is None:
-                self._keep_range_end()
-
-    def _keep_range_end(self) -> None:
-        """Keep a still of a range of plays: the scene as the range ended,
-        drawn now, from the live scene, as the still at the script's end
-        is drawn; the script runs on, every play skipped.
-        """
-        scene = self._scene() if self._scene is not None else None
-        assert scene is not None
-        self._draw_here(scene, "a still of a range of plays shows where the range ends")
-        self.static_image = None
-        self.update_frame(scene)
-        self._range_end = self.get_frame()
 
     def check_finished(self, scene: Scene) -> None:
         """Refuse a render of its scene as its script ends, before anything
@@ -1115,6 +1203,10 @@ class CairoRenderer:
         record (or the one the run carries), is the one its plays are
         looked up and drawn on.
         """
+        # The script has ended: nothing it does is left to draw early, and a
+        # read of a camera's picture after, the render refused, draws nothing.
+        self._running = False
+        self._unhook()
         timeline = scene._arachne_timeline
         if not timeline.draws:
             return
@@ -1155,9 +1247,6 @@ class CairoRenderer:
         # Automatically selected video output falls back to a last-frame PNG
         # when a scene has no play calls.
         if output.is_still or (not self.num_plays and output.fallback_to_still):
-            if self._range_end is not None:
-                self.file_writer.save_image(self._range_end)
-                return
             if self.num_plays:
                 final = self._draw_final(scene)
             # A stack's frame is its own, not the camera's picture.

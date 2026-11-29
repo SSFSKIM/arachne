@@ -267,11 +267,10 @@ SKIPPED_CENTRE = [
     pytest.param("SkippedCentreLiveLater", {}, "drawn as it runs", id="live_later"),
     pytest.param("SkippedCentreZoomed", {}, "MultiCamera", id="multi_camera"),
     pytest.param("SkippedCentreCameraCode", {}, "draws through", id="camera_code"),
+    # Drawn as it runs from the play its camera code was found at, whatever
+    # the script does to the camera after.
     pytest.param(
-        "SkippedCentreCameraCodeUndone",
-        {},
-        "replaced its camera's",
-        id="camera_code_undone",
+        "SkippedCentreCameraCodeUndone", {}, "draws through", id="camera_code_undone"
     ),
 ]
 

@@ -9,27 +9,44 @@ one whose device draws nothing (the drawing on a device is
 from __future__ import annotations
 
 from fractions import Fraction
+from pathlib import Path
 
 import numpy as np
 import pytest
 from PIL import Image
 
-from arachne import config
+from arachne import Scene, Square, config
+from arachne.camera import camera as camera_module
+from arachne.compose.session import Route
 from arachne.renderer.cairo_renderer import CairoRenderer
 from arachne.routing import GpuLive, GpuRequired
 from arachne.scene.scene_file_writer import SceneFileWriter
+from arachne.server import render as server_render
 from arachne.session import Session
 
 from .compose_scenes import (
     BLUR_LATER,
+    PICTURES,
     BlurredLater,
+    BlurredLaterTornDown,
+    CachingTurnedOn,
+    CameraCodeAfterTheLastPlay,
+    CameraCodeMidScript,
     CameraImageGotThenBlur,
+    CameraReplacedThenBlur,
     DeclaredUnseen,
+    FrameGot,
     FrameGotThenBlur,
+    FrameReadFirstThenBlur,
+    FrameReadThenBlur,
     FrameWrittenThenBlur,
+    LiveThenAgain,
     Sectioned,
+    SkippedCentreSnapshotThenBlur,
     SkippedStaticFrameGotThenBlur,
-    SquareDrawnIn,
+    TornDown,
+    TornDownAfterOnePlay,
+    ZoomedPictureReadThenBlur,
 )
 from .conftest import SCENES, SMALL, clear, config_of, render, snapshot
 
@@ -138,6 +155,11 @@ def test_a_play_keeps_the_section_it_was_called_in(tmp_path):
         (SkippedStaticFrameGotThenBlur, "reads a frame"),
         (CameraImageGotThenBlur, "reads its camera's picture"),
         (FrameWrittenThenBlur, "writes a frame"),
+        (FrameReadThenBlur, "reads a frame"),
+        (FrameReadFirstThenBlur, "reads a frame"),
+        (SkippedCentreSnapshotThenBlur, "reads a frame"),
+        (ZoomedPictureReadThenBlur, "reads its camera's picture"),
+        (CameraReplacedThenBlur, "replaced the renderer's camera"),
     ],
 )
 @pytest.mark.parametrize("host", ["no_gpu", "a_gpu"])
@@ -172,26 +194,64 @@ def test_a_ranged_render_executes_the_rest_of_its_script_and_outputs_its_range(
     assert [key for key, _ in calls["lookups"]] == scene.renderer.animations_hashes[:1]
 
 
-def test_a_still_of_a_range_shows_the_scene_where_the_range_ends(tmp_path, monkeypatch):
-    """The script runs on past the range, but the still is the scene as the
-    range ended, as when the script ended there.
+def _still(scene) -> np.ndarray:
+    return np.asarray(Image.open(scene.renderer.file_writer.final_file_path))
+
+
+@pytest.mark.parametrize("draw_path", ["cairo", "core"])
+def test_a_still_of_a_range_is_the_scene_torn_down_where_the_range_ends(
+    tmp_path, draw_path
+):
+    """The script ends at the range's last play, tear_down runs on what it
+    left, then the still is taken: the still of the whole of a script that
+    ends there.
     """
-    monkeypatch.delenv(BLUR_LATER, raising=False)
-    with config_of(tmp_path / "ranged", format="png"):
+    if draw_path == "core":
+        pytest.importorskip("arachne_core")
+    with config_of(tmp_path / "ranged", format="png", draw_path=draw_path):
         config.from_animation_number = 0
         config.upto_animation_number = 0
-        ranged = BlurredLater()
+        ranged = TornDown()
         ranged.render()
-    with config_of(tmp_path / "alone", format="png"):
-        alone = SquareDrawnIn()
+    with config_of(tmp_path / "alone", format="png", draw_path=draw_path):
+        alone = TornDownAfterOnePlay()
         alone.render()
-    assert ranged.renderer.num_plays == 2
+    assert ranged.renderer.num_plays == 1
+    assert np.array_equal(_still(ranged), _still(alone))
 
-    def pixels(scene):
-        path = scene.renderer.file_writer.final_file_path
-        return np.asarray(Image.open(path))
 
-    assert np.array_equal(pixels(ranged), pixels(alone))
+def test_with_no_gpu_a_still_of_a_range_before_the_blur_is_drawn_on_the_cpu(
+    tmp_path, monkeypatch, no_gpu
+):
+    """A ranged still routes from its own record, the prefix it shows: the
+    blur after it is no part of it, and nothing is refused.
+    """
+    monkeypatch.setenv(BLUR_LATER, "1")
+    with config_of(tmp_path, format="png"):
+        config.from_animation_number = 0
+        config.upto_animation_number = 0
+        scene = BlurredLaterTornDown()
+        scene.render()
+    assert scene.renderer._route.name == "cpu"
+    assert scene.renderer._live is None
+    assert Path(scene.renderer.file_writer.final_file_path).is_file()
+
+
+def test_with_no_gpu_a_still_of_a_range_holding_the_blur_is_refused(
+    tmp_path, monkeypatch, no_gpu, calls
+):
+    """The blur inside the range: the still's record holds it, and is drawn
+    on the gpu route, which a host with no GPU refuses.
+    """
+    monkeypatch.setenv(BLUR_LATER, "1")
+    media = tmp_path / "media"
+    with config_of(tmp_path, format="png"):
+        config.from_animation_number = 0
+        config.upto_animation_number = 1
+        with pytest.raises(GpuRequired):
+            BlurredLaterTornDown().render()
+    assert calls["drawings"] == []
+    assert snapshot(media) == {}
 
 
 def test_with_no_gpu_a_ranged_render_ending_before_the_blur_is_refused(
@@ -209,11 +269,196 @@ def test_with_no_gpu_a_ranged_render_ending_before_the_blur_is_refused(
     assert snapshot(media) == {}
 
 
-def test_the_live_flag_and_the_carried_route_outlive_an_execution_again():
-    renderer = CairoRenderer()
-    route = object()
-    renderer._live, renderer._carried = "the scene's code reads a frame", route
-    renderer.renew()
+def test_an_execution_again_resumes_the_render_s_live_flag_and_carried_route(
+    tmp_path,
+):
+    """The scene executed again through the manager, its renderer made anew:
+    the execution again draws live from its first play though it reads no
+    frame, and ends at the range the carried route asks for.
+    """
+    route = Route("cpu", {})
+    LiveThenAgain.again = True
+    with config_of(tmp_path):
+        config.upto_animation_number = 1
+        scene = LiveThenAgain()
+        first = scene.renderer
+        scene.renderer.carry(route)
+        scene.render()
+    renderer = scene.renderer
+    assert renderer is not first
     assert renderer._live == "the scene's code reads a frame"
     assert renderer._carried is route
-    assert renderer._route is None
+    # The range's last play ended the script: the third never ran.
+    assert renderer.num_plays == 2
+    assert len(scene._arachne_timeline.record.plays) == 2
+
+
+def test_a_renderer_renewed_for_another_scene_draws_it_as_a_render_of_its_own(
+    tmp_path, calls
+):
+    """A renderer that drew one scene live and carried a route, renewed and
+    given to another scene, begins that render with nothing of the first's:
+    its plays wait for the record, on the route of its own record, and are
+    looked up once the script has ended.
+    """
+    with config_of(tmp_path / "first"):
+        renderer = CairoRenderer()
+        FrameGot(renderer=renderer).render()
+    assert renderer._live is not None
+    renderer.carry(Route("gpu", {}))
+    clear(calls)
+    with config_of(tmp_path / "second", disable_caching=True):
+        renderer.renew()
+        scene = Sectioned(renderer=renderer)
+        assert (renderer._live, renderer._carried) == (None, None)
+        scene.render()
+    assert renderer._live is None
+    assert renderer._route.name == "cpu"
+    assert [key for key, _ in calls["lookups"]] == renderer.animations_hashes
+
+
+def test_a_read_of_a_camera_the_scene_s_camera_paints_into_draws_the_plays_first(
+    tmp_path, no_gpu
+):
+    """The zoomed camera's picture is painted by the scene's camera as it
+    draws: read while the play waits, the play is drawn first, and the
+    picture read shows the dot.
+    """
+    PICTURES.clear()
+    with pytest.raises(GpuLive):
+        render(ZoomedPictureReadThenBlur, tmp_path / "media")
+    picture = PICTURES["ZoomedPictureReadThenBlur"]
+    assert picture[..., :3].max() > 0
+
+
+class _NoPlays(Scene):
+    def construct(self):
+        self.add(Square())
+
+
+@pytest.mark.parametrize(
+    ("scene", "options", "error"),
+    [
+        (BlurredLater, {}, GpuRequired),
+        (FrameGotThenBlur, {}, GpuLive),
+        (_NoPlays, {"format": "mp4"}, RuntimeError),
+    ],
+    ids=["no device", "live", "no play for a movie"],
+)
+def test_a_render_refused_as_its_script_ends_leaves_no_camera_told_to_draw(
+    tmp_path, monkeypatch, no_gpu, calls, scene, options, error
+):
+    """Whatever ends it, once the script has ended a read of the kept
+    scene's camera draws nothing, changes nothing and raises nothing.
+    """
+    monkeypatch.setenv(BLUR_LATER, "1")
+    with config_of(tmp_path, **options):
+        made = scene()
+        with pytest.raises(error):
+            made.render()
+        renderer = made.renderer
+        state = (renderer._live, renderer._route, renderer.num_plays)
+        clear(calls)
+        made.camera.pixel_array  # noqa: B018 (the read is the test)
+        made.camera.get_image()
+    assert camera_module._picture_reads == {}
+    assert calls == {"lookups": [], "drawings": [], "written": []}
+    assert (renderer._live, renderer._route, renderer.num_plays) == state
+
+
+def _frames_of(scene: type, tmp_path: Path, monkeypatch) -> tuple[list[bytes], Scene]:
+    written: list[bytes] = []
+    write_frame = SceneFileWriter.write_frame
+
+    def kept(self, pixels, *, repeat=1):
+        written.extend([np.asarray(pixels).tobytes()] * repeat)
+        return write_frame(self, pixels, repeat=repeat)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(SceneFileWriter, "write_frame", kept)
+        with config_of(tmp_path, disable_caching=True):
+            made = scene()
+            made.render()
+    return written, made
+
+
+@pytest.mark.parametrize(
+    ("scene", "on_class"),
+    [
+        (CameraCodeMidScript, False),
+        (CameraCodeMidScript, True),
+        (CameraCodeAfterTheLastPlay, False),
+    ],
+    ids=["on the camera", "on its class", "after the last play"],
+)
+def test_camera_code_the_script_changes_draws_each_play_as_it_was_called(
+    tmp_path, monkeypatch, scene, on_class
+):
+    """The scene's code changes how its camera draws between plays: every
+    frame is the one drawing each play as the script called it draws, byte
+    for byte; the plays that waited are drawn with the camera they ran with.
+    """
+    monkeypatch.setattr(CameraCodeMidScript, "on_class", on_class)
+    monkeypatch.setattr(scene, "live", True)
+    called, _ = _frames_of(scene, tmp_path / "called", monkeypatch)
+    monkeypatch.setattr(scene, "live", False)
+    waited, made = _frames_of(scene, tmp_path / "waited", monkeypatch)
+    assert len(waited) == len(called) > 0
+    assert waited == called
+    if scene is CameraCodeMidScript:
+        assert "draws through its camera" in made.renderer._live
+    else:
+        assert made.renderer._live is None
+
+
+def test_caching_turned_on_mid_script_looks_each_play_up_as_it_is_drawn(
+    tmp_path, calls
+):
+    """Asked for workers with caching off, a script that turns caching on
+    has its plays drawn here, each looked up just before it is drawn: the
+    second of two alike finds the first's segment.
+    """
+    with config_of(tmp_path, disable_caching=True, render_workers=2):
+        made = CachingTurnedOn()
+        made.render()
+    (_, first), (key, found), (again, found_again) = calls["lookups"]
+    assert key == again
+    assert (first, found, found_again) == (False, False, True)
+    assert made.renderer.drawn_by == ()
+    assert "caching is on" in made.renderer.worker_fallback
+
+
+def test_a_render_drawn_by_workers_carries_its_route_into_its_process(
+    tmp_path, monkeypatch
+):
+    """A session's render by workers runs in a process of its own, which
+    draws on the route the server hands it: a ``gpu`` route the session's
+    record chose, though the scene's own execution there holds no blur,
+    is refused in that process on a host with no GPU.
+    """
+    monkeypatch.setenv(BLUR_LATER, "1")
+    session = Session.open(SCENES, "BlurredLater", config=SMALL)
+    try:
+        route = session._route
+    finally:
+        session.close()
+    assert route is not None
+    assert route.name == "gpu"
+    monkeypatch.delenv(BLUR_LATER)
+    # Raised there, it reaches the server as its own, or as its message.
+    refused = (GpuRequired, server_render.RenderFailed)
+    with pytest.raises(refused, match="render.gpu_required"):
+        server_render.render(
+            str(SCENES),
+            "BlurredLater",
+            SMALL,
+            named="BlurredLater",
+            quality=None,
+            plays=None,
+            out=tmp_path / "out.mp4",
+            reference=None,
+            scratch=lambda _: None,
+            publish=lambda rename: (rename(), True)[1],
+            workers=2,
+            route=route,
+        )

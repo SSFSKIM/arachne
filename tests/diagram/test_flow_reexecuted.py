@@ -58,12 +58,13 @@ class FlowInMovedGroup(Scene):
         self.wait(0.2)
 
 
-def _render() -> tuple[Scene, list[list[np.ndarray]]]:
-    """Render :class:`FlowInMovedGroup` executed twice on one scene object,
-    nothing written: the scene, and the frames each execution drew.
+def _render(again: bool) -> tuple[Scene, list[list[np.ndarray]]]:
+    """Render :class:`FlowInMovedGroup`, nothing written, executed twice on one
+    scene object when ``again``: the scene, and the frames each execution
+    drew.
     """
     executions: list[list[np.ndarray]] = []
-    FlowInMovedGroup.again = True
+    FlowInMovedGroup.again = again
     with tempconfig(
         {**SMALL, "frame_rate": 30, "dry_run": True, "disable_caching": True}
     ):
@@ -91,16 +92,18 @@ def _render() -> tuple[Scene, list[list[np.ndarray]]]:
     return scene, executions
 
 
-def test_a_renewed_execution_runs_its_flow_through_a_play_as_the_first_did():
-    scene, (first, renewed) = _render()
-    # The first execution stopped after the move: its frames are the move's.
-    move = len(first)
-    assert move > 2
-    # The renewed execution draws the move as the first did, the token
-    # running along the line the play carries.
+def test_a_renewed_execution_runs_its_flow_through_a_play_as_one_of_its_own_does():
+    scene, (first, renewed) = _render(again=True)
+    _, (alone,) = _render(again=False)
+    # The first execution stopped before its record was complete: it drew
+    # nothing, its plays waiting for it.
+    assert first == []
+    # The renewed execution draws the move, the token running along the line
+    # the play carries, then the wait, as an execution of its own does.
+    assert len(renewed) == len(alone) > 2
     differing = [
         k
-        for k, (a, b) in enumerate(zip(first, renewed[:move], strict=True))
+        for k, (a, b) in enumerate(zip(alone, renewed, strict=True))
         if not np.array_equal(a, b)
     ]
     assert differing == []

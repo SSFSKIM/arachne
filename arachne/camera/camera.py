@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__all__ = ["Camera", "BackgroundColoredVMobjectDisplayer", "on_picture_read"]
+__all__ = ["Camera", "BackgroundColoredVMobjectDisplayer"]
 
 import copy
 import itertools as it
@@ -110,13 +110,13 @@ _ENGINE_PLAIN_DISPLAY = display_plain_mobjects
 
 
 #: Per camera, by id: the camera, weakly, and what a read of its picture
-#: calls first, weakly (:func:`on_picture_read`).
+#: calls first, weakly (:func:`_on_picture_read`).
 _picture_reads: dict[
     int, tuple[weakref.ref[Camera], weakref.WeakMethod[Callable[[], object]]]
 ] = {}
 
 
-def on_picture_read(camera: Camera, call: Callable[[], object] | None) -> None:
+def _on_picture_read(camera: Camera, call: Callable[[], object] | None) -> None:
     """Have the next read of ``camera``'s picture call ``call`` (a bound
     method) first, once, unless ``call`` is ``None``, which forgets it: its
     ``pixel_array``, and every read made through it (``get_image``, a
@@ -420,7 +420,7 @@ class Camera:
     @property
     def pixel_array(self) -> PixelArray:
         """The camera's picture: what it drew last. Read while its renderer's
-        plays wait to be drawn (:func:`on_picture_read`), it is drawn first.
+        plays wait to be drawn (:func:`_on_picture_read`), it is drawn first.
         """
         if _picture_reads:
             _read_picture(self)

@@ -25,15 +25,23 @@ from arachne import (
     Rectangle,
     Scene,
     Square,
+    Triangle,
     ValueTracker,
     VGroup,
+    ZoomedScene,
+    config,
 )
+from arachne.camera.camera import Camera
 from arachne.compose.layer import LayerSpec, set_focus, set_layer
 from arachne.routing import declare
+from arachne.timeline.execution import Reexecute
 from tests.diagram.zoom_out_scenes import ZoomPastAPicture
 from tests.renderer.workers_scenes import (
     CameraImageGot,
     FrameGot,
+    FrameRead,
+    FrameReadFirst,
+    SkippedCentreSnapshot,
     SkippedStaticFrameGot,
 )
 
@@ -484,3 +492,191 @@ class FrameWrittenThenBlur(Scene):
         self.play(Create(Square()), run_time=0.2)
         self.renderer.add_frame(np.array(self.camera.background))
         blurred_last(self)
+
+
+class FrameReadThenBlur(FrameRead):
+    """:class:`~tests.renderer.workers_scenes.FrameRead`, then a blur."""
+
+    def construct(self):
+        super().construct()
+        blurred_last(self)
+
+
+class FrameReadFirstThenBlur(FrameReadFirst):
+    """:class:`~tests.renderer.workers_scenes.FrameReadFirst`, then a blur."""
+
+    def construct(self):
+        super().construct()
+        blurred_last(self)
+
+
+class SkippedCentreSnapshotThenBlur(SkippedCentreSnapshot):
+    """:class:`~tests.renderer.workers_scenes.SkippedCentreSnapshot`, then a
+    blur.
+    """
+
+    def construct(self):
+        super().construct()
+        blurred_last(self)
+
+
+#: What a scene's script read of a camera's picture, by scene class name.
+PICTURES: dict[str, np.ndarray] = {}
+
+
+class ZoomedPictureReadThenBlur(ZoomedScene):
+    """A zoomed scene's display shown while a dot moves under the zoomed
+    camera, whose picture the script then reads (a camera the scene's
+    camera paints into), then a blur.
+    """
+
+    def construct(self):
+        dot = Dot(radius=0.3)
+        self.add(dot)
+        self.activate_zooming(animate=False)
+        self.play(dot.animate.shift(0.2 * RIGHT), run_time=0.2)
+        PICTURES[type(self).__name__] = self.zoomed_camera.pixel_array.copy()
+        blurred_last(self)
+
+
+class CameraReplacedThenBlur(Scene):
+    """A play, then the script puts a camera of its own making in the
+    renderer's place, then a blur.
+    """
+
+    def construct(self):
+        self.play(Create(Square()), run_time=0.2)
+        self.renderer.camera = Camera()
+        blurred_last(self)
+
+
+class CameraCodeMidScript(Scene):
+    """Three plays; the scene's code replaces how the camera picks what it
+    draws (on the camera, or on its class) for the second alone, leaving
+    the circle out, and puts the engine's back after it. With ``live`` set,
+    the script reads a frame before its first play, so that every play is
+    drawn as it runs, as the plays were drawn as the script called them.
+    """
+
+    on_class = False
+    live = False
+
+    def construct(self):
+        if type(self).live:
+            self.renderer.get_frame()
+        square, circle = Square(), Circle(radius=0.5, color=BLUE)
+        self.add(square, circle)
+        self.play(square.animate.shift(LEFT), run_time=0.2)
+        camera = self.camera
+
+        def without_circle(mobjects, *args, **kwargs):
+            shown = Camera.get_mobjects_to_display(camera, mobjects, *args, **kwargs)
+            return [mob for mob in shown if mob is not circle]
+
+        engine = Camera.get_mobjects_to_display
+        try:
+            if type(self).on_class:
+                Camera.get_mobjects_to_display = _without(engine, circle)
+            else:
+                camera.get_mobjects_to_display = without_circle
+            self.play(square.animate.shift(RIGHT), run_time=0.2)
+        finally:
+            Camera.get_mobjects_to_display = engine
+            vars(camera).pop("get_mobjects_to_display", None)
+        self.play(circle.animate.shift(UP), run_time=0.2)
+
+
+def _without(engine, left_out):
+    """A ``get_mobjects_to_display`` for a camera class: ``engine``'s, with
+    ``left_out`` left out.
+    """
+
+    def without(self, mobjects, *args, **kwargs):
+        shown = engine(self, mobjects, *args, **kwargs)
+        return [mob for mob in shown if mob is not left_out]
+
+    return without
+
+
+class CameraCodeAfterTheLastPlay(Scene):
+    """Two plays; once the last has run, the scene's code leaves the camera
+    leaving the circle out. With ``live`` set, as
+    :class:`CameraCodeMidScript`'s.
+    """
+
+    live = False
+
+    def construct(self):
+        if type(self).live:
+            self.renderer.get_frame()
+        square, circle = Square(), Circle(radius=0.5, color=BLUE)
+        self.add(square, circle)
+        self.play(square.animate.shift(LEFT), run_time=0.2)
+        self.play(circle.animate.shift(UP), run_time=0.2)
+        camera = self.camera
+        engine = Camera.get_mobjects_to_display
+
+        def without_circle(mobjects, *args, **kwargs):
+            shown = engine(camera, mobjects, *args, **kwargs)
+            return [mob for mob in shown if mob is not circle]
+
+        camera.get_mobjects_to_display = without_circle
+
+
+class CachingTurnedOn(Scene):
+    """A play drawn with caching off, then the script turns caching on and
+    plays twice alike, from the same state: the second play's key is the
+    first's.
+    """
+
+    def construct(self):
+        square = Square()
+        self.add(square)
+        self.play(square.animate.set_color(RED), run_time=0.2)
+        config.disable_caching = False
+        self.play(square.animate.set_color(RED), run_time=0.2)
+        self.play(square.animate.set_color(RED), run_time=0.2)
+
+
+class TornDown(Scene):
+    """Two plays; its tear_down adds a triangle, which a still shows."""
+
+    def construct(self):
+        self.play(Create(Square()), run_time=0.2)
+        self.play(FadeIn(Circle(radius=0.5)), run_time=0.2)
+
+    def tear_down(self):
+        self.add(Triangle(color=RED))
+
+
+class TornDownAfterOnePlay(TornDown):
+    """:class:`TornDown`'s first play alone, torn down alike."""
+
+    def construct(self):
+        self.play(Create(Square()), run_time=0.2)
+
+
+class BlurredLaterTornDown(BlurredLater):
+    """:class:`BlurredLater`, torn down: a triangle added."""
+
+    def tear_down(self):
+        self.add(Triangle(color=RED))
+
+
+class LiveThenAgain(Scene):
+    """Three plays. With ``again`` set, the first execution reads a frame
+    after the first play, which makes it live, then asks to be executed
+    again with the second play drawn as it runs; the execution again reads
+    no frame.
+    """
+
+    again = False
+
+    def construct(self):
+        self.play(Create(Square()), run_time=0.2)
+        if type(self).again:
+            type(self).again = False
+            self.renderer.get_frame()
+            raise Reexecute(1, "the test executes the scene again")
+        self.play(FadeIn(Circle(radius=0.5)), run_time=0.2)
+        self.play(FadeIn(Dot()), run_time=0.2)
