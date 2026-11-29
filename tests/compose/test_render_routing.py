@@ -8,6 +8,7 @@ one whose device draws nothing (the drawing on a device is
 
 from __future__ import annotations
 
+import os
 from fractions import Fraction
 from pathlib import Path
 
@@ -17,11 +18,13 @@ from PIL import Image
 
 from arachne import Scene, Square, config
 from arachne.camera import camera as camera_module
+from arachne.compose import device
 from arachne.compose.session import Route
 from arachne.renderer.cairo_renderer import CairoRenderer
 from arachne.routing import GpuLive, GpuRequired
 from arachne.scene.scene_file_writer import SceneFileWriter
 from arachne.server import render as server_render
+from arachne.server.dispatch import _error_answer
 from arachne.session import Session
 from arachne.timeline.camera_code import drawn_cameras
 
@@ -31,11 +34,14 @@ from .compose_scenes import (
     BlurredLater,
     BlurredLaterTornDown,
     CachingTurnedOn,
+    CameraChosenInSetupThenBlur,
     CameraCodeAfterTheLastPlay,
     CameraCodeMidScript,
     CameraImageGotThenBlur,
     CameraReplacedThenBlur,
+    CameraSwappedMidScript,
     DeclaredUnseen,
+    DisplayPatchedAndLeft,
     FrameGot,
     FrameGotThenBlur,
     FrameReadFirstThenBlur,
@@ -49,7 +55,7 @@ from .compose_scenes import (
     TornDownAfterOnePlay,
     ZoomedPictureReadThenBlur,
 )
-from .conftest import SCENES, SMALL, clear, config_of, render, snapshot
+from .conftest import PIN, SCENES, SMALL, clear, config_of, render, snapshot
 
 
 def test_with_no_gpu_a_late_blur_is_refused_after_a_real_cpu_hit_with_nothing_touched(
@@ -207,8 +213,12 @@ def test_a_still_of_a_range_is_the_scene_torn_down_where_the_range_ends(
     left, then the still is taken: the still of the whole of a script that
     ends there.
     """
+    drawn_before = 0
     if draw_path == "core":
         pytest.importorskip("arachne_core")
+        from arachne.frame_ir.core_painter import CorePainter
+
+        drawn_before = CorePainter.drawn_total
     with config_of(tmp_path / "ranged", format="png", draw_path=draw_path):
         config.from_animation_number = 0
         config.upto_animation_number = 0
@@ -219,6 +229,9 @@ def test_a_still_of_a_range_is_the_scene_torn_down_where_the_range_ends(
         alone.render()
     assert ranged.renderer.num_plays == 1
     assert np.array_equal(_still(ranged), _still(alone))
+    if draw_path == "core":
+        # Drawn on the core, not on Cairo after a fallback.
+        assert CorePainter.drawn_total > drawn_before
 
 
 def test_with_no_gpu_a_still_of_a_range_before_the_blur_is_drawn_on_the_cpu(
@@ -435,8 +448,9 @@ def test_a_render_drawn_by_workers_carries_its_route_into_its_process(
 ):
     """A session's render by workers runs in a process of its own, which
     draws on the route the server hands it: a ``gpu`` route the session's
-    record chose, though the scene's own execution there holds no blur,
-    is refused in that process on a host with no GPU.
+    record chose, though the scene's own execution there holds no blur, is
+    refused in that process, made a host with no GPU here, and the server
+    answers the refusal as its own, typed.
     """
     monkeypatch.setenv(BLUR_LATER, "1")
     session = Session.open(SCENES, "BlurredLater", config=SMALL)
@@ -447,9 +461,15 @@ def test_a_render_drawn_by_workers_carries_its_route_into_its_process(
     assert route is not None
     assert route.name == "gpu"
     monkeypatch.delenv(BLUR_LATER)
-    # Raised there, it reaches the server as its own, or as its message.
-    refused = (GpuRequired, server_render.RenderFailed)
-    with pytest.raises(refused, match="render.gpu_required"):
+    # The render's process finds no GPU build, whatever this host has.
+    hidden = tmp_path / "no-gpu"
+    hidden.mkdir()
+    (hidden / "arachne_gpu.py").write_text(
+        "raise ModuleNotFoundError('hidden', name='arachne_gpu')\n"
+    )
+    path = os.environ.get("PYTHONPATH")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, [str(hidden), path])))
+    with pytest.raises(GpuRequired) as refused:
         server_render.render(
             str(SCENES),
             "BlurredLater",
@@ -464,6 +484,73 @@ def test_a_render_drawn_by_workers_carries_its_route_into_its_process(
             workers=2,
             route=route,
         )
+    assert refused.value.capabilities.keys() == route.capabilities.keys()
+    answer = _error_answer(refused.value, None)
+    assert answer is not None
+    assert answer.data["type"] == "GpuRequired"
+    assert answer.data["reason"] == "render.gpu_required"
+
+
+class _Unopened:
+    """A host whose GPU is found, but whose device will not open."""
+
+    def pin(self):
+        return dict(PIN)
+
+    def open(self, width, height):
+        return None
+
+
+def test_a_worker_whose_device_will_not_open_refuses_the_render_as_itself(
+    tmp_path, monkeypatch
+):
+    """The render's workers draw the gpu route; a worker's device that will
+    not open refuses the render with the refusal itself, not a worker's
+    failure.
+    """
+    monkeypatch.setattr(device, "door", _Unopened())
+    monkeypatch.setenv(BLUR_LATER, "1")
+    with config_of(tmp_path, disable_caching=True, render_workers=2):
+        made = BlurredLater()
+        with pytest.raises(GpuRequired) as refused:
+            made.render()
+    assert made.renderer.worker_fallback is None
+    assert isinstance(refused.value.__cause__, Exception)
+    assert type(refused.value.__cause__).__name__ == "WorkerFailed"
+
+
+def test_a_camera_chosen_before_any_play_leaves_the_render_waiting(tmp_path, no_gpu):
+    """No play waits when ``setup`` puts a camera in the renderer's place:
+    the render still waits for its record, so a blur after it is refused
+    for the host, not as drawn as it runs.
+    """
+    with config_of(tmp_path):
+        made = CameraChosenInSetupThenBlur()
+        with pytest.raises(GpuRequired):
+            made.render()
+    assert made.renderer._live is None
+
+
+@pytest.mark.parametrize(
+    "scene", [CameraSwappedMidScript, DisplayPatchedAndLeft], ids=lambda s: s.__name__
+)
+def test_cameras_the_script_changes_draw_each_play_as_it_was_called(
+    tmp_path, monkeypatch, scene
+):
+    """A camera put in the renderer's place midway, or a display's camera
+    changed and taken off the scene's camera: every frame is the one drawing
+    each play as the script called it draws, byte for byte.
+    """
+    monkeypatch.setattr(scene, "live", True)
+    called, _ = _frames_of(scene, tmp_path / "called", monkeypatch)
+    monkeypatch.setattr(scene, "live", False)
+    waited, made = _frames_of(scene, tmp_path / "waited", monkeypatch)
+    assert len(waited) == len(called) > 0
+    assert waited == called
+    if scene is DisplayPatchedAndLeft:
+        # The display left as its camera changed: the play before waited,
+        # and was drawn once the next began, through the camera it ran with.
+        assert "display_left" in made.renderer._live
 
 
 def test_a_scene_made_and_not_rendered_tells_no_camera_to_draw(tmp_path):

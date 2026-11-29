@@ -680,3 +680,56 @@ class LiveThenAgain(Scene):
             raise Reexecute(1, "the test executes the scene again")
         self.play(FadeIn(Circle(radius=0.5)), run_time=0.2)
         self.play(FadeIn(Dot()), run_time=0.2)
+
+
+class CameraChosenInSetupThenBlur(Scene):
+    """A camera of the engine's put in the renderer's place in ``setup``,
+    before any play, then :class:`BlurredLater`'s plays with the blur on.
+    """
+
+    def setup(self):
+        self.renderer.camera = Camera()
+
+    def construct(self):
+        self.play(Create(Square()), run_time=0.2)
+        blurred_last(self)
+
+
+class CameraSwappedMidScript(Scene):
+    """A play, then the script puts a camera of its own with a red
+    background in the renderer's place, then a play. With ``live`` set, as
+    :class:`CameraCodeMidScript`'s.
+    """
+
+    live = False
+
+    def construct(self):
+        if type(self).live:
+            self.renderer.get_frame()
+        square = Square()
+        self.add(square)
+        self.play(square.animate.shift(LEFT), run_time=0.2)
+        self.renderer.camera = Camera(background_color=RED)
+        self.play(square.animate.shift(RIGHT), run_time=0.2)
+
+
+class DisplayPatchedAndLeft(ZoomedScene):
+    """A zoomed display shown while a dot moves; then the script makes the
+    zoomed camera draw nothing and takes its display off the scene's
+    camera (which the record can't draw on: the render is live from the
+    next play), and the dot moves again. With ``live`` set, as
+    :class:`CameraCodeMidScript`'s.
+    """
+
+    live = False
+
+    def construct(self):
+        if type(self).live:
+            self.renderer.get_frame()
+        dot = Dot(radius=0.3)
+        self.add(dot)
+        self.activate_zooming(animate=False)
+        self.play(dot.animate.shift(0.2 * RIGHT), run_time=0.2)
+        self.zoomed_camera.get_mobjects_to_display = lambda mobjects, *a, **k: []
+        self.renderer.camera.image_mobjects_from_cameras.remove(self.zoomed_display)
+        self.play(dot.animate.shift(0.2 * LEFT), run_time=0.2)

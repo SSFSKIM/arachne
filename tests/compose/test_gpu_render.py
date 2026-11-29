@@ -20,7 +20,13 @@ from arachne.routing import cache_token
 from arachne.server.dispatch import Dispatcher
 from arachne.server.store import Store
 
-from .compose_scenes import BLUR_LATER, BlurredEdge, BlurredLater, SectionedBlur
+from .compose_scenes import (
+    BLUR_LATER,
+    BlurredEdge,
+    BlurredLater,
+    CameraChosenInSetupThenBlur,
+    SectionedBlur,
+)
 from .conftest import PIN, SCENES, SMALL, clear, config_of, snapshot
 from .test_gpu_session import _Software
 
@@ -178,3 +184,14 @@ def test_a_still_of_a_gpu_scene_is_the_stack_s_frame(tmp_path, monkeypatch, soft
     [pixels] = drawn
     saved = np.asarray(Image.open(tmp_path / "media" / found[0]))
     assert np.array_equal(saved, pixels)
+
+
+def test_a_camera_chosen_in_setup_is_drawn_through_the_compositor(tmp_path, software):
+    """No play waited when ``setup`` put the camera in place: the render
+    waits for its record and draws every frame on the gpu route.
+    """
+    made = rendered(CameraChosenInSetupThenBlur, tmp_path)
+    token = cache_token("gpu", software.pin())
+    assert made.renderer._live is None
+    assert all(key.endswith(f"_{token}") for key in made.renderer.animations_hashes)
+    assert software.draws == _frames(made) > 0

@@ -157,6 +157,10 @@ class CairoRenderer:
         #: The cameras told that a read of their picture draws the waiting
         #: plays first (:meth:`_hook`).
         self._hooked: list[Camera] = []
+        #: Every camera the waiting plays paint into, by identity, though it
+        #: left the scene's camera since: each is drawn through as the
+        #: engine made it (:meth:`_draw_in_order`).
+        self._painted: list[Camera] = []
         self._original_skipping_status = skip_animations
         self.skip_animations = skip_animations
         self.animations_hashes: list[str | None] = []
@@ -200,6 +204,14 @@ class CairoRenderer:
     @camera.setter
     def camera(self, camera: Camera) -> None:
         if self._deferred is not None and camera is not self._camera:
+            if not self._deferred:
+                # No play waits, so none is owed to the camera replaced (a
+                # camera chosen in setup, say): the new one is told instead.
+                self._unhook()
+                self._painted.clear()
+                self._camera = camera
+                self._hook()
+                return
             scene = self._scene() if self._scene is not None else None
             if scene is not None:
                 self._draw_here(
@@ -267,6 +279,8 @@ class CairoRenderer:
             if not any(camera is each for each in self._hooked):
                 _on_picture_read(camera, self._camera_read)
                 self._hooked.append(camera)
+            if not any(camera is each for each in self._painted):
+                self._painted.append(camera)
 
     def _unhook(self) -> None:
         """No camera told by :meth:`_hook` is any longer."""
@@ -298,6 +312,7 @@ class CairoRenderer:
         # the same render resumes its own (:meth:`resume`).
         self._live = self._carried = self._route = self._pin = None
         self._unhook()
+        self._painted = []
         # Nothing waits before the script begins (:meth:`begin_script`).
         self._deferred = None
         if config.render_workers > 1:
@@ -781,7 +796,11 @@ class CairoRenderer:
         its cameras running the engine's code alone (:meth:`_camera_code`),
         and is drawn so, whatever the script did to them since.
         """
-        with as_the_engine_made(drawn_cameras(self.camera)):
+        cameras = list(self._painted)
+        for camera in drawn_cameras(self.camera):
+            if not any(camera is each for each in cameras):
+                cameras.append(camera)
+        with as_the_engine_made(cameras):
             # Mapping draws a frame of the record too, which decides the
             # scene's path (frame_ir.painter.camera_path): with the camera
             # the plays ran with.
@@ -906,6 +925,10 @@ class CairoRenderer:
                 # The core refused a frame: the render draws the scene on
                 # Cairo instead, as it would have had it drawn it here.
                 raise Unable(failed.message) from failed
+            if isinstance(failed.error, routing.refusals.Refusal):
+                # A worker could not draw on the route (its device would not
+                # open): the render's own refusal, as raised there.
+                raise failed.error from failed
             raise
         except BaseException:
             writer.discard_streams()
