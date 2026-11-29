@@ -38,6 +38,7 @@ __all__ = [
 
 import contextlib
 import operator
+import weakref
 from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
@@ -141,7 +142,7 @@ class CameraExtras:
         fixed: frozenset[Mobject] = frozenset()
         centers: tuple[tuple[Mobject, np.ndarray], ...] = ()
         if isinstance(camera, ThreeDCamera):
-            fixed = frozenset(camera.fixed_in_frame_mobjects)
+            fixed = _fixed_in_frame(camera)
             orientations = camera.fixed_orientation_mobjects
             centers = (
                 _centers(orientations)
@@ -252,6 +253,32 @@ class CameraExtras:
             }
         if self.displays is not None:
             camera.image_mobjects_from_cameras = list(self.displays)  # type: ignore[attr-defined]
+
+
+#: Per camera, by identity, the last set of mobjects fixed in its frame
+#: observed, while a CameraExtras still holds it.
+_FIXED_IN_FRAME: weakref.WeakValueDictionary[int, frozenset[Mobject]] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _fixed_in_frame(camera: Any) -> frozenset[Mobject]:
+    """The mobjects fixed in ``camera``'s frame now. With the speed levers
+    on, the set last observed of it when it holds the same mobjects: a
+    camera observed at every play holds one set until the set changes,
+    rather than one per observation.
+    """
+    from arachne import config
+
+    now = camera.fixed_in_frame_mobjects
+    if not config.speed_levers:
+        return frozenset(now)
+    last = _FIXED_IN_FRAME.get(id(camera))
+    if last is not None and last == now:
+        return last
+    fixed = frozenset(now)
+    _FIXED_IN_FRAME[id(camera)] = fixed
+    return fixed
 
 
 def _bindings(
