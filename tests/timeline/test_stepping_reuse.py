@@ -165,6 +165,14 @@ def checks(monkeypatch):
     monkeypatch.setattr(ticking, "CHECKS", True)
 
 
+@pytest.fixture
+def unchecked(monkeypatch):
+    """The check mode off, whatever the environment says: the checks do the
+    work these tests count.
+    """
+    monkeypatch.setattr(ticking, "CHECKS", False)
+
+
 # The stepping plan, reused while its structure holds
 
 
@@ -199,7 +207,9 @@ def _reads(monkeypatch) -> list[str]:
 
 
 @pytest.mark.parametrize("levers", [True, False])
-def test_the_structure_is_read_again_only_when_it_changed(monkeypatch, levers):
+def test_the_structure_is_read_again_only_when_it_changed(
+    monkeypatch, unchecked, levers
+):
     """With the levers on, a play reads the structure as it plans at its
     start, once more at its first stepping tick, and once for each plan it
     makes again; off, at every stepping tick and twice for each plan made
@@ -273,7 +283,7 @@ def _observations(monkeypatch) -> list[tuple[bool, int]]:
 
 @pytest.mark.parametrize("levers", [True, False])
 def test_the_camera_is_observed_only_at_the_samples_the_record_keeps(
-    monkeypatch, levers
+    monkeypatch, unchecked, levers
 ):
     seen = _observations(monkeypatch)
     render(MovingFrame, 4, speed_levers=levers)
@@ -288,7 +298,9 @@ def test_a_moving_camera_draws_the_same_with_the_levers_on_and_off(fps, checks):
     _same_with_levers_off(MovingFrame, fps)
 
 
-def test_a_centre_function_is_called_at_every_tick_with_the_levers_on(monkeypatch):
+def test_a_centre_function_is_called_at_every_tick_with_the_levers_on(
+    monkeypatch, unchecked
+):
     """Observing the camera calls the scene's centre function: every tick
     observes it, kept or not, as with the levers off.
     """
