@@ -1589,6 +1589,10 @@ class ManimConfig(MutableMapping):
         ``soft``, soft diffuse light in linear light, smooth across a surface
         and flat across a solid's faces, its parameters
         ``core_light_ambient`` and ``core_light_wrap``.
+        The three are a render's: set them before it (a config file, the
+        command line or a ``tempconfig`` around the render), not from the
+        scene's code while it runs. A play's cache key and the core's painters
+        read them, the painters once when they are built.
         """
         return self._d["core_light"]
 
