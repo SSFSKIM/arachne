@@ -18,7 +18,7 @@ use arachne_core::stream::Stream;
 use arachne_oracle::decide::decide_at_wire;
 use arachne_oracle::out::{AxisBandRow, BandRow, Decisions};
 use arachne_oracle::source;
-use judge::{Entry, Reported};
+use judge::{Candidate, Entry, Reported, check_own, check_read};
 
 const TILE: u32 = 64;
 
@@ -98,26 +98,6 @@ struct Excess {
     oracle: (f64, f64),
 }
 
-/// The checks of one read against one oracle band row at sample `s`.
-fn check_read(depth: f64, err: f64, band: &BandRow, s: usize) -> Option<&'static str> {
-    if band.status[s] != 1 {
-        return None;
-    }
-    let (o, r) = (band.o[s], band.r[s]);
-    if o == f64::NEG_INFINITY || depth == f64::NEG_INFINITY {
-        return (depth != o).then_some("a key of -inf not equal");
-    }
-    // A NaN on either side is an excess too.
-    let within = |v: f64, bound: f64| v.partial_cmp(&bound).is_some_and(|c| c.is_le());
-    if !within(err, r) {
-        return Some("err above R");
-    }
-    if !within((depth - o).abs(), 2.0 * r) {
-        return Some("key beyond 2R");
-    }
-    None
-}
-
 /// What a frame's comparison read: own rows, plane rows, and core entries the oracle has no
 /// fragment for (a coverage question, not this test's).
 #[derive(Debug, Default)]
@@ -132,40 +112,6 @@ struct Tally {
     /// Core reads of a fragment against another with neither an axis row for the pair nor a row
     /// on its record's plane: counted, so none is skipped unseen.
     unmatched_against: usize,
-}
-
-/// Which of an adjusted stroke's two keys over an `Either` fill a core's key matched.
-#[derive(Debug, PartialEq)]
-enum Candidate {
-    Taken,
-    Own,
-}
-
-/// The check of an own read against its row `own` at sample `s` (§6's soundness test of `R`),
-/// with `unadjusted` the stroke's own unadjusted key's row where it is adjusted on its own fill
-/// and the fill's cover is `Either`: there the key passes within `2R` of either key, `R` the
-/// row's (the Either bound). `Ok` names the key matched where there are two.
-fn check_own(
-    depth: f64,
-    err: f64,
-    own: &BandRow,
-    unadjusted: Option<&BandRow>,
-    s: usize,
-) -> Result<Option<Candidate>, &'static str> {
-    let two = unadjusted.filter(|u| own.status[s] == 1 && u.status[s] == 1);
-    match (check_read(depth, err, own, s), two) {
-        (None, None) => Ok(None),
-        (None, Some(_)) => Ok(Some(Candidate::Taken)),
-        (Some("key beyond 2R"), Some(u)) => {
-            let near = (depth - u.o[s]).abs().partial_cmp(&(2.0 * own.r[s]));
-            if near.is_some_and(|c| c.is_le()) {
-                Ok(Some(Candidate::Own))
-            } else {
-                Err("key beyond 2R")
-            }
-        }
-        (Some(what), _) => Err(what),
-    }
 }
 
 #[test]
