@@ -134,16 +134,39 @@ def test_appearance_data_it_does_not_draw_is_listed_as_unused():
         document["extensionsUsed"] = ["KHR_texture_transform"]
 
     assert read_glb(_edited(shiny)).unused == (
-        ("the file", "extension KHR_texture_transform"),
-        ("Red", "metallicFactor"),
-        ("Red", "roughnessFactor"),
-        ("Red", "emissiveFactor"),
-        ("Red", "normalTexture"),
-        ("Red", "alphaMode"),
-        ("Red", "COLOR_0"),
+        (None, "extension KHR_texture_transform"),
+        (0, "metallicFactor"),
+        (0, "roughnessFactor"),
+        (0, "emissiveFactor"),
+        (0, "normalTexture"),
+        (0, "alphaMode"),
+        (0, "COLOR_0"),
     )
     # A plain file has nothing unused; a black emission is no emission.
     assert read_glb(write_glb(_scene())).unused == ()
+
+
+def test_a_vertex_no_triangle_uses_widens_no_box():
+    stray = Primitive(
+        np.vstack([TRIANGLE.positions, [[100.0, 100.0, 100.0]]]),
+        TRIANGLE.triangles,
+        None,
+        0,
+    )
+    scene = GltfScene(
+        (Node(None, 0),), (Mesh(None, (stray,)),), (Material(None),), (0,)
+    )
+    low, high = scene.box()
+    assert (tuple(low), tuple(high)) == ((0.0, 0.0, 0.0), (1.0, 1.0, 0.0))
+
+
+def test_the_writer_leaves_out_empty_arrays():
+    plain = Primitive(TRIANGLE.positions, TRIANGLE.triangles)
+    scene = GltfScene((Node(None, 0),), (Mesh(None, (plain,)),), (), (0,))
+    document, _ = scene_document(scene)
+    assert "materials" not in document
+    assert "material" not in document["meshes"][0]["primitives"][0]
+    assert read_glb(write_glb(scene)) == scene
 
 
 def test_the_distance_to_triangles_is_to_the_nearest_point_of_any():
@@ -184,6 +207,35 @@ def test_a_sparse_accessor_is_refused():
         document["accessors"][0]["sparse"] = {"count": 1}
 
     assert "accessors[0] is sparse" in _reason(_edited(sparse))
+
+
+def test_an_accessor_nothing_reads_is_checked_too():
+    def unread(extra: dict[str, Any]):
+        def edit(document, binary):
+            document["accessors"].append({"bufferView": 0, "count": 1, **extra})
+
+        return edit
+
+    floats = {"componentType": 5126, "type": "VEC3"}
+    assert "accessors[6] is sparse" in _reason(
+        _edited(unread({**floats, "sparse": {}}))
+    )
+    assert "accessors[6] reaches past its buffer view" in _reason(
+        _edited(unread({**floats, "count": 1000}))
+    )
+    assert "accessors[6].componentType is 5127" in _reason(
+        _edited(unread({"componentType": 5127, "type": "VEC3"}))
+    )
+    assert "accessors[6].type is 'VEC5'" in _reason(
+        _edited(unread({"componentType": 5126, "type": "VEC5"}))
+    )
+
+
+def test_a_component_type_written_as_a_float_is_refused_as_unreadable():
+    def floated(document, binary):
+        document["accessors"][0]["componentType"] = 5126.0
+
+    assert "accessors[0].componentType is 5126.0" in _reason(_edited(floated))
 
 
 def test_an_accessor_past_its_buffer_view_is_refused():

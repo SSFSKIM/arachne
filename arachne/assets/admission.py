@@ -49,9 +49,9 @@ A model (the kind ``model``) is admitted by its file and its declared parts
 and anchors, with three checks, measured on the file as it is, in the
 file's own coordinates, without drawing:
 
-- ``model_reads``: the file is a model of the subset the engine reads, and
-  no skin or animation touches a named part (:mod:`.gltf`; what loading
-  refuses as ``model.unreadable``, a named part with no geometry aside);
+- ``model_reads``: the file is a model of the subset the engine reads, with
+  every named part there and moved by no skin or animation: none of what
+  loading refuses as ``model.unreadable`` (:mod:`.gltf`);
 - ``parts_found``: every named part's node is in the file's default scene
   with a triangle under it;
 - ``anchor_off_part``: an anchor farther from its part's triangles than
@@ -60,7 +60,8 @@ file's own coordinates, without drawing:
   on its longer side. An anchor on a part with no geometry is left to
   ``parts_found``.
 
-Where ``model_reads`` fails, the other two are not measured, and fail.
+Where the file cannot be parsed at all, the other two are not measured,
+and fail.
 
 The tool writes nothing but, asked to, the record of what it found into the
 asset's manifest (:func:`write_checks`): the tool version
@@ -127,10 +128,10 @@ from .gltf import (
     Unreadable,
     distance_to_triangles,
     empty_parts,
-    moved_parts,
     parse_glb,
     part_geometry,
     part_nodes,
+    part_problems,
 )
 from .joins import ENGINE_LIMIT
 from .manifest import (
@@ -143,7 +144,16 @@ from .manifest import (
     normalised,
     read_json,
 )
-from .reader import CHECKS, TOOL, Asset, checks_for, raster_files, read_asset, read_file
+from .reader import (
+    CHECKS,
+    TOOL,
+    Asset,
+    ModelSnapshot,
+    checks_for,
+    raster_files,
+    read_file,
+    read_for_admission,
+)
 from .rig import Rig, unadmitted_rig
 
 #: The longer side of every mask, in pixels.
@@ -253,28 +263,37 @@ def _by_name(result: CheckResult) -> str:
     return result.name
 
 
-def admit(asset: Asset | str | os.PathLike[str]) -> AdmissionReport:
+def admit(
+    asset: Asset | ModelSnapshot | str | os.PathLike[str],
+) -> AdmissionReport:
     """Draw ``asset`` (an :class:`~.reader.Asset`, or a reference
     :func:`~.reader.load_asset` takes, read without asking for its
     admission) at every pose the module names, and run the three checks; or
-    decode the frames of a media asset and run its two. What makes the
-    asset unreadable is raised as loading raises it. The poses are drawn one
-    at a time: only the default pose's masks and the current pose's are
+    decode the frames of a media asset and run its two; or check a model's
+    file. What makes the asset unreadable is raised as loading raises it,
+    but a model's file, which ``model_reads`` checks. The poses are drawn
+    one at a time: only the default pose's masks and the current pose's are
     held.
+
+    A model is checked on the one read of its file that its digest is taken
+    of (:class:`~.reader.ModelSnapshot`): a loaded model is read again from
+    its directory for that, so the report attests the bytes it measured,
+    whatever they are now.
     """
-    if not isinstance(asset, Asset):
-        asset = read_asset(asset, parse_model=False)
-    manifest = asset.manifest
-    if manifest.kind == MODEL_KIND:
-        assert manifest.model is not None
-        data = read_file(asset.directory, normalised(manifest.model.file), asset.name)
+    if isinstance(asset, Asset) and asset.kind == MODEL_KIND:
+        asset = read_for_admission(asset.directory)
+    elif not isinstance(asset, (Asset, ModelSnapshot)):
+        asset = read_for_admission(asset)
+    if isinstance(asset, ModelSnapshot):
+        manifest = asset.manifest
         return AdmissionReport(
             manifest.name,
             manifest.version,
             manifest.kind,
             asset.digest,
-            model_results(manifest, data),
+            model_results(manifest, asset.data),
         )
+    manifest = asset.manifest
     if manifest.kind in MEDIA_KINDS:
         assert manifest.media is not None
         results = _frame_checks(asset, manifest.media)
@@ -774,9 +793,10 @@ class _Anchors:
 def model_results(manifest: Manifest, data: bytes) -> tuple[CheckResult, ...]:
     """``model_reads``, ``parts_found`` and ``anchor_off_part`` of the
     model whose manifest is ``manifest`` and whose file holds ``data``. A
-    check's ``worst`` is how many parts fail it (``model_reads``: 1 when it
-    fails), or the farthest an anchor lies from its part, in the file's
-    units; its ``pose`` names the first part or anchor that fails.
+    check's ``worst`` is how many problems it found (``model_reads``: 1
+    for a file that does not parse), or the farthest an anchor lies from its
+    part, in the file's units; ``anchor_off_part``'s ``pose`` names that
+    anchor.
     """
     model = manifest.model
     assert model is not None
@@ -787,8 +807,7 @@ def model_results(manifest: Manifest, data: bytes) -> tuple[CheckResult, ...]:
     except Unreadable as error:
         reason = error.reason
     else:
-        moved = moved_parts(scene, parts)
-        reason = moved[0] if moved else None
+        reason = None
     if reason is not None:
         return (
             CheckResult("model_reads", False, 1, None, reason),
@@ -797,6 +816,14 @@ def model_results(manifest: Manifest, data: bytes) -> tuple[CheckResult, ...]:
                 for name in ("parts_found", "anchor_off_part")
             ),
         )
+    problems = part_problems(scene, parts)
+    reads = CheckResult(
+        "model_reads",
+        not problems,
+        len(problems),
+        None,
+        problems[0] if problems else None,
+    )
     empty = empty_parts(scene, parts)
     found = CheckResult(
         "parts_found",
@@ -823,7 +850,7 @@ def model_results(manifest: Manifest, data: bytes) -> tuple[CheckResult, ...]:
                     f" file's units (allowed {allowed:g})"
                 )
     anchors = CheckResult("anchor_off_part", failure is None, worst, where, failure)
-    return (CheckResult("model_reads", True, 0, None), found, anchors)
+    return (reads, found, anchors)
 
 
 # The frame checks

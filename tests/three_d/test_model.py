@@ -1,4 +1,4 @@
-"""Model import (B6), clause by clause. What needs no drawing is here: a
+"""Model import, clause by clause. What needs no drawing is here: a
 model file that cannot be read is a named finding, never an empty space;
 material data the engine does not use is reported once, as a named finding;
 and two materials under one node stay two primitives in their two colours.

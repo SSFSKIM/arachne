@@ -281,9 +281,10 @@ class GltfScene:
     index, and ``roots``, the nodes of the file's default scene. ``skins``
     holds each skin's joint nodes and ``animated`` every node an animation
     moves, for :func:`part_problems`; ``unused``, each piece of appearance
-    data the engine does not draw, as ``(where, field)``: ``where`` a
-    material's label (its name, else ``#`` and its index), or ``"the
-    file"``.
+    data the engine does not draw, as ``(material, field)``: ``material``
+    the index of the material that carries it, or ``None`` for the file
+    itself (an extension it uses, vertex colours under glTF's default
+    material).
     """
 
     nodes: tuple[Node, ...]
@@ -292,7 +293,7 @@ class GltfScene:
     roots: tuple[int, ...]
     skins: tuple[tuple[int, ...], ...] = ()
     animated: tuple[int, ...] = ()
-    unused: tuple[tuple[str, str], ...] = field(default=())
+    unused: tuple[tuple[int | None, str], ...] = field(default=())
 
     def parents(self) -> dict[int, int]:
         """Each node that has a parent, and its parent."""
@@ -327,11 +328,15 @@ class GltfScene:
 
     def box(self) -> tuple[np.ndarray, np.ndarray] | None:
         """The lowest and highest corner of every triangle's corners in the
-        default scene, in the file's coordinates; ``None`` for a model with
-        no geometry.
+        default scene, in the file's coordinates (a vertex no triangle uses
+        is not drawn, and widens nothing); ``None`` for a model with no
+        triangle.
         """
         corners = [
-            _moved(self.world(index), primitive.positions)
+            _moved(
+                self.world(index),
+                primitive.positions[np.unique(primitive.triangles)],
+            )
             for index in self.in_model()
             for primitive in self._primitives(index)
         ]
@@ -378,9 +383,18 @@ def read_glb(data: bytes) -> GltfScene:
 
 
 def parse_glb(data: bytes) -> GltfScene:
-    """As :func:`read_glb`, raising :class:`Unreadable` instead."""
+    """As :func:`read_glb`, raising :class:`Unreadable` instead. A file is
+    checked member by member, each refusal with its reason; the last net
+    names any other way a file's members fail to fit together as unreadable
+    too, never an error of the reader's own.
+    """
     document, binary = _container(data)
-    return _Document(document, binary).scene()
+    try:
+        return _Document(document, binary).scene()
+    except Unreadable:
+        raise
+    except (TypeError, ValueError, KeyError, IndexError, AttributeError) as error:
+        _no(f"its members do not fit together ({type(error).__name__}: {error})")
 
 
 def _container(data: bytes) -> tuple[Mapping[str, Any], bytes | None]:
@@ -428,6 +442,22 @@ def _container(data: bytes) -> tuple[Mapping[str, Any], bytes | None]:
     return document, binary
 
 
+@dataclass(frozen=True)
+class _Layout:
+    """Where an accessor's values lie: its ``component`` and element
+    ``kind``, ``count`` elements from byte ``offset`` of the buffer, each
+    ``stride`` bytes after the last; ``strided``, whether its view gives a
+    stride.
+    """
+
+    component: int
+    kind: str
+    count: int
+    offset: int
+    stride: int
+    strided: bool
+
+
 class _Document:
     """Reads one glTF document with its binary chunk into a scene."""
 
@@ -436,7 +466,9 @@ class _Document:
         self.binary = binary
         #: The file's one buffer, once read.
         self.buffer = b""
-        self.unused: dict[tuple[str, str], None] = {}
+        self.unused: dict[tuple[int | None, str], None] = {}
+        #: Every accessor's layout, checked before any is read.
+        self.layouts: list[_Layout] = []
 
     # Values
 
@@ -483,8 +515,11 @@ class _Document:
             names = ", ".join(str(name) for name in required)
             _no(f"it requires the extensions {names}, which the engine does not read")
         for name in self.array(document, "extensionsUsed", "the document"):
-            self.unused[("the file", f"extension {name}")] = None
+            self.unused[(None, f"extension {name}")] = None
         self.buffer = self.buffers()
+        self.layouts = [
+            self.layout(a, i) for i, a in enumerate(self.objects("accessors"))
+        ]
         materials = tuple(
             self.material(m, i) for i, m in enumerate(self.objects("materials"))
         )
@@ -550,7 +585,7 @@ class _Document:
 
     def material(self, value: Mapping[str, Any], i: int) -> Material:
         name = value.get("name") if isinstance(value.get("name"), str) else None
-        label = name if name is not None else f"#{i}"
+        label = i
         pbr = value.get("pbrMetallicRoughness", {})
         if not isinstance(pbr, dict):
             _no(f"materials[{i}].pbrMetallicRoughness is not an object")
@@ -620,12 +655,7 @@ class _Document:
                 _no(f"{at} has {len(normals)} normals for {len(positions)} positions")
         for name in attributes:
             if isinstance(name, str) and name.startswith("COLOR_"):
-                label = (
-                    "the default material"
-                    if material is None
-                    else self._label(material)
-                )
-                self.unused[(label, name)] = None
+                self.unused[(material, name)] = None
         if "indices" in value:
             indices = self.accessor(value["indices"], f"{at}.indices", "indices")
             indices = indices.reshape(-1)
@@ -640,38 +670,34 @@ class _Document:
             _no(f"{at} has {len(indices)} indices, which is not whole triangles")
         return Primitive(positions, indices.reshape(-1, 3), normals, material)
 
-    def _label(self, material: int) -> str:
-        name = self.objects("materials")[material].get("name")
-        return name if isinstance(name, str) else f"#{material}"
-
     def vec3(self, index: Any, at: str) -> np.ndarray:
         values = self.accessor(index, at, "vec3")
         if not np.isfinite(values).all():
             _no(f"{at} holds a number that is not finite")
         return values
 
-    def accessor(self, index: Any, at: str, use: str) -> np.ndarray:
-        """The values of the accessor ``index``, read as ``use`` (``vec3``,
-        three floats each; ``indices``, one unsigned integer each) takes.
+    def layout(self, accessor: Mapping[str, Any], i: int) -> _Layout:
+        """Where the accessor ``accessors[i]`` lies in the file's buffer,
+        checked whether or not anything reads it: not sparse, with a buffer
+        view, of a component and element type glTF has, and inside its
+        buffer view and the buffer.
         """
-        accessors = self.objects("accessors")
-        i = self.index(index, len(accessors), at)
-        accessor = accessors[i]
         name = f"accessors[{i}]"
         if "sparse" in accessor:
             _no(f"{name} is sparse, which the engine does not read")
         if "bufferView" not in accessor:
             _no(f"{name} has no buffer view, so no data of its own")
         component = accessor.get("componentType")
+        if (
+            isinstance(component, bool)
+            or not isinstance(component, int)
+            or component not in _COMPONENTS
+        ):
+            _no(f"{name}.componentType is {component!r}, not a component type of glTF")
         kind = accessor.get("type")
-        if use == "vec3" and (component, kind) != (5126, "VEC3"):
-            _no(f"{name}, read at {at}, is not of three floats each")
-        if use == "indices" and (component not in _INDEX_TYPES or kind != "SCALAR"):
-            _no(f"{name}, read at {at}, is not of unsigned integer indices")
-        assert isinstance(component, int)
-        assert isinstance(kind, str)
-        dtype = _COMPONENTS[component]
-        width = _WIDTHS[kind]
+        if not isinstance(kind, str) or kind not in _WIDTHS:
+            _no(f"{name}.type is {kind!r}, not an element type of glTF")
+        dtype, width = _COMPONENTS[component], _WIDTHS[kind]
         count = self.count(accessor.get("count"), f"{name}.count")
         views = self.objects("bufferViews")
         view = views[
@@ -683,21 +709,38 @@ class _Document:
             _no(f"{name}'s buffer view reaches past the file's buffer")
         element = dtype.itemsize * width
         stride = view.get("byteStride", element)
-        if use == "indices" and "byteStride" in view:
-            _no(f"{name}'s buffer view has a byteStride, which indices never have")
         if isinstance(stride, bool) or not isinstance(stride, int) or stride < element:
             _no(f"{name}'s buffer view has a byteStride shorter than its elements")
         offset = self.count(accessor.get("byteOffset", 0), f"{name}.byteOffset")
         if count and offset + stride * (count - 1) + element > length:
             _no(f"{name} reaches past its buffer view")
-        if not count:
+        return _Layout(
+            component, kind, count, start + offset, stride, "byteStride" in view
+        )
+
+    def accessor(self, index: Any, at: str, use: str) -> np.ndarray:
+        """The values of the accessor ``index``, read as ``use`` (``vec3``,
+        three floats each; ``indices``, one unsigned integer each) takes.
+        """
+        i = self.index(index, len(self.layouts), at)
+        layout = self.layouts[i]
+        name = f"accessors[{i}]"
+        if use == "vec3" and (layout.component, layout.kind) != (5126, "VEC3"):
+            _no(f"{name}, read at {at}, is not of three floats each")
+        if use == "indices":
+            if layout.component not in _INDEX_TYPES or layout.kind != "SCALAR":
+                _no(f"{name}, read at {at}, is not of unsigned integer indices")
+            if layout.strided:
+                _no(f"{name}'s buffer view has a byteStride, which indices never have")
+        dtype, width = _COMPONENTS[layout.component], _WIDTHS[layout.kind]
+        if not layout.count:
             return np.zeros((0, width), dtype=dtype)
         values = np.ndarray(
-            shape=(count, width),
+            shape=(layout.count, width),
             dtype=dtype,
             buffer=self.buffer,
-            offset=start + offset,
-            strides=(stride, dtype.itemsize),
+            offset=layout.offset,
+            strides=(layout.stride, dtype.itemsize),
         )
         return np.array(values)
 
@@ -1026,24 +1069,28 @@ def scene_document(scene: GltfScene) -> tuple[dict[str, Any], bytes]:
         if node.matrix != _IDENTITY:
             written["matrix"] = list(node.matrix)
         nodes.append(written)
+    materials = [
+        _named(
+            {"pbrMetallicRoughness": {"baseColorFactor": list(m.base_color)}},
+            m.name,
+        )
+        for m in scene.materials
+    ]
     document: dict[str, Any] = {
         "asset": {"version": "2.0"},
         "scene": 0,
         "scenes": [{"nodes": list(scene.roots)}],
+    }
+    arrays = {
         "nodes": nodes,
         "meshes": meshes,
-        "materials": [
-            _named(
-                {"pbrMetallicRoughness": {"baseColorFactor": list(m.base_color)}},
-                m.name,
-            )
-            for m in scene.materials
-        ],
+        "materials": materials,
         "accessors": accessors,
         "bufferViews": views,
+        "buffers": [{"byteLength": len(binary)}] if binary else [],
     }
-    if binary:
-        document["buffers"] = [{"byteLength": len(binary)}]
+    # glTF's arrays, where present, hold one item or more.
+    document.update({key: items for key, items in arrays.items() if items})
     return document, bytes(binary)
 
 

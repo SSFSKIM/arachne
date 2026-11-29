@@ -159,18 +159,20 @@ def test_a_good_model_passes_its_three_checks():
 
 
 @pytest.mark.parametrize("name", sorted(models.DEFECTS))
-def test_each_planted_model_defect_fails_its_own_check_and_no_other(name):
-    """Where the file cannot be read, the two checks after it are not
-    measured, and fail with it.
+def test_each_planted_model_defect_fails_its_own_checks_and_no_other(name):
+    """Where the file cannot be parsed, the two checks after it are not
+    measured, and fail with it; a part with no geometry is both unreadable
+    and not found, each check with its own diagnosis.
     """
     report = admit(models.provision(name))
-    check = models.DEFECTS[name]
     failing = [r.name for r in report.results if not r.passed]
-    if check == "model_reads":
-        assert failing == list(MODEL_CHECKS)
+    assert failing == list(models.DEFECTS[name])
+    if name in ("truncated-model", "two-file-model"):
         assert all(r.failure.startswith("not measured: ") for r in report.results[1:])
-    else:
-        assert failing == [check]
+    if name == "missing-part":
+        reads, found = report.results[:2]
+        assert "a named part with no geometry under it" in reads.failure
+        assert found.failure.startswith("the part lid is the node 1")
     recorded = json.loads((models.provision(name) / "manifest.json").read_text())
     assert recorded["checks"] == report.checks()
 
@@ -211,6 +213,28 @@ def test_the_tool_admits_a_model_and_fails_a_planted_one():
     assert "FAIL model_reads: it ends after" in done.stdout
 
 
+def test_admission_checks_the_bytes_it_hashes(tmp_path):
+    """A model is admitted on one read of its file: changed between that
+    read and the checks, or after it was loaded, the report attests the
+    bytes it measured.
+    """
+    from arachne.assets.reader import read_for_admission
+
+    directory = _copied(tmp_path, "nested-box")
+    loaded = load_asset(directory)
+    snapshot = read_for_admission(directory)
+    cut = models.build("truncated-model")["truncated-model.glb"]
+    (directory / "nested-box.glb").write_bytes(cut)
+    report = admit(snapshot)
+    assert report.passed
+    assert report.digest == snapshot.digest == loaded.digest
+    # The loaded asset is read again, as it now is.
+    again = admit(loaded)
+    assert not again.result("model_reads").passed
+    assert again.digest != loaded.digest
+    assert again.digest == read_for_admission(directory).digest
+
+
 def test_a_model_fixture_is_written_where_the_process_keeps_it():
     directory = models.provision("nested-box")
     assert FIXTURES not in directory.parents
@@ -224,3 +248,31 @@ def test_an_unknown_fixture_names_the_model_fixtures_too():
     error = refused("asset.manifest_missing", lambda: load_asset("fixture:nested"))
     assert "nested-box" in str(error)
     assert "lidded-box" in str(error)
+
+
+def test_the_note_keeps_a_material_named_like_the_files_marker(monkeypatch):
+    """The file's own unused data and a material's are told apart by what
+    carries them, not by a label a material's name could take.
+    """
+    import dataclasses
+
+    import arachne.lint.raised as raised
+    import arachne.timeline.recorder as recorder
+    from arachne.assets import reader
+    from arachne.assets.gltf import Material
+
+    shiny = load_asset("fixture:shiny-box")
+    renamed = dataclasses.replace(
+        shiny.gltf, materials=(Material("the file", (0.75, 0.75, 0.5, 1.0)),)
+    )
+    notes: list[tuple[str, dict]] = []
+    monkeypatch.setattr(recorder, "running", lambda: object())
+    monkeypatch.setattr(
+        raised, "found", lambda code, what, detail: notes.append((what, detail))
+    )
+    reader._material_note(dataclasses.replace(shiny, gltf=renamed), "a model")
+    ((what, detail),) = notes
+    assert detail["materials"] == ["the file"]
+    assert "the material the file (metallicFactor" in what
+    assert "; the file (extension KHR_materials_clearcoat)" not in what
+    assert what.count("extension KHR_materials_clearcoat") == 2

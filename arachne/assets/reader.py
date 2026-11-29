@@ -64,12 +64,14 @@ __all__ = [
     "FIXTURES",
     "MEDIA_CHECKS",
     "MODEL_CHECKS",
+    "ModelSnapshot",
     "RASTER_CHECKS",
     "TOOL",
     "Asset",
     "checks_for",
     "load_asset",
     "read_file",
+    "read_for_admission",
 ]
 
 import os
@@ -152,8 +154,7 @@ class Asset:
     #: The part files' shared ``viewBox``, ``None`` when they have none.
     canvas: tuple[float, ...] | None
     _shapes: Mapping[tuple[str, ...], tuple[VMobject, ...]]
-    #: A model's file, read (:mod:`.gltf`); ``None`` for any other kind,
-    #: and for a model the admission tool reads without parsing it.
+    #: A model's file, read (:mod:`.gltf`); ``None`` for any other kind.
     gltf: GltfScene | None = None
 
     @property
@@ -252,13 +253,56 @@ def checks_for(manifest: Manifest) -> tuple[str, ...]:
     return RASTER_CHECKS if "raster" in manifest.requires else CHECKS
 
 
-def read_asset(ref: str | os.PathLike[str], *, parse_model: bool = True) -> Asset:
+@dataclass(frozen=True, eq=False)
+class ModelSnapshot:
+    """A model asset as the admission tool reads it: its manifest and its
+    file's bytes, read once, and the digest of those very bytes, so that a
+    record attests what was measured. It is not an asset: nothing loads or
+    draws it.
+    """
+
+    directory: Path
+    manifest: Manifest
+    digest: str
+    data: bytes
+
+    @property
+    def name(self) -> str:
+        """The asset's name."""
+        return self.manifest.name
+
+
+def read_asset(ref: str | os.PathLike[str]) -> Asset:
     """The asset ``ref`` names, checked and read whole as :func:`load_asset`
-    reads it, its admission left unasked: the admission tool's own entry
-    (:mod:`.admission`), which admits what it reads. An asset it gives loads,
-    and makes a rig, only once admitted. With ``parse_model`` false, a
-    model's file is read and digested and not parsed (its ``gltf`` is
-    ``None``): the admission tool's ``model_reads`` parses it.
+    reads it, its admission left unasked. An asset it gives loads, and makes
+    a rig, only once admitted.
+    """
+    label, directory, manifest, contents = _read_whole(ref)
+    return _asset(label, directory, manifest, contents)
+
+
+def read_for_admission(ref: str | os.PathLike[str]) -> Asset | ModelSnapshot:
+    """The asset ``ref`` names, read once for the admission tool
+    (:mod:`.admission`): a model as a :class:`ModelSnapshot`, its file
+    unparsed (``model_reads`` parses those bytes); any other kind as
+    :func:`read_asset` reads it.
+    """
+    label, directory, manifest, contents = _read_whole(ref)
+    if manifest.model is not None:
+        return ModelSnapshot(
+            directory,
+            manifest,
+            digest(manifest.document, contents),
+            contents[normalised(manifest.model.file)],
+        )
+    return _asset(label, directory, manifest, contents)
+
+
+def _read_whole(
+    ref: str | os.PathLike[str],
+) -> tuple[str, Path, Manifest, dict[str, bytes]]:
+    """The asset ``ref`` names, as asked for, its directory, its manifest
+    checked, and every file it names, read once.
     """
     label = os.fspath(ref)
     directory = _directory(label)
@@ -279,18 +323,24 @@ def read_asset(ref: str | os.PathLike[str], *, parse_model: bool = True) -> Asse
                 file=file,
             )
         contents[key] = _bytes(directory, key, label)
+    return label, directory, manifest, contents
+
+
+def _asset(
+    label: str, directory: Path, manifest: Manifest, contents: dict[str, bytes]
+) -> Asset:
+    """The asset read as ``contents`` (its files' bytes, by normalised
+    path), whole: a model's file parsed from those bytes.
+    """
     if manifest.model is not None:
         model = manifest.model
-        scene = None
-        if parse_model:
-            scene = read_model(contents[normalised(model.file)], model, label)
         return Asset(
             directory,
             manifest,
             digest(manifest.document, contents),
             None,
             MappingProxyType({}),
-            scene,
+            read_model(contents[normalised(model.file)], model, label),
         )
     if manifest.kind in MEDIA_KINDS:
         from ..mobject.media.frames import refuse_unadmitted_form
@@ -362,13 +412,19 @@ def _material_note(asset: Asset, label: str) -> None:
     """
     if asset.gltf is None or not asset.gltf.unused:
         return
-    fields: dict[str, list[str]] = {}
+    materials = asset.gltf.materials
+    fields: dict[int | None, list[str]] = {}
     for where, field in asset.gltf.unused:
         fields.setdefault(where, []).append(field)
+
+    def named(index: int) -> str:
+        name = materials[index].name
+        return name if name is not None else f"#{index}"
+
     listed = "; ".join(
-        f"{where if where.startswith('the ') else f'the material {where}'}"
-        f" ({', '.join(named)})"
-        for where, named in fields.items()
+        ("the file" if where is None else f"the material {named(where)}")
+        + f" ({', '.join(found)})"
+        for where, found in fields.items()
     )
     what = (
         f"the model {label} carries appearance data the engine does not use, and"
@@ -376,7 +432,7 @@ def _material_note(asset: Asset, label: str) -> None:
     )
     detail = {
         "asset": label,
-        "materials": sorted(w for w in fields if not w.startswith("the ")),
+        "materials": sorted({named(w) for w in fields if w is not None}),
         "fields": sorted({field for _, field in asset.gltf.unused}),
     }
     from ..timeline.recorder import running

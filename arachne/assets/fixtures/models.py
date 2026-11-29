@@ -19,13 +19,15 @@ calls it for ``fixture:<name>``, and then loads the asset as any other.
   the core are children of the shell. Two anchors: ``core-top``, the middle
   of the core's top, and ``lid-edge``, the middle of the lid's free edge.
 
-Five more each carry one defect (:data:`DEFECTS`):
+Five more each carry one defect; the first four fail admission
+(:data:`DEFECTS`):
 
-- ``truncated-model``: ``nested-box``'s file cut short (``model_reads``);
+- ``truncated-model``: ``nested-box``'s file cut short (``model_reads``,
+  the other two unmeasured);
 - ``two-file-model``: ``nested-box`` in glTF's two-file form, a ``.gltf``
-  text and its ``.bin`` (``model_reads``);
+  text and its ``.bin`` (likewise);
 - ``missing-part``: ``nested-box`` whose lid node lost its mesh
-  (``parts_found``);
+  (``model_reads`` and ``parts_found``);
 - ``stray-anchor``: ``nested-box`` whose ``core-top`` floats above the core
   (``anchor_off_part``);
 - ``shiny-box``: a unit cube whose one material carries metallic,
@@ -68,13 +70,15 @@ NAMES = (
     "stray-anchor",
     "shiny-box",
 )
-#: The model fixtures that carry a defect admission finds, and the check
-#: that finds it; where ``model_reads`` fails the other two are not measured.
+#: The model fixtures that carry a defect admission finds, and the checks it
+#: fails: a file that cannot be parsed leaves the other two unmeasured, and
+#: a part with no geometry is unreadable (``model_reads``) as well as not
+#: found (``parts_found``).
 DEFECTS = {
-    "truncated-model": "model_reads",
-    "two-file-model": "model_reads",
-    "missing-part": "parts_found",
-    "stray-anchor": "anchor_off_part",
+    "truncated-model": ("model_reads", "parts_found", "anchor_off_part"),
+    "two-file-model": ("model_reads", "parts_found", "anchor_off_part"),
+    "missing-part": ("model_reads", "parts_found"),
+    "stray-anchor": ("anchor_off_part",),
 }
 #: Each fixture's digest, as its admission record attests it.
 DIGESTS = {
