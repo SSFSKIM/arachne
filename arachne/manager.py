@@ -402,6 +402,8 @@ class Manager(Generic[SceneT]):
             # process at exit.
             self.file_writer.abort_encode_jobs()
             timeline.abandon_run()
+            # Nothing of the stopped script waits to be drawn.
+            self.renderer.abandon()
             raise
         timeline.end_run()
 

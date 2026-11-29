@@ -71,7 +71,9 @@ class GpuRequired(Refusal):
 class GpuLive(Refusal):
     """``render.gpu_live``: a scene holding a GPU-only capability whose frames
     are drawn before its record is complete, which only Cairo does. Nothing
-    is written. ``cause`` is why it draws as it runs (``Record.refusal``).
+    is written. ``cause`` is why it draws as it runs: the record's own
+    refusal (``Record.refusal``), or what made a render's execution draw
+    before its script ended (a frame the scene's code read, say).
     """
 
     code = "render.gpu_live"

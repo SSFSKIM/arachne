@@ -572,15 +572,17 @@ class Dispatcher:
         own when it was executed so. ``workers`` draw it (by default, as the
         session's configuration says): above 1, in a process of its own. A
         scene whose code found what refuses drawing it, or on the ``gpu``
-        route, is refused before anything of it runs
-        (:meth:`.compose.session.Refusals.refuse_render`).
+        route drawn as it runs or on a host with no GPU, is refused before
+        anything of it runs (:meth:`.compose.session.Refusals.refuse_here`);
+        any other render draws on the session's route, which it carries.
         """
         assert self._opened is not None
         # Refused before anything of it runs: for what the scene's code found
         # that refuses drawing it (every render of it, the plays before the
         # finding too), then for its gpu route. Read from the session's whole
         # record and route, or from what the store kept of them.
-        self.refusals().refuse_render()
+        refusals = self.refusals()
+        refusals.refuse_here()
         file, scene, _ = self._opened
         config = {**self._config, **rendering.quality_options(quality)}
         key = self._execution_key(config)
@@ -605,6 +607,7 @@ class Dispatcher:
             linted=self._linted == (self.generation, key),
             workers=workers,
             running=self._running,
+            route=refusals.route,
         )
 
     def _execution_key(self, config: dict[str, Any]) -> str:

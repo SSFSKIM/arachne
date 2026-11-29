@@ -332,14 +332,19 @@ def test_a_frame_the_script_reads_is_one_process_s(tmp_path, scene, unread):
     assert two["movie"]["frames"] == one["drawn"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="a frame read from the camera itself does not reach the renderer"
-    " (tech-debt-tracker.md, Render workers)",
-)
 def test_a_frame_read_from_the_camera_is_one_process_s(tmp_path):
+    """Read from the camera itself, which the renderer does not see, the
+    frame is one process's too: the camera's picture, read while plays
+    wait, is drawn first.
+    """
     one, two = renders(tmp_path, "CameraImageGot", [at(1), at(2)])
     drawn_here(one)
+    drawn_here(two)
+    assert "reads its camera's picture" in two["fallback"]
+    assert two["movie"]["frames"] == one["drawn"]
+    # The same scene reading no frame is drawn by the workers.
+    one, two = renders(tmp_path, "FrameNotRead", [at(1), at(2)])
+    drawn_by_workers(two, 2)
     assert two["movie"]["frames"] == one["drawn"]
 
 

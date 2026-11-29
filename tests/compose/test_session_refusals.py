@@ -11,7 +11,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from arachne.compose import guard
 from arachne.compose.stack import Unsupported as StackUnsupported
 from arachne.lint.keyframes import _refusals_apart
 from arachne.lint.raised import RaisedFinding
@@ -148,17 +147,12 @@ def _open(scene: str) -> Dispatcher:
     return server
 
 
-@pytest.mark.parametrize(
-    ("host", "reason", "cause"),
-    [
-        ("no_gpu", "render.gpu_required", None),
-        ("a_gpu", "render.gpu_live", guard.RECORD_FIRST),
-    ],
-)
-def test_a_clip_of_a_play_holding_nothing_is_refused_before_it_renders(
-    tmp_path, request, never_rendered, host, reason, cause
+def test_with_no_gpu_a_clip_of_a_play_holding_nothing_is_refused_before_it_renders(
+    tmp_path, never_rendered, no_gpu
 ):
-    request.getfixturevalue(host)
+    """The clip's prefix of the script holds no capability; the session's
+    complete record does, and the clip carries its route.
+    """
     server = _open("EffectLast")
     try:
         with pytest.raises(RpcError) as refused:
@@ -167,9 +161,7 @@ def test_a_clip_of_a_play_holding_nothing_is_refused_before_it_renders(
             )
     finally:
         server.handle("close", {})
-    assert refused.value.data["reason"] == reason
-    if cause is not None:
-        assert cause in refused.value.data["message"]
+    assert refused.value.data["reason"] == "render.gpu_required"
     assert snapshot(tmp_path) == {}
 
 
@@ -190,7 +182,6 @@ def never_executed(monkeypatch):
     ("scene", "host", "reason"),
     [
         ("EffectLast", "no_gpu", "render.gpu_required"),
-        ("EffectLast", "a_gpu", "render.gpu_live"),
         ("LiveLayer", "a_gpu", "render.gpu_live"),
     ],
 )

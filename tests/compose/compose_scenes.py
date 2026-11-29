@@ -4,6 +4,8 @@ scripts, for the compose tests.
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 from arachne import (
@@ -29,6 +31,11 @@ from arachne import (
 from arachne.compose.layer import LayerSpec, set_focus, set_layer
 from arachne.routing import declare
 from tests.diagram.zoom_out_scenes import ZoomPastAPicture
+from tests.renderer.workers_scenes import (
+    CameraImageGot,
+    FrameGot,
+    SkippedStaticFrameGot,
+)
 
 
 class LastPlay(Scene):
@@ -385,3 +392,95 @@ class ZoomPastAPictureOnGpu(ZoomPastAPicture):
         set_layer(unseen, LayerSpec(blur=0.1))
         self.add(unseen)
         super().construct()
+
+
+# Renders routed from the complete record.
+
+#: The environment variable :class:`BlurredLater`'s switch reads: a session
+#: and a server execute this file afresh, and read it as a render does.
+BLUR_LATER = "ARACHNE_TEST_BLUR_LATER"
+
+
+class BlurredLater(Scene):
+    """A square drawn in, then a circle faded in. With its switch on (the
+    environment's :data:`BLUR_LATER` set to ``1``) the circle is blurred,
+    and nothing else differs: the first play is the same either way.
+    """
+
+    def construct(self):
+        self.play(Create(Square()))
+        circle = Circle()
+        if os.environ.get(BLUR_LATER) == "1":
+            set_layer(circle, LayerSpec(blur=0.2))
+        self.play(FadeIn(circle))
+
+
+class SquareDrawnIn(Scene):
+    """:class:`BlurredLater`'s first play alone."""
+
+    def construct(self):
+        self.play(Create(Square()))
+
+
+class Sectioned(Scene):
+    """Three plays in two sections: the first alone, then two."""
+
+    def construct(self):
+        square = Square()
+        self.play(Create(square), run_time=0.2)
+        self.next_section("second")
+        self.play(square.animate.shift(RIGHT), run_time=0.2)
+        self.play(FadeIn(Circle()), run_time=0.2)
+
+
+class SectionedBlur(Scene):
+    """A play, then a second section whose play fades in a blurred circle."""
+
+    def construct(self):
+        self.play(Create(Square()), run_time=0.2)
+        self.next_section("second")
+        circle = Circle()
+        set_layer(circle, LayerSpec(blur=0.2))
+        self.play(FadeIn(circle), run_time=0.2)
+
+
+def blurred_last(scene: Scene) -> None:
+    """A last play of ``scene``: a circle holding a blur faded in."""
+    circle = Circle(radius=0.4)
+    declare(circle, "effect.blur")
+    scene.play(FadeIn(circle), run_time=0.2)
+
+
+class FrameGotThenBlur(FrameGot):
+    """:class:`~tests.renderer.workers_scenes.FrameGot`, then a blur."""
+
+    def construct(self):
+        super().construct()
+        blurred_last(self)
+
+
+class SkippedStaticFrameGotThenBlur(SkippedStaticFrameGot):
+    """:class:`~tests.renderer.workers_scenes.SkippedStaticFrameGot`, then a
+    blur.
+    """
+
+    def construct(self):
+        super().construct()
+        blurred_last(self)
+
+
+class CameraImageGotThenBlur(CameraImageGot):
+    """:class:`~tests.renderer.workers_scenes.CameraImageGot`, then a blur."""
+
+    def construct(self):
+        super().construct()
+        blurred_last(self)
+
+
+class FrameWrittenThenBlur(Scene):
+    """A play, a frame the script writes itself, then a blur."""
+
+    def construct(self):
+        self.play(Create(Square()), run_time=0.2)
+        self.renderer.add_frame(np.array(self.camera.background))
+        blurred_last(self)

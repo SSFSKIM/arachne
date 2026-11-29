@@ -670,15 +670,13 @@ lifted.
 
 ## Render workers (`arachne/renderer/cairo_renderer.py`)
 
-- **A frame the script reads from the camera itself while plays wait for the workers is not one process's.** With
-  `render_workers` above 1, a drawn play's frames wait until the scene has run. A frame read through the renderer
-  (`update_frame`, `show_frame`, `render`, `get_frame`, `freeze_current_frame`), whenever it comes, draws the render
-  in this process from then on, the waiting plays first. A read from the camera does not reach the renderer:
-  `camera.get_image()`, `camera.pixel_array`, a mobject drawn into the scene's camera (`capture_mobject`,
-  `Mobject.get_image(camera)`) read or draw over a pixel array the waiting plays have not been drawn into, mapped
-  around the frame centre of that moment. Reproduced by `CameraImageGot` (`tests/renderer/test_workers.py`, an expected failure). Direction: a
-  camera told by its renderer that plays wait, which hands the read to it first, and leaves the record's own draws
-  alone.
+- **A camera the script puts in its renderer's place while plays wait is not told they wait.** Every render waits for
+  its scene's record before drawing, and a read of the camera's picture while plays wait (`pixel_array`, and through it
+  `get_image`, a capture, `Mobject.get_image(camera)`) draws them first (`camera.on_picture_read`). The renderer tells
+  the camera it holds when the script begins; a camera the script assigns to `renderer.camera` without reading a frame
+  first is not told, so a read of its picture before the next frame read finds the waiting plays undrawn. No engine
+  path does this (`VectorScene.lock_in_faded_grid` reads a frame before it replaces the camera). Direction: tell the
+  renderer's camera at each play, or make `camera` a property of the renderer that moves the hook.
 
 ## Test output
 

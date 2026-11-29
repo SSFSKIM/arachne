@@ -14,8 +14,10 @@ the ``gpu`` route every frame is drawn as a stack on this process's device
   Cairo does, so every answer that needs that run (a frame, a state, a
   query) refuses with ``render.gpu_live`` on every host (:func:`refuse_live`),
   and its lint reports that one error;
-- a render or a clip of it is refused before it runs (:func:`refuse_render`):
-  renders draw from a complete record only later.
+- a render or a clip of it is refused before it runs where a frame would
+  be (:meth:`Refusals.refuse_here`); otherwise it runs carrying the route,
+  which a clip's prefix of the script could not choose
+  (:meth:`arachne.renderer.cairo_renderer.CairoRenderer.carry`).
 """
 
 from __future__ import annotations
@@ -27,7 +29,6 @@ __all__ = [
     "live_refusal",
     "refuse_live",
     "refuse_pictures",
-    "refuse_render",
     "route_of",
 ]
 
@@ -40,7 +41,6 @@ from arachne.timeline.draw import Drawing
 from arachne.timeline.source import SourceLine
 
 from . import device
-from .guard import RECORD_FIRST
 
 if TYPE_CHECKING:
     from arachne.lint.raised import RaisedFinding
@@ -130,16 +130,6 @@ class Route:
         if device.pin() is None:
             raise routing.GpuRequired(self.capabilities)
 
-    def refuse_render(self) -> None:
-        """Refuse a render or a clip of a ``gpu`` route before anything of it
-        runs: as :meth:`refuse_here`, else ``render.gpu_live`` until renders
-        draw from a complete record.
-        """
-        if self.name != "gpu":
-            return
-        self.refuse_here()
-        raise routing.GpuLive(self.capabilities, RECORD_FIRST)
-
 
 @dataclass(frozen=True)
 class Refusals:
@@ -178,16 +168,12 @@ class Refusals:
         return cls(found, Route.from_form(manifest.route, manifest.gpu))
 
     def refuse_here(self) -> None:
-        """Refuse drawing a picture of the scene on this host."""
+        """Refuse drawing a picture of the scene on this host, or a render
+        or a clip of it, before anything of it runs.
+        """
         if self.found is not None:
             raise self.found
         self.route.refuse_here()
-
-    def refuse_render(self) -> None:
-        """Refuse a render or a clip of the scene."""
-        if self.found is not None:
-            raise self.found
-        self.route.refuse_render()
 
 
 def refuse_pictures(session: Session, record: Record) -> None:
@@ -226,13 +212,6 @@ def live_refusal(session: Session) -> routing.GpuLive | None:
 def refuse_live(session: Session) -> None:
     """Raise :func:`live_refusal`'s refusal, if the session has one."""
     route_of(session).refuse_live()
-
-
-def refuse_render(session: Session) -> None:
-    """Refuse a render or a clip of a ``gpu``-route session's scene before
-    anything of it runs (:meth:`Route.refuse_render`).
-    """
-    route_of(session).refuse_render()
 
 
 def drawing(

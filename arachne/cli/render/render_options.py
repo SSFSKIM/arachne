@@ -146,7 +146,8 @@ render_options = option_group(
         "--from_animation_number",
         callback=validate_scene_range,
         help="Start rendering from n_0 until n_1. If n_1 is left unspecified, "
-        "renders all scenes after n_0.",
+        "renders all scenes after n_0. The script runs to its end either way; "
+        "the animations outside the range are not drawn.",
         default=None,
     ),
     option(
