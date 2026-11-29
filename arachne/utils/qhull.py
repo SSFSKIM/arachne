@@ -44,10 +44,13 @@ class Facet:
         self.coordinates = coordinates
         self.center: PointND = np.mean(coordinates, axis=0)
         self.normal = self.compute_normal(internal)
-        self.subfacets = frozenset(
+        # In the order of the corner each leaves out. The frozenset is for comparing; walks go
+        # through the tuple, since a set's order follows the string hash seed.
+        self.ordered_subfacets = tuple(
             SubFacet(np.delete(self.coordinates, i, axis=0))
             for i in range(self.coordinates.shape[0])
         )
+        self.subfacets = frozenset(self.ordered_subfacets)
 
     def compute_normal(self, internal: PointND) -> PointND:
         centered = self.coordinates - self.center
@@ -72,7 +75,9 @@ class Facet:
 
 class Horizon:
     def __init__(self) -> None:
-        self.facets: set[Facet] = set()
+        # The visible facets in the order they were reached (a dict as an ordered set): their
+        # outside points go back to be classified in this order.
+        self.facets: dict[Facet, None] = {}
         self.boundary: list[SubFacet] = []
 
 
@@ -175,8 +180,8 @@ class QuickHull:
 
         # If the eye is visible from the facet:
         # Label the facet as visible and cross each edge
-        horizon.facets.add(facet)
-        for subfacet in facet.subfacets:
+        horizon.facets[facet] = None
+        for subfacet in facet.ordered_subfacets:
             neighbor = (self.neighbors[subfacet] - {facet}).pop()
             # If the neighbor is not visible, then the edge shared must be on the boundary
             if neighbor not in horizon.facets and not self._recursive_horizon(

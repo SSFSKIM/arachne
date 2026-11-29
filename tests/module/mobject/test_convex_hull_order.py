@@ -85,6 +85,72 @@ def test_a_hull_is_built_alike_whatever_the_hash_seed():
             assert b[part] == first[part], f"{part} differs at PYTHONHASHSEED={seed}"
 
 
+# Hulls whose faces the points alone do not fix: coplanar points (a square cap, a prism's sides),
+# where which diagonal splits a face follows the order the quickhull meets the points in.
+DEGENERATE = {
+    "square cap": (
+        "solid",
+        [
+            [0, 0, -1],
+            [-10, -10, 0],
+            [10, -10, 0],
+            [0, 10, 0],
+            [-1, -1, 1],
+            [1, -1, 1],
+            [1, 1, 1],
+            [-1, 1, 1],
+        ],
+    ),
+    "hexagonal prism": (
+        "solid",
+        [
+            [x, y, z]
+            for x, y in ((2, 0), (1, 2), (-1, 2), (-2, 0), (-1, -2), (1, -2))
+            for z in (-1, 1)
+        ],
+    ),
+}
+
+BUILD_DEGENERATE = f"""
+import json
+from arachne import ConvexHull, ConvexHull3D
+
+out = {{}}
+for name, (kind, points) in {DEGENERATE!r}.items():
+    if kind == "solid":
+        hull = ConvexHull3D(*points)
+        out[name] = [hull.faces_list, [f.points.tolist() for f in hull.faces]]
+    else:
+        out[name] = ConvexHull(*points).get_vertices().tolist()
+print(json.dumps(out))
+"""
+
+
+@pytest.fixture(scope="module")
+def degenerate_builds() -> dict[str, dict]:
+    """The degenerate hulls built at hash seeds under which their order differed."""
+    builds = {}
+    for seed in ("0", "3", "7", "42"):
+        p = subprocess.run(
+            [sys.executable, "-c", BUILD_DEGENERATE],
+            env=dict(os.environ, PYTHONHASHSEED=seed),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        builds[seed] = json.loads(p.stdout.strip().splitlines()[-1])
+    return builds
+
+
+@pytest.mark.parametrize("name", sorted(DEGENERATE))
+def test_a_degenerate_hull_is_built_alike_whatever_the_hash_seed(
+    name, degenerate_builds
+):
+    first = degenerate_builds["0"][name]
+    for seed, build in degenerate_builds.items():
+        assert build[name] == first, f"{name} differs at PYTHONHASHSEED={seed}"
+
+
 def signed_area(xy: np.ndarray) -> float:
     x, y = xy[:, 0], xy[:, 1]
     return 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
