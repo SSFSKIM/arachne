@@ -770,8 +770,11 @@ class CairoRenderer:
         its cameras running the engine's code alone (:meth:`_camera_code`),
         and is drawn so, whatever the script did to them since.
         """
-        self._map_as_rendered(scene)
         with as_the_engine_made(drawn_cameras(self.camera)):
+            # Mapping draws a frame of the record too, which decides the
+            # scene's path (frame_ir.painter.camera_path): with the camera
+            # the plays ran with.
+            self._map_as_rendered(scene)
             for index, each in enumerate(deferred):
                 found = self._looked_up(each) if drawn is None else drawn[index]
                 self._draw_one(scene, each, found)
