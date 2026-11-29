@@ -35,6 +35,8 @@ __all__ = [
     "fall_back",
     "fell_back",
     "owned",
+    "owner_entered",
+    "owning",
     "painter_kind",
     "painter_for",
     "scene_path",
@@ -812,6 +814,24 @@ class Owner:
 
 #: The owners entered, innermost last.
 _OWNERS: list[Owner] = []
+
+
+@contextlib.contextmanager
+def owning() -> Iterator[Owner]:
+    """Within: an owner of its own entered (:class:`Owner`), released on
+    leaving, however it is left.
+    """
+    owner = Owner()
+    try:
+        with owner:
+            yield owner
+    finally:
+        owner.release()
+
+
+def owner_entered() -> bool:
+    """Whether an :class:`Owner` is entered: whoever draws now draws for it."""
+    return bool(_OWNERS)
 
 
 def owned(key: Any, let_go: Callable[[Any], None]) -> None:
