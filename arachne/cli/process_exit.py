@@ -70,31 +70,34 @@ def _report(source: Any, error: BaseException) -> None:
     try:
         print(f"Exception ignored in: {source!r}", file=sys.stderr)
         traceback.print_exception(error, file=sys.stderr)
-    except Exception:  # noqa: BLE001 (nowhere left to report it)
+    except BaseException:  # noqa: BLE001 (nowhere left to report it)
         pass
 
 
 def _closed(stream: Any) -> bool:
     try:
         return bool(stream.closed)
-    except Exception:  # noqa: BLE001 (a stream without the attribute is open)
+    except BaseException:  # noqa: BLE001 (a stream that cannot say is open)
         return False
 
 
 def _flush_standard_streams() -> int:
     """Flush the standard output, then the standard error, as the
-    interpreter does once its exit functions have run: a failure on either
-    gives :data:`FLUSH_FAILED`, one on the output reported; 0 otherwise.
+    interpreter does once its exit functions have run: each read from
+    :mod:`sys` when its turn comes (a flush may replace the other); a
+    failure on either, an interrupt included, gives :data:`FLUSH_FAILED`,
+    one on the output reported; 0 otherwise.
     """
     status = 0
-    for stream, reported in ((sys.stdout, True), (sys.stderr, False)):
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
         if stream is None or _closed(stream):
             continue
         try:
             stream.flush()
-        except Exception as error:  # noqa: BLE001
+        except BaseException as error:  # noqa: BLE001
             status = FLUSH_FAILED
-            if reported:
+            if name == "stdout":
                 _report(stream, error)
     return status
 
@@ -120,10 +123,12 @@ def fast() -> None:
     )
     # The interpreter's own first step: the threading module's exit
     # functions (the pools' shutdown), then a wait for every non-daemon
-    # thread, a thread still clearing its state included.
+    # thread, a thread still clearing its state included. Whatever it
+    # raises, a SystemExit or an interrupt included, is reported and leaves
+    # the status as it was.
     try:
         threading._shutdown()  # type: ignore[attr-defined]
-    except Exception as error:  # noqa: BLE001
+    except BaseException as error:  # noqa: BLE001
         _report(threading, error)
     atexit._run_exitfuncs()
     os._exit(_flush_standard_streams())

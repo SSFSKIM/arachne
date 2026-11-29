@@ -90,8 +90,11 @@ def render(**kwargs: Any) -> ClickArgs | dict[str, Any]:
         return click_args
 
     config.digest_args(click_args)
-    # Before the scenes are looked up, which may rename the request.
-    requested = [name for name in config.scene_names if name]
+    # Before the scenes are looked up, which may rename the request. With
+    # --write_all every scene is rendered and the names are not read.
+    requested = (
+        [] if config.write_all else [name for name in config.scene_names if name]
+    )
     file = Path(config.input_file)
     try:
         scene_classes = scene_classes_from_file(file)
