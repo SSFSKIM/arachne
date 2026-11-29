@@ -28,6 +28,7 @@ NORMAL = "Exiting the normal way"
 SCENES = textwrap.dedent(
     """\
     import atexit
+    import io
     import logging
     import os
     import sys
@@ -133,6 +134,8 @@ SCENES = textwrap.dedent(
 
 
     class FlushFailsOnce:
+        failure = BrokenPipeError("the first flush on the way out fails")
+
         def __init__(self, inner):
             self.inner = inner
             self.armed = False
@@ -146,14 +149,58 @@ SCENES = textwrap.dedent(
         def flush(self):
             if self.armed:
                 self.armed = False
-                raise BrokenPipeError("the first flush on the way out fails")
+                raise self.failure
             return self.inner.flush()
+
+
+    class FlushInterruptedOnce(FlushFailsOnce):
+        failure = KeyboardInterrupt()
+
+
+    class FlushReplacesStderr(FlushFailsOnce):
+        def flush(self):
+            if self.armed:
+                self.armed = False
+                # A standard error installed during the output's flush, its
+                # tail still in its buffer; the one it replaces holds nothing
+                # more.
+                sys.stderr.flush()
+                replacement = io.TextIOWrapper(
+                    io.BufferedWriter(io.FileIO(os.dup(2), "w"))
+                )
+                replacement.write("replacement-stderr-tail")
+                sys.stderr = replacement
+            return self.inner.flush()
+
+
+    def wrap_stdout(kind):
+        sys.stdout = wrapper = kind(sys.stdout)
+        # Armed for the flush on the way out only.
+        atexit.register(setattr, wrapper, "armed", True)
 
 
     class StdoutFlushFails(Scene):
         def construct(self):
-            sys.stdout = wrapper = FlushFailsOnce(sys.stdout)
-            atexit.register(setattr, wrapper, "armed", True)
+            wrap_stdout(FlushFailsOnce)
+            play(self)
+
+
+    class StdoutFlushInterrupted(Scene):
+        def construct(self):
+            wrap_stdout(FlushInterruptedOnce)
+            play(self)
+
+
+    class StdoutFlushReplacesStderr(Scene):
+        def construct(self):
+            wrap_stdout(FlushReplacesStderr)
+            play(self)
+
+
+    class ThreadingHookExits(Scene):
+        def construct(self):
+            threading._register_atexit(sys.exit, 7)
+            atexit.register((MARKERS / "atexit").write_text, "ran")
             play(self)
 
 
@@ -165,6 +212,22 @@ SCENES = textwrap.dedent(
 )
 
 NO_SCENES = "from arachne import Scene\n"
+
+TWO_SCENES = textwrap.dedent(
+    """\
+    from arachne import FadeIn, Scene, Square
+
+
+    class One(Scene):
+        def construct(self):
+            self.play(FadeIn(Square()), run_time=0.2)
+
+
+    class Two(Scene):
+        def construct(self):
+            self.play(FadeIn(Square()), run_time=0.2)
+    """
+)
 
 
 def _console_script() -> list[str]:
@@ -185,9 +248,11 @@ def _render(
     entry: str = "module",
     switch: str | None = None,
     source: str = SCENES,
+    flags: tuple[str, ...] = (),
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
     """Render ``scenes`` of ``source`` through ``entry`` at low quality,
-    logging at DEBUG; return the finished process and the media directory.
+    logging at DEBUG, with ``flags`` besides; return the finished process
+    and the media directory.
     """
     path = tmp_path / "exit_scenes.py"
     path.write_text(source)
@@ -203,6 +268,7 @@ def _render(
         "-ql",
         "-v",
         "DEBUG",
+        *flags,
         "--media_dir",
         os.fspath(media),
         os.fspath(path),
@@ -301,6 +367,43 @@ def test_a_failed_flush_on_the_way_out_gives_the_normal_status(tmp_path):
     assert "BrokenPipeError" in fast.stderr
 
 
+def test_an_interrupted_flush_on_the_way_out_gives_the_normal_status(tmp_path):
+    # Like any failure to flush a standard stream on the way out: reported,
+    # and status 120, not the interrupt's.
+    normal, _ = _render(tmp_path, "StdoutFlushInterrupted", switch="1")
+    assert normal.returncode == 120, normal.stdout + normal.stderr
+    assert "KeyboardInterrupt" in normal.stderr
+    fast, _ = _render(tmp_path, "StdoutFlushInterrupted")
+    assert FAST in fast.stdout
+    assert fast.returncode == 120, fast.stdout + fast.stderr
+    assert "KeyboardInterrupt" in fast.stderr
+
+
+def test_a_threading_exit_hook_that_exits_does_not_set_the_status(tmp_path):
+    # The interpreter reports what the threading module's shutdown raised,
+    # and goes on to the exit functions with the status it had.
+    normal, _ = _render(tmp_path, "ThreadingHookExits", switch="1")
+    assert normal.returncode == 0, normal.stdout + normal.stderr
+    assert _marker(tmp_path, "atexit") == "ran"
+    (tmp_path / "markers" / "atexit").unlink()
+    fast, _ = _render(tmp_path, "ThreadingHookExits")
+    assert FAST in fast.stdout
+    assert fast.returncode == 0, fast.stdout + fast.stderr
+    assert "SystemExit" in fast.stderr
+    assert _marker(tmp_path, "atexit") == "ran"
+
+
+def test_a_standard_error_installed_while_flushing_is_flushed(tmp_path):
+    # The interpreter reads each stream when it comes to flush it.
+    normal, _ = _render(tmp_path, "StdoutFlushReplacesStderr", switch="1")
+    assert normal.returncode == 0, normal.stdout + normal.stderr
+    assert normal.stderr.endswith("replacement-stderr-tail"), normal.stderr
+    fast, _ = _render(tmp_path, "StdoutFlushReplacesStderr")
+    assert FAST in fast.stdout
+    assert fast.returncode == 0, fast.stdout + fast.stderr
+    assert fast.stderr.endswith("replacement-stderr-tail"), fast.stderr
+
+
 def test_the_switch_takes_the_normal_way(tmp_path):
     finished, media = _render(tmp_path, "RegistersExitFunction", switch="1")
     assert finished.returncode == 0, finished.stdout + finished.stderr
@@ -331,3 +434,13 @@ def test_a_scene_not_found_exits_the_normal_way(tmp_path):
     assert _frames(_movie(media, "Tiny")) == 3
     assert "Typo is not in the script" in finished.stdout
     assert FAST not in finished.stdout
+
+
+def test_writing_all_scenes_ignores_the_names_given(tmp_path):
+    # With --write_all every scene is rendered whatever names follow, so
+    # none of them was asked for and missed.
+    finished, media = _render(tmp_path, "Typo", source=TWO_SCENES, flags=("-a",))
+    assert finished.returncode == 0, finished.stdout + finished.stderr
+    assert _frames(_movie(media, "One")) == 3
+    assert _frames(_movie(media, "Two")) == 3
+    assert FAST in finished.stdout
