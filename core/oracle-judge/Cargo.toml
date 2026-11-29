@@ -20,6 +20,10 @@ path = "src/main.rs"
 arachne-core = { path = "..", default-features = false }
 arachne-oracle = { path = "../oracle" }
 
+[dev-dependencies]
+# The oracle's test scenes (`core/oracle/tests/common/mod.rs`), which the tests share by path.
+libm = "0.2.16"
+
 [profile.release]
 codegen-units = 1
 lto = "thin"
