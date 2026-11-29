@@ -256,9 +256,10 @@ def test_a_footprint_known_only_by_its_box_is_untested_for_presence():
     assert result.counts["presence_untested"] == 1
 
 
-def test_a_footprint_s_wholeness_is_unknown_unless_its_producer_says_and_judges_nothing():
-    """``whole`` is ``None`` by default and holds what a producer says; no rule
-    reads it, so maps that say it give the verdict maps that do not give.
+def test_a_footprint_s_wholeness_is_unknown_unless_its_producer_says():
+    """``whole`` is ``None`` by default and holds what a producer says; only the
+    stale test reads it, so without a moved set maps that say it give the verdict
+    maps that do not give.
     """
     size = (270, 480)
     box = (10, 10, 40, 40)
