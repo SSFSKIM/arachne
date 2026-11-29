@@ -1,7 +1,9 @@
 """The routing fixture: two scenes that differ only in a plain still against
 a clip on its first frame, at the same corners and resampling. Where the
-Frame IR is written, both are one ``image`` record with equal bytes: nothing
-in it tells a still from a clip, and the timeline tells them apart. The
+Frame IR is written, both are one ``image`` record drawn alike, with equal
+bytes once what each record says it was drawn from (its XF 1.5 ``source``,
+which nothing drawn reads) is set aside: that names the still's class or the
+clip's, and only the timeline routes them apart. The
 first is a CPU frame and imports nothing of the GPU build; the second is on
 the ``gpu`` route, and refused with ``render.gpu_required`` on a host with
 no GPU. (What the two drawing paths emit is not shown here: on this branch
@@ -58,6 +60,18 @@ def _images(session, t: Fraction) -> list[tuple[Record, Shape]]:
     ]
 
 
+#: A record's fields that say what it was drawn from (XF 1.5), not how.
+SOURCE_FIELDS = ("source", "facing_group")
+
+
+def _drawn(record: Record) -> Record:
+    """``record`` without what it says it was drawn from."""
+    return Record(
+        record.kind,
+        {k: v for k, v in record.fields.items() if k not in SOURCE_FIELDS},
+    )
+
+
 def _encoded(record: Record, shape: Shape) -> bytes:
     """``record`` and its image alone as one frame of XF, in the core's
     bytes, under one object id.
@@ -74,9 +88,9 @@ def _encoded(record: Record, shape: Shape) -> bytes:
 def test_a_still_and_a_clip_are_one_image_record_with_equal_bytes(session_of):
     ((image, image_shape),) = _images(session_of("FixtureImage"), QUARTER)
     ((clip, clip_shape),) = _images(session_of("FixtureClip"), QUARTER)
-    assert image.fields == clip.fields
+    assert _drawn(image).fields == _drawn(clip).fields
     assert image_shape.data.tobytes() == clip_shape.data.tobytes()
-    assert _encoded(image, image_shape) == _encoded(clip, clip_shape)
+    assert _encoded(_drawn(image), image_shape) == _encoded(_drawn(clip), clip_shape)
 
 
 def test_the_timeline_routes_the_still_to_the_cpu_and_the_clip_to_the_gpu(
