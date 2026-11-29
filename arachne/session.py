@@ -796,8 +796,8 @@ def execute(
     forget_construction_caches()
     # The painters the execution draws with, its render's and its visits'
     # after the script ended alike, are one drawing's: let go of once both
-    # are done, however they end.
-    with imports(path), owning():
+    # are done, however they end (or by the drawing it is part of).
+    with imports(path), owning(join=True):
         with tempconfig(settings):
             ORIGINS.start(base_dir, str(path))
             # The pixel shape configured before the scene's file runs: what a
