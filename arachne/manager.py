@@ -34,6 +34,19 @@ __all__ = ["Manager"]
 
 SceneT = TypeVar("SceneT", bound="Scene")
 
+# The findings a camera raises as it draws that refuse the render as a whole:
+# a frame of it cannot be drawn, so no file of it stands.
+_REFUSING_CODES = frozenset({"render.core_only"})
+
+
+def _refuses_the_render(error: BaseException) -> bool:
+    """Whether ``error`` is a finding that refuses the render whole
+    (:data:`_REFUSING_CODES`).
+    """
+    from .lint.raised import RaisedFinding
+
+    return isinstance(error, RaisedFinding) and error.code in _REFUSING_CODES
+
 
 class Manager(Generic[SceneT]):
     """Coordinate the render lifecycle for a single scene.
@@ -170,7 +183,8 @@ class Manager(Generic[SceneT]):
         still, sections, the movie) waits in the file writer's staging and
         is moved into place once the render has ended
         (:meth:`.SceneFileWriter.publish`). A refused render
-        (``render.gpu_required``, ``render.gpu_live``) publishes nothing:
+        (``render.gpu_required``, ``render.gpu_live``, ``render.core_only``)
+        publishes nothing:
         every file that existed before it is as it was, and nothing new is
         beside them. A render that raises otherwise publishes only the
         segments it finished, into the cache.
@@ -198,7 +212,11 @@ class Manager(Generic[SceneT]):
             # A render that raised otherwise keeps the plays it finished
             # drawing in the cache, as a render always has, and publishes
             # nothing else. Either way the error raised is the render's own.
-            refused = isinstance(error, Refusal) or self._drawing_refused()
+            refused = (
+                isinstance(error, Refusal)
+                or _refuses_the_render(error)
+                or self._drawing_refused()
+            )
             try:
                 self.file_writer.discard(keep_segments=not refused)
             except Exception:

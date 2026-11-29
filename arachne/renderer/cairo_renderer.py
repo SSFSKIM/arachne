@@ -573,7 +573,18 @@ class CairoRenderer:
         except workers.WorkerFailed as failed:
             writer.discard_streams()
             from ..frame_ir.extract import Unable
+            from ..lint.raised import RaisedFinding
 
+            if failed.finding is not None:
+                # A finding a worker raised (a frame holding what only the
+                # core draws) is the render's, whole: its code and its line.
+                found = failed.finding
+                raise RaisedFinding(
+                    found["code"],
+                    found["what"],
+                    detail=found["detail"],
+                    line=found["line"],
+                ) from failed
             if failed.kind == f"{Unable.__module__}.{Unable.__qualname__}":
                 # The core refused a frame: the render draws the scene on
                 # Cairo instead, as it would have had it drawn it here.

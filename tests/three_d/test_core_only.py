@@ -1,7 +1,9 @@
 """A frame holding a mesh is refused by name, ``render.core_only``, wherever
 it would be captured: only the core draws a mesh, and until its writer
 places one, every capture asks the camera, which refuses it rather than
-draw nothing. A refused render writes no file.
+draw nothing. A mesh of no vertex (a level that crosses nothing) is a mesh
+all the same, refused as one rather than passed over as point-free. A
+refused render writes no file, in its own process or with workers.
 """
 
 from __future__ import annotations
@@ -11,17 +13,42 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from arachne import Camera, Group, Mobject, Square, ThreeDCamera, tempconfig
+from arachne import (
+    Camera,
+    Group,
+    Mobject,
+    MovingCamera,
+    Square,
+    ThreeDCamera,
+    tempconfig,
+)
+from arachne.camera.camera import display_plain_mobjects
 from arachne.lint.codes import CODES
 from arachne.lint.raised import RaisedFinding
 from arachne.session import Session
 from arachne.timeline.camera_code import display_funcs_rewired
 
+from ..renderer.test_workers import at, renders
 from . import mesh_scenes
-from .mesh_scenes import Holding, HoldingInAGroup, tetrahedron
+from .mesh_scenes import (
+    AfterAPlay,
+    Holding,
+    HoldingInAGroup,
+    HoldingNothing,
+    HoldingNothingInAGroup,
+    no_crossing,
+    tetrahedron,
+)
 
 SCENES = Path(mesh_scenes.__file__)
 SMALL = {"pixel_width": 96, "pixel_height": 54, "frame_rate": 15}
+
+#: Each kind of mesh, with its scenes: one of four triangles, and one of no
+#: vertex at all; the tag of the line of the scene that made it.
+MESHES = {
+    "tetrahedron": (tetrahedron, Holding, HoldingInAGroup, "mesh"),
+    "no-crossing": (no_crossing, HoldingNothing, HoldingNothingInAGroup, "empty"),
+}
 
 
 def line_of(tag: str) -> int:
@@ -59,56 +86,132 @@ def test_the_code_names_the_core_and_never_advises_cairo():
 
 
 @pytest.mark.parametrize("draw_path", ["cairo", "ir_cairo", "core"])
-def test_a_render_holding_a_mesh_is_refused_and_writes_no_file(tmp_path, draw_path):
+@pytest.mark.parametrize("kind", MESHES)
+def test_a_render_holding_a_mesh_is_refused_and_writes_no_file(
+    tmp_path, draw_path, kind
+):
     if draw_path != "cairo":
         pytest.importorskip("arachne_core")
+    scene = MESHES[kind][1]
     media = tmp_path / "media"
     with (
         tempconfig({**SMALL, "media_dir": str(media), "draw_path": draw_path}),
         pytest.raises(RaisedFinding) as refused,
     ):
-        Holding().render()
+        scene().render()
     assert_core_only(refused.value, ThreeDCamera)
     assert files_under(media) == []
 
 
-def test_a_2d_render_holding_a_mesh_in_a_group_is_refused(tmp_path):
+@pytest.mark.parametrize("kind", MESHES)
+def test_a_2d_render_holding_a_mesh_in_a_group_is_refused(tmp_path, kind):
+    scene = MESHES[kind][2]
     media = tmp_path / "media"
     with (
         tempconfig({**SMALL, "media_dir": str(media)}),
         pytest.raises(RaisedFinding) as refused,
     ):
-        HoldingInAGroup().render()
+        scene().render()
     assert_core_only(refused.value, Camera)
     assert files_under(media) == []
 
 
+@pytest.mark.parametrize("draw_path", ["cairo", "ir_cairo", "core"])
+def test_a_cached_render_refused_after_a_play_keeps_no_segment(tmp_path, draw_path):
+    """Caching on, an ordinary play drawn and its segment written before the
+    mesh is held: the refusal takes that segment too, and says where the
+    mesh was made.
+    """
+    if draw_path != "cairo":
+        pytest.importorskip("arachne_core")
+    media = tmp_path / "media"
+    settings = {
+        **SMALL,
+        "media_dir": str(media),
+        "draw_path": draw_path,
+        "disable_caching": False,
+    }
+    with tempconfig(settings), pytest.raises(RaisedFinding) as refused:
+        AfterAPlay().render()
+    assert_core_only(refused.value, ThreeDCamera)
+    assert refused.value.line == line_of("after")
+    assert files_under(media) == []
+
+
+def test_a_render_by_workers_refused_after_a_play_writes_no_file(tmp_path):
+    """Two plays drawn by two workers, the second holding a mesh: the
+    worker's refusal is the render's, whole, with its code and the mesh's
+    line, and nothing is left.
+    """
+    (found,) = renders(tmp_path, "AfterAPlay", [at(2, draw_path="cairo")], file=SCENES)
+    assert found["forks"] == 2
+    assert found["error_type"] == "RaisedFinding"
+    assert found["error_code"] == "render.core_only"
+    assert found["error_line"] == line_of("after")
+    assert found["movie_exists"] is False
+    assert found["left"] == []
+    assert found["children"] == []
+    assert files_under(tmp_path / "media") == []
+
+
 @pytest.mark.parametrize("camera_class", [Camera, ThreeDCamera])
-def test_a_camera_used_alone_refuses_a_mesh_and_draws_nothing(camera_class):
+@pytest.mark.parametrize("kind", MESHES)
+def test_a_camera_used_alone_refuses_a_mesh_and_draws_nothing(camera_class, kind):
+    make = MESHES[kind][0]
     with tempconfig(SMALL):
         camera = camera_class()
         before = np.array(camera.pixel_array)
         with pytest.raises(RaisedFinding) as refused:
-            camera.capture_mobjects([Square(), tetrahedron()])
+            camera.capture_mobjects([Square(), make()])
     assert_core_only(refused.value, camera_class)
     assert np.array_equal(camera.pixel_array, before)
 
 
-def test_the_camera_s_display_entry_refuses_a_mesh_too():
+@pytest.mark.parametrize("kind", MESHES)
+def test_the_camera_s_display_entry_refuses_a_mesh_too(kind):
+    make = MESHES[kind][0]
     with tempconfig(SMALL):
         camera = Camera()
         plain = Mobject()
         assert camera.display_funcs[Mobject]([plain], camera.pixel_array) == [plain]
         with pytest.raises(RaisedFinding) as refused:
-            camera.display_funcs[Mobject]([plain, tetrahedron()], camera.pixel_array)
-    assert_core_only(refused.value, Camera)
+            camera.display_funcs[Mobject]([plain, make()], camera.pixel_array)
+    error = refused.value
+    assert error.code == "render.core_only"
+    assert error.detail["subject"].startswith("Mesh")
+    assert "the display of plain mobjects" in error.detail["cause"]
     # The entry is still the camera's own.
     assert not display_funcs_rewired(camera)
 
 
-def test_an_image_of_a_mesh_is_refused_and_none_is_saved(tmp_path):
+@pytest.mark.parametrize("camera_class", [Camera, MovingCamera, ThreeDCamera])
+def test_every_camera_s_display_entry_is_the_one_engine_function(camera_class):
+    with tempconfig(SMALL):
+        first, second = camera_class(), camera_class()
+    assert first.display_funcs[Mobject] is display_plain_mobjects
+    assert second.display_funcs[Mobject] is display_plain_mobjects
+    assert not display_funcs_rewired(first)
+
+
+def test_a_wrapper_of_the_display_entry_is_told_from_it():
+    with tempconfig(SMALL):
+        camera = Camera()
+
+    def wrapper(batch, pixel_array):
+        return display_plain_mobjects(batch, pixel_array)
+
+    wrapper.__name__ = display_plain_mobjects.__name__
+    wrapper.__qualname__ = display_plain_mobjects.__qualname__
+    wrapper.__module__ = display_plain_mobjects.__module__
+    camera.display_funcs[Mobject] = wrapper
+    assert display_funcs_rewired(camera)
+
+
+@pytest.mark.parametrize("kind", MESHES)
+def test_an_image_of_a_mesh_is_refused_and_none_is_saved(tmp_path, kind):
+    make = MESHES[kind][0]
     with tempconfig({**SMALL, "media_dir": str(tmp_path / "media")}):
-        mesh = tetrahedron()
+        mesh = make()
         for capture in (
             mesh.get_image,
             lambda: mesh.save_image("held"),
@@ -120,9 +223,11 @@ def test_an_image_of_a_mesh_is_refused_and_none_is_saved(tmp_path):
     assert files_under(tmp_path) == []
 
 
-def test_a_session_s_frame_holding_a_mesh_is_refused_at_the_mesh_s_line(tmp_path):
+@pytest.mark.parametrize("kind", MESHES)
+def test_a_session_s_frame_holding_a_mesh_is_refused_at_the_mesh_s_line(tmp_path, kind):
+    scene, tag = MESHES[kind][1], MESHES[kind][3]
     session = Session.open(
-        SCENES, "Holding", config={**SMALL, "media_dir": str(tmp_path / "media")}
+        SCENES, scene.__name__, config={**SMALL, "media_dir": str(tmp_path / "media")}
     )
     try:
         with pytest.raises(RaisedFinding) as refused:
@@ -130,4 +235,4 @@ def test_a_session_s_frame_holding_a_mesh_is_refused_at_the_mesh_s_line(tmp_path
     finally:
         session.close()
     assert_core_only(refused.value, ThreeDCamera)
-    assert refused.value.line == line_of("mesh")
+    assert refused.value.line == line_of(tag)

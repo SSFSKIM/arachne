@@ -19,6 +19,7 @@ from PIL import Image
 from arachne._config import config, logger
 from arachne.constants import *
 from arachne.mobject.mobject import Mobject
+from arachne.mobject.three_d._mesh import core_only
 from arachne.mobject.types.point_cloud_mobject import PMobject
 from arachne.mobject.types.vectorized_mobject import VMobject
 from arachne.mobject.values import FrozenBackground, adopt, freeze
@@ -59,18 +60,12 @@ CAP_STYLE_MAP = {
 }
 
 
-def _core_only(mobject: Mobject) -> bool:
-    """Whether ``mobject`` is an object only the core draws: a mesh."""
-    from arachne.mobject.three_d._mesh import Mesh
-
-    return isinstance(mobject, Mesh)
-
-
-def _core_only_refusal(mobject: Mobject, camera: Camera) -> Exception:
+def _core_only_refusal(mobject: Mobject, camera: Camera | None) -> Exception:
     """``render.core_only`` for ``mobject``, an object only the core draws,
-    handed to ``camera``: a camera draws with Cairo, and drawing it there
-    would draw nothing. It names the object and the line that made it,
-    reading nothing of either but their type and origin.
+    handed to ``camera`` (``None``: to the display of plain mobjects): a
+    camera draws with Cairo, and drawing it there would draw nothing. It
+    names the object and the line that made it, reading nothing of either
+    but their type and origin.
     """
     from arachne.lint.raised import RaisedFinding
     from arachne.timeline.origins import ORIGINS
@@ -78,10 +73,12 @@ def _core_only_refusal(mobject: Mobject, camera: Camera) -> Exception:
     origin = ORIGINS.get(mobject)
     kind = type(mobject).__name__
     subject = kind if origin is None else f"{kind} {origin.id}"
-    cause = (
-        f"a {type(camera).__name__}, which draws with Cairo, was asked to draw"
-        " or place it"
+    asked = (
+        "the display of plain mobjects"
+        if camera is None
+        else f"a {type(camera).__name__}"
     )
+    cause = f"{asked}, which draws with Cairo, was asked to draw or place it"
     return RaisedFinding(
         "render.core_only",
         f"{subject} is an object only the core draws, and this frame would be"
@@ -91,13 +88,17 @@ def _core_only_refusal(mobject: Mobject, camera: Camera) -> Exception:
     )
 
 
-def _displayed_nothing(batch: list[Mobject], camera: Camera) -> list[Mobject]:
-    """The display of plain mobjects, which draws nothing: ``batch`` as it
-    is, or ``render.core_only`` for the first of it only the core draws.
+def display_plain_mobjects(
+    batch: list[Mobject], pixel_array: PixelArray
+) -> list[Mobject]:
+    """A camera's display of plain mobjects (``display_funcs[Mobject]``),
+    which draws nothing: ``batch`` as it is, or ``render.core_only`` for the
+    first of it only the core draws. One function for every camera, so that
+    whether a camera's entry is the engine's is told by identity.
     """
     for mobject in batch:
-        if _core_only(mobject):
-            raise _core_only_refusal(mobject, camera)
+        if core_only(mobject):
+            raise _core_only_refusal(mobject, None)
     return batch
 
 
@@ -210,8 +211,7 @@ class Camera:
             VMobject: self.display_multiple_vectorized_mobjects,  # type: ignore[dict-item]
             PMobject: self.display_multiple_point_cloud_mobjects,  # type: ignore[dict-item]
             AbstractImageMobject: self.display_multiple_image_mobjects,  # type: ignore[dict-item]
-            # Do nothing, but refuse what only the core draws.
-            Mobject: lambda batch, pa: _displayed_nothing(batch, self),
+            Mobject: display_plain_mobjects,  # Do nothing
         }
 
         self.init_background()
@@ -293,7 +293,7 @@ class Camera:
         # type(square) != VMobject, but isinstance(square, VMobject) == True.
         for _type in self.display_funcs:
             if isinstance(mobject, _type):
-                if _type is Mobject and _core_only(mobject):
+                if _type is Mobject and core_only(mobject):
                     raise _core_only_refusal(mobject, self)
                 return _type
         raise TypeError(f"Displaying an object of class {_type} is not supported")
@@ -555,7 +555,12 @@ class Camera:
                     use_z_index=self.use_z_index,
                 )
                 mobjects = list_difference_update(mobjects, all_excluded)
-        return list(mobjects)
+        shown = list(mobjects)
+        # Refused before anything is drawn or sorted, with or without points.
+        for mobject in shown:
+            if core_only(mobject):
+                raise _core_only_refusal(mobject, self)
+        return shown
 
     def is_in_frame(self, mobject: Mobject) -> bool:
         """Checks whether the passed mobject is in

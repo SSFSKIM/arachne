@@ -29,7 +29,6 @@ __all__ = [
 ]
 
 import contextlib
-import functools
 import types
 import weakref
 from collections.abc import Iterator
@@ -170,7 +169,8 @@ def replaced_methods(camera: Any) -> tuple[Replaced, ...]:
 
 #: The camera's display function for each kind of mobject, as
 #: ``Camera.__init__`` makes them: the engine's method of that name, bound to
-#: the camera; the do-nothing function for any other mobject (``None``).
+#: the camera; the one do-nothing function, the same for every camera, for
+#: any other mobject (``None``: :func:`arachne.camera.camera.display_plain_mobjects`).
 _DISPLAY_METHODS = {
     "VMobject": "display_multiple_vectorized_mobjects",
     "PMobject": "display_multiple_point_cloud_mobjects",
@@ -179,19 +179,20 @@ _DISPLAY_METHODS = {
 }
 
 
-@functools.cache
-def _nothing_code() -> types.CodeType:
-    """The code of the do-nothing display function ``Camera.__init__``
-    makes: the one function it defines.
+def _is_display_plain(func: Any) -> bool:
+    """Whether ``func`` is the engine's display of plain mobjects
+    (:func:`arachne.camera.camera.display_plain_mobjects`), by identity, and
+    of the engine's own code: a scene that rebinds the module's name binds
+    a function of its own.
     """
-    from arachne.camera.camera import Camera
+    from arachne.camera import camera
+    from arachne.timeline.frozen import engine_code
 
-    (code,) = (
-        const
-        for const in Camera.__init__.__code__.co_consts
-        if isinstance(const, types.CodeType)
+    return (
+        type(func) is types.FunctionType
+        and func is camera.display_plain_mobjects
+        and engine_code(func)
     )
-    return code
 
 
 def _engine_method(kind: type, name: str) -> Any:
@@ -261,11 +262,9 @@ def _replaced_displays(camera: Any) -> list[Replaced]:
         # other object can answer the reads below as the engine's does and
         # still run its own code when called.
         if method is None:
-            # The do-nothing lambda Camera.__init__ makes, by its code: a
-            # wrapper can copy its name and module, not its code.
-            engine = (
-                type(func) is types.FunctionType and func.__code__ is _nothing_code()
-            )
+            # The one do-nothing function, by identity: a wrapper can copy
+            # its name and module, not be it.
+            engine = _is_display_plain(func)
         else:
             # Bound to this camera, as the engine defined it: one bound to
             # another camera (a shallow copy shares the original's

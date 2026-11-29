@@ -60,7 +60,10 @@ class WorkerFailed(RuntimeError):
     """A worker of :func:`run` failed: ``index``, its task's; ``kind``, the
     qualified name of the exception it raised (``None`` when it died
     without raising, by a signal or an exit status); ``message``, what it
-    raised; ``trace``, its traceback as the worker formatted it.
+    raised; ``trace``, its traceback as the worker formatted it; ``finding``,
+    when what it raised was a finding of the lint's table
+    (:class:`~arachne.lint.raised.RaisedFinding`), the finding's ``code``,
+    ``what``, ``detail`` and ``line``, so the render raises it again whole.
     """
 
     def __init__(
@@ -71,12 +74,14 @@ class WorkerFailed(RuntimeError):
         kind: str | None = None,
         message: str | None = None,
         trace: str | None = None,
+        finding: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(why)
         self.index = index
         self.kind = kind
         self.message = message
         self.trace = trace
+        self.finding = finding
 
 
 def ranges(costs: Sequence[int], workers: int) -> list[tuple[int, int]]:
@@ -167,6 +172,9 @@ def _work(task: Callable[[], dict[str, Any]], out: Path) -> None:
                 "message": str(error),
                 "trace": "".join(traceback.format_exception(error)),
             }
+            finding = _finding(error)
+            if finding is not None:
+                found["finding"] = finding
         made = out.with_suffix(".part")
         made.write_text(json.dumps(found))
         os.replace(made, out)
@@ -175,6 +183,28 @@ def _work(task: Callable[[], dict[str, Any]], out: Path) -> None:
     finally:
         _flush()
         os._exit(status)
+
+
+def _finding(error: BaseException) -> dict[str, Any] | None:
+    """What ``error``, a finding of the lint's table raised, says, in a form
+    that crosses to the render's process; ``None`` for any other error, or
+    for a finding whose detail has no JSON form.
+    """
+    from arachne.lint.raised import RaisedFinding
+
+    if not isinstance(error, RaisedFinding):
+        return None
+    found = {
+        "code": error.code,
+        "what": error.what,
+        "detail": dict(error.detail),
+        "line": error.line,
+    }
+    try:
+        json.dumps(found)
+    except (TypeError, ValueError):
+        return None
+    return found
 
 
 def _wait(pids: dict[int, int], directory: Path, count: int) -> list[dict[str, Any]]:
@@ -220,6 +250,7 @@ def _failure(index: int, status: int, found: dict[str, Any]) -> WorkerFailed:
             kind=found["kind"],
             message=found["message"],
             trace=found.get("trace"),
+            finding=found.get("finding"),
         )
     if os.WIFSIGNALED(status):
         number = os.WTERMSIG(status)
