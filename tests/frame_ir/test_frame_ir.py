@@ -23,6 +23,7 @@ from arachne.utils.bezier import interpolate
 from ..timeline import camera_scenes
 from ..timeline.conftest import render
 from . import scenes
+from .painters_kept import keep_painters
 
 pytest.importorskip("arachne_core")
 
@@ -36,6 +37,12 @@ MEDIUM = {"pixel_width": 192, "pixel_height": 108}
 def kept(monkeypatch):
     """Every painter keeps the deltas it sends."""
     monkeypatch.setattr(IrCairoPainter, "keep_all", True)
+
+
+@pytest.fixture(autouse=True)
+def _painters_kept(monkeypatch):
+    """A render's painters stay once it returned: these tests read them."""
+    keep_painters(monkeypatch)
 
 
 def frames_both_ways(scene_class: type) -> tuple[list, list, object]:

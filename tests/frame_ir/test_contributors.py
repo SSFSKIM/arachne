@@ -22,6 +22,8 @@ from arachne.frame_ir.contributors import (
 from arachne.frame_ir.core_painter import CorePainter
 from arachne.frame_ir.painter import IrCairoPainter
 
+from .painters_kept import keep_painters
+
 pytest.importorskip("arachne_core")
 
 MEDIUM = {"pixel_width": 192, "pixel_height": 108}
@@ -363,13 +365,14 @@ def test_contributors_change_nothing_the_painter_draws_next():
             assert np.array_equal(first, again), kind.__name__
 
 
-def test_a_live_painter_refuses_to_report_contributors():
+def test_a_live_painter_refuses_to_report_contributors(monkeypatch):
     """Drawn as the scene runs, a capture is drawn over the captures before
     it, flattened into its background: a square drawn static, then a
     translucent one moving over it, would be reported without the first.
     The live painter refuses; a live frame is attributed from its state
     extracted whole.
     """
+    keep_painters(monkeypatch)
     from arachne.frame_ir.live import live_painter
 
     from ..timeline.conftest import render
@@ -433,7 +436,8 @@ def test_outlines_are_what_cairo_is_handed_in_pixels():
     assert stroke.join
 
 
-def test_a_live_painter_refuses_outlines_too():
+def test_a_live_painter_refuses_outlines_too(monkeypatch):
+    keep_painters(monkeypatch)
     from arachne.frame_ir.live import live_painter
 
     from ..timeline.conftest import render

@@ -30,6 +30,7 @@ from arachne.frame_ir.live import LivePainter, live_painter
 
 from ..timeline.conftest import render
 from . import camera_scenes, core_scenes
+from .painters_kept import keep_painters
 
 arachne_core = pytest.importorskip("arachne_core")
 
@@ -316,11 +317,14 @@ def test_a_watched_camera_that_changes_nothing_has_every_frame_from_the_core(
         np.testing.assert_array_equal(a, b, err_msg=f"frame {index}")
 
 
-def test_an_engine_camera_drawn_live_on_the_core_draws_its_first_frame_there():
+def test_an_engine_camera_drawn_live_on_the_core_draws_its_first_frame_there(
+    monkeypatch,
+):
     """The first frame's hedge is a changed camera's alone: an engine camera
     drawn as the scene runs, whose code nothing watches, has every frame
     from the core, the first too, and holds no hedged state.
     """
+    keep_painters(monkeypatch)
     scene_class = core_scenes.LiveSolids
     _, cairo = render(scene_class, FPS, **MEDIUM)
     before = CorePainter.drawn_total

@@ -183,29 +183,37 @@ class Manager(Generic[SceneT]):
         # The configuration as the first execution found it, which the scene
         # may change as it runs (and a camera is made from).
         configured = config.copy()
+        from .frame_ir.painter import Owner
+
+        # The painters the render's frames are drawn with, of every
+        # execution, are the render's: let go of once it ends, however it
+        # ends, so that nothing drawn keeps the scene.
+        painters = Owner()
         try:
-            while True:
-                try:
-                    self.reexecutes = True
+            with painters:
+                while True:
                     try:
-                        self._executions(known, earlier, caches, configured)
-                    finally:
-                        self.reexecutes = False
-                    self.post_construct()
-                    break
-                except Exception as unable:
-                    if self._decided or not self._refused_by_the_core(unable):
-                        raise
-                    self._draw_on_cairo(unable)
-                    # As for a play's refusal: the interrupted execution's
-                    # encoders were aborted and its run abandoned.
-                    record = self.scene._arachne_timeline.ensure_record()
-                    earlier.append((record.execution.number, play_keys(record)))
-                    restore_construction_caches(caches)
-                    self._reconfigure(configured)
-                    self._renew_scene()
-                    self.scene._arachne_timeline.reexecuting(known, earlier)
+                        self.reexecutes = True
+                        try:
+                            self._executions(known, earlier, caches, configured)
+                        finally:
+                            self.reexecutes = False
+                        self.post_construct()
+                        break
+                    except Exception as unable:
+                        if self._decided or not self._refused_by_the_core(unable):
+                            raise
+                        self._draw_on_cairo(unable)
+                        # As for a play's refusal: the interrupted execution's
+                        # encoders were aborted and its run abandoned.
+                        record = self.scene._arachne_timeline.ensure_record()
+                        earlier.append((record.execution.number, play_keys(record)))
+                        restore_construction_caches(caches)
+                        self._reconfigure(configured)
+                        self._renew_scene()
+                        self.scene._arachne_timeline.reexecuting(known, earlier)
         finally:
+            painters.release()
             self._undecide()
 
         if open_after_render or presentation.show_in_file_browser:

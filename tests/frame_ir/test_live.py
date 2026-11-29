@@ -20,6 +20,7 @@ from arachne.timeline import admission
 
 from ..timeline.conftest import render
 from . import scenes
+from .painters_kept import keep_painters
 
 pytest.importorskip("arachne_core")
 
@@ -72,6 +73,7 @@ def test_a_live_override_runs_as_often_as_on_the_direct_path(painters):
 
 
 def test_a_mapping_camera_records_the_mapped_points(painters, monkeypatch):
+    keep_painters(monkeypatch)
     from arachne.frame_ir.painter import IrCairoPainter
 
     monkeypatch.setattr(IrCairoPainter, "keep_all", True)
