@@ -123,6 +123,13 @@ def _share_equal_values(mobjects: Iterable[Mobject]) -> None:
             mob.__dict__["_paint"] = paints.setdefault(tuple(signature), paint)
 
 
+def _hold_slices(faces: list[Mobject], bounds: list[int], points: np.ndarray) -> None:
+    """Adopt ``points`` once and give each face its rows, ``bounds`` apart."""
+    held = adopt(points, FrozenPoints)
+    for index, face in enumerate(faces):
+        face._points = held[bounds[index] : bounds[index + 1]]
+
+
 def _scale_handles(points: np.ndarray, factor: float) -> np.ndarray:
     """:meth:`.VMobject.scale_handle_to_anchor_distances` on ``points``, whole
     cubic curves of four points each: a new array, as
@@ -135,43 +142,6 @@ def _scale_handles(points: np.ndarray, factor: float) -> np.ndarray:
     scaled[2::4] = a2 + factor * (h2 - a2)
     scaled[3::4] = a2
     return scaled
-
-
-def _map_points(
-    function: Callable[[np.ndarray], Any], points: np.ndarray, starts: list[int]
-) -> tuple[np.ndarray, dict[int, list[Any]]]:
-    """``np.apply_along_axis(function, 1, points)``, and the faces (by index,
-    each face's points beginning at its entry of ``starts``) to which that
-    function, applied to the face alone, would give another kind of result:
-    a face whose first point's result is not a plain array of the first
-    face's dtype and shape. For each such face, ``function``'s results as
-    it returned them, to be replayed.
-    """
-    replayed: dict[int, list[Any]] = {}
-    first_kind: tuple[Any, ...] | None = None
-    row = 0
-    face = -1
-    next_start = starts[0]
-    kept: list[Any] | None = None
-
-    def call(point: np.ndarray) -> Any:
-        nonlocal row, face, next_start, kept, first_kind
-        result = function(point)
-        if row == next_start:
-            face += 1
-            next_start = starts[face + 1] if face + 1 < len(starts) else -1
-            first = np.asanyarray(result)
-            kind = (first.dtype, first.shape) if type(first) is np.ndarray else None
-            if face == 0:
-                first_kind = kind
-            same = kind is not None and kind == first_kind
-            kept = None if same else replayed.setdefault(face, [])
-        if kept is not None:
-            kept.append(result)
-        row += 1
-        return result
-
-    return np.apply_along_axis(call, 1, points), replayed
 
 
 class Surface(VGroup):
@@ -288,23 +258,21 @@ class Surface(VGroup):
             _share_equal_values(self.get_family())
 
     def _apply_function_at_once(self, function: Callable[[np.ndarray], Any]) -> bool:
-        """``self.apply_function(function)`` on the faces' points as one array:
-        the handles pulled to their anchors, every point mapped and the
-        handles pushed out again on the faces' points side by side, and the
-        result adopted once, each face holding its slice of it. Whether it
-        could: ``False``, having done nothing, when the Surface's class or a
-        face's changes how those steps run, or a face's points are not whole
-        cubic curves.
+        """``self.apply_function(function)``, pulling the handles in and pushing
+        them out on the faces' points as one array: each step's result is
+        adopted once, each face holding its slice of it. Whether it could:
+        ``False``, having done nothing, when the Surface's class or a face's
+        changes how those steps run, or a face's points are not whole cubic
+        curves.
 
-        Each step works point by point, so each value is the one
-        :meth:`.VMobject.apply_function` computes face by face. Mapping all
-        the points at once calls ``function`` on the same points in the same
-        order; :func:`numpy.apply_along_axis` gives the result the kind of
-        the first point's, and face by face it gave each face the kind of its
-        own first point's. A face whose first point maps to another kind is
-        given its results as ``function`` returned them, face by face, and so
-        are the steps after the map, as :meth:`.VMobject.apply_function` runs
-        them.
+        The map between runs as :meth:`.VMobject.apply_function` runs it,
+        face by face, each face's mapped points committed before the next
+        face is mapped: ``function`` sees the faces as it saw them, and each
+        face's result takes its dtype and shape from that face's own
+        results. The handles are pushed out at once when every face's mapped
+        points are float64 rows of three, as many as it had; otherwise face
+        by face. Both handle steps work point by point, so each value is the
+        one the face-by-face steps compute.
         """
         cls = type(self)
         if not (
@@ -337,30 +305,27 @@ class Surface(VGroup):
                 return False
             bounds.append(bounds[-1] + len(points))
         factor = self.pre_function_handle_to_anchor_scale_factor
-        pulled = _scale_handles(np.concatenate([face.points for face in faces]), factor)
-        # As Mobject.apply_function maps about ORIGIN, through _apply_about_point.
-        about_point = np.array(ORIGIN, copy=True)
-        mapped, replayed = _map_points(function, pulled - about_point, bounds[:-1])
-        if replayed:
-            for index, face in enumerate(faces):
-                start, stop = bounds[index], bounds[index + 1]
-                results = replayed.get(index)
-                if results is None:
-                    face_mapped = mapped[start:stop]
-                else:
-                    face_mapped = np.apply_along_axis(
-                        lambda _, returned=iter(results): next(returned),
-                        1,
-                        pulled[start:stop] - about_point,
-                    )
-                face._points = adopt(face_mapped + about_point, FrozenPoints)
-            self.scale_handle_to_anchor_distances(1.0 / factor)
-        else:
-            points = adopt(
-                _scale_handles(mapped + about_point, 1.0 / factor), FrozenPoints
+        _hold_slices(
+            faces,
+            bounds,
+            _scale_handles(np.concatenate([face.points for face in faces]), factor),
+        )
+        # VMobject.apply_function's own map: Mobject.apply_function.
+        Mobject.apply_function(self, function)
+        mapped = [face.points for face in faces]
+        now = self.family_members_with_points()
+        unchanged = len(now) == len(faces) and all(
+            a is b for a, b in zip(now, faces, strict=True)
+        )
+        if unchanged and all(
+            points.dtype == np.float64 and points.shape == (stop - start, 3)
+            for points, start, stop in zip(mapped, bounds, bounds[1:], strict=False)
+        ):
+            _hold_slices(
+                faces, bounds, _scale_handles(np.concatenate(mapped), 1.0 / factor)
             )
-            for index, face in enumerate(faces):
-                face._points = points[bounds[index] : bounds[index + 1]]
+        else:
+            self.scale_handle_to_anchor_distances(1.0 / factor)
         if self.make_smooth_after_applying_functions:
             self.make_smooth()
         return True

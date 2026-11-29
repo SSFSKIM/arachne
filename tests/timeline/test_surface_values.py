@@ -23,8 +23,11 @@ from arachne import (
     RED,
     RIGHT,
     UL,
+    Arrow3D,
     Cone,
     Cylinder,
+    Dot3D,
+    Line3D,
     Rotate,
     Sphere,
     Square,
@@ -96,6 +99,59 @@ class Doubled(Surface):
         return super().apply_function(lambda p: 2 * function(p), **kwargs)
 
 
+def _float16_at_the_first_sample(u, v):
+    # The first face's dtype is float16; elsewhere a value float16 can't
+    # hold, which only a float16 face would overflow on.
+    if u == 0 and v == 0:
+        return np.array([0, 0, 0], dtype=np.float16)
+    return np.array([u, v, 1e6 if u > 0.6 else 0.0])
+
+
+def _under_overflow_raising(build):
+    def built():
+        with np.errstate(over="raise"):
+            return build()
+
+    return built
+
+
+def _one_column_first_face():
+    calls = []
+
+    def function(u, v):
+        # The first face's 16 points map to one column, the rest to three.
+        calls.append(None)
+        return np.array([u]) if len(calls) <= 16 else np.array([u, v, 0.0])
+
+    return Surface(function, resolution=2)
+
+
+def _scratch_buffer():
+    scratch = np.zeros(3)
+    calls = []
+
+    def function(u, v):
+        # The first point maps to an integer array, every other into one
+        # writable array the function reuses.
+        calls.append(None)
+        if len(calls) == 1:
+            return np.array([0, 0, 0])
+        scratch[:] = (u, v, u * v)
+        return scratch
+
+    return Surface(function, resolution=2)
+
+
+class Peeking(Surface):
+    """A Surface whose map reads its own first face's points."""
+
+    def __init__(self, **kwargs):
+        super().__init__(self.peek, resolution=2, **kwargs)
+
+    def peek(self, u, v):
+        return np.array([u, v, self.list_of_faces[0].points[0, 2] + 1])
+
+
 SURFACES = {
     "checkerboard": lambda: Surface(
         _wave, u_range=(0, 3), v_range=(-1, 2), resolution=(5, 4)
@@ -115,6 +171,15 @@ SURFACES = {
     "torus": lambda: Torus(resolution=(5, 4)),
     "cylinder": lambda: Cylinder(resolution=(5, 3)),
     "cone": lambda: Cone(resolution=(4, 5)),
+    "dot": lambda: Dot3D(resolution=(4, 3)),
+    "line": lambda: Line3D(LEFT, RIGHT, resolution=(2, 5)),
+    "arrow": lambda: Arrow3D(LEFT, RIGHT, resolution=6),
+    "a float16 first sample under raising overflow": _under_overflow_raising(
+        lambda: Surface(_float16_at_the_first_sample, resolution=2)
+    ),
+    "one column on the first face": _one_column_first_face,
+    "a reused scratch array": _scratch_buffer,
+    "a map reading the faces": Peeking,
 }
 
 
@@ -197,7 +262,7 @@ class Surfaces(ThreeDScene):
 def test_surfaces_draw_the_same_frames_with_the_levers_on_and_off(draw_path):
     if draw_path == "core":
         pytest.importorskip("arachne_core")
-    _, on = render(Surfaces, 5, draw_path=draw_path)
+    _, on = render(Surfaces, 5, draw_path=draw_path, speed_levers=True)
     _, off = render(Surfaces, 5, draw_path=draw_path, speed_levers=False)
     assert len(on) == len(off) > 1
     for number, (a, b) in enumerate(zip(on, off, strict=True)):
