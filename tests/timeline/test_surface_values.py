@@ -162,6 +162,28 @@ class Peeking(Surface):
         return np.array([u, v, self.list_of_faces[0].points[0, 2] + 1])
 
 
+class Recurving(Surface):
+    """A Surface whose map changes how many points make its curves."""
+
+    def __init__(self, **kwargs):
+        super().__init__(self.recurve, resolution=(2, 1), **kwargs)
+
+    def recurve(self, u, v):
+        self.n_points_per_cubic_curve = 20
+        return np.array([u, v, 0.0])
+
+
+class Rehandling(Surface):
+    """A Surface whose map gives it its own handle step."""
+
+    def __init__(self, **kwargs):
+        super().__init__(self.rehandle, resolution=(2, 1), **kwargs)
+
+    def rehandle(self, u, v):
+        self.scale_handle_to_anchor_distances = lambda factor: self
+        return np.array([u, v, 0.0])
+
+
 SURFACES = {
     "checkerboard": lambda: Surface(
         _wave, u_range=(0, 3), v_range=(-1, 2), resolution=(5, 4)
@@ -190,6 +212,8 @@ SURFACES = {
     "one column on the first face": _one_column_first_face,
     "a reused scratch array": _scratch_buffer,
     "a map reading the faces": Peeking,
+    "a map changing the curves' length": Recurving,
+    "a map giving the Surface its own handle step": Rehandling,
 }
 
 

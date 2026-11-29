@@ -154,6 +154,20 @@ def _share_equal_values(mobjects: Iterable[Mobject]) -> None:
                         mark_shared(value)
 
 
+#: The methods the at-once handle steps stand in for, on the Surface and on
+#: each face: an instance attribute of one of these names replaces them.
+_SURFACE_STEPS = frozenset(
+    {
+        "apply_function",
+        "scale_handle_to_anchor_distances",
+        "apply_points_function_about_point",
+        "_apply_about_point",
+        "family_members_with_points",
+    }
+)
+_FACE_STEPS = frozenset({"get_anchors_and_handles", "set_anchors_and_handles"})
+
+
 def _hold_slices(faces: list[Mobject], bounds: list[int], points: np.ndarray) -> None:
     """Adopt ``points`` once and give each face its rows, ``bounds`` apart."""
     held = adopt(points, FrozenPoints)
@@ -288,6 +302,37 @@ class Surface(VGroup):
         if config.speed_levers:
             _share_equal_values(self.get_family())
 
+    def _runs_vmobject_steps(self, faces: list[Mobject]) -> bool:
+        """Whether :meth:`.VMobject.apply_function` on this Surface runs the
+        steps :meth:`_apply_function_at_once` runs at once: neither the
+        Surface nor a face replaces one (on its class or on itself), and
+        every curve is of four points in three dimensions.
+        """
+        own = self.__dict__
+        cls: Any = type(self)
+        if not (
+            cls.apply_function is VMobject.apply_function
+            and cls.scale_handle_to_anchor_distances
+            is VMobject.scale_handle_to_anchor_distances
+            and cls.apply_points_function_about_point
+            is Mobject.apply_points_function_about_point
+            and cls._apply_about_point is Mobject._apply_about_point
+            and not _SURFACE_STEPS.intersection(own)
+            and self.n_points_per_cubic_curve == 4
+        ):
+            return False
+        for face in faces:
+            kind: Any = type(face)
+            if not (
+                kind.get_anchors_and_handles is VMobject.get_anchors_and_handles
+                and kind.set_anchors_and_handles is VMobject.set_anchors_and_handles
+                and not _FACE_STEPS.intersection(face.__dict__)
+                and face.n_points_per_cubic_curve == 4
+                and face.dim == 3
+            ):
+                return False
+        return True
+
     def _apply_function_at_once(self, function: Callable[[np.ndarray], Any]) -> bool:
         """``self.apply_function(function)``, pulling the handles in and pushing
         them out on the faces' points as one array: each step's result is
@@ -305,30 +350,14 @@ class Surface(VGroup):
         by face. Both handle steps work point by point, so each value is the
         one the face-by-face steps compute.
         """
-        cls = type(self)
-        if not (
-            cls.apply_function is VMobject.apply_function
-            and cls.scale_handle_to_anchor_distances
-            is VMobject.scale_handle_to_anchor_distances
-            and cls.apply_points_function_about_point
-            is Mobject.apply_points_function_about_point
-            and cls._apply_about_point is Mobject._apply_about_point
-            and self.n_points_per_cubic_curve == 4
-        ):
-            return False
         faces = self.family_members_with_points()
-        if not faces:
+        if not (faces and self._runs_vmobject_steps(faces)):
             return False
         bounds: list[int] = [0]
         for face in faces:
-            kind: Any = type(face)
             points = face.points
             if not (
-                kind.get_anchors_and_handles is VMobject.get_anchors_and_handles
-                and kind.set_anchors_and_handles is VMobject.set_anchors_and_handles
-                and face.n_points_per_cubic_curve == 4
-                and face.dim == 3
-                and points.dtype == np.float64
+                points.dtype == np.float64
                 and points.ndim == 2
                 and points.shape[1] == 3
                 and len(points) % 4 == 0
@@ -343,10 +372,14 @@ class Surface(VGroup):
         )
         # VMobject.apply_function's own map: Mobject.apply_function.
         Mobject.apply_function(self, function)
+        # The function may have changed the Surface: its faces, their
+        # curves' length or the steps that run on them.
         mapped = [face.points for face in faces]
         now = self.family_members_with_points()
-        unchanged = len(now) == len(faces) and all(
-            a is b for a, b in zip(now, faces, strict=True)
+        unchanged = (
+            len(now) == len(faces)
+            and all(a is b for a, b in zip(now, faces, strict=True))
+            and self._runs_vmobject_steps(faces)
         )
         if unchanged and all(
             points.dtype == np.float64 and points.shape == (stop - start, 3)
