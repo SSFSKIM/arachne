@@ -2,10 +2,14 @@
 them off: every face's points, colours and paint are equal in bytes, dtype,
 flags and order, and its frames are the same. What changes is how many
 values there are: the faces' points are slices of one array, adopted once
-for the whole Surface, rather than one array per face.
+for the whole Surface, rather than one array per face, and faces whose paints
+or colour arrays are equal hold one of each.
 """
 
 from __future__ import annotations
+
+import gc
+from collections import Counter
 
 import numpy as np
 import pytest
@@ -27,6 +31,8 @@ from arachne import (
     VMobject,
     tempconfig,
 )
+from arachne.mobject.three_d.three_dimensions import _share_equal_values
+from arachne.mobject.values import FrozenColors, FrozenPoints, FrozenVector, Paint
 
 from .conftest import render
 
@@ -185,3 +191,89 @@ def test_surfaces_draw_the_same_frames_with_the_levers_on_and_off(draw_path):
     assert len(on) == len(off) > 1
     for number, (a, b) in enumerate(zip(on, off, strict=True)):
         assert a.tobytes() == b.tobytes(), f"frame {number} differs"
+
+
+@pytest.mark.parametrize("levers", [True, False], ids=["on", "off"])
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: Surface(_wave, resolution=(4, 3)),
+        lambda: Cylinder(resolution=(4, 3)),
+        lambda: Cone(resolution=(4, 3)),
+    ],
+    ids=["surface", "cylinder", "cone"],
+)
+def test_with_the_levers_on_faces_of_equal_values_hold_one_of_each(build, levers):
+    with tempconfig({"speed_levers": levers}):
+        surface = build()
+    faces = surface.family_members_with_points()
+    paints = {id(face.paint) for face in faces}
+    strokes = {id(face.stroke_rgbas) for face in faces}
+    sheens = {id(face.sheen_direction) for face in faces}
+    fills = {face.fill_rgbas.tobytes() for face in faces}
+    if levers:
+        # A checkerboard of two colours (one without it), and the bases'.
+        assert len(paints) <= len(fills) + 2
+        assert len(strokes) <= 2
+        assert len(sheens) <= 2
+    else:
+        assert len(paints) == len(strokes) == len(faces)
+
+
+KINDS = (FrozenPoints, FrozenColors, FrozenVector, Paint)
+
+
+def _live_values() -> Counter:
+    gc.collect()
+    return Counter(type(o) for o in gc.get_objects() if type(o) in KINDS)
+
+
+def _values_a_surface_scene_holds(levers: bool) -> Counter:
+    with tempconfig({"speed_levers": levers}):
+        before = _live_values()
+        surfaces = [
+            Surface(_wave, resolution=(8, 6)),
+            Sphere(resolution=(8, 6)),
+            Torus(resolution=(6, 6)).set_fill(RED, 0.5),
+        ]
+        held = _live_values()
+        held.subtract(before)
+        assert sum(len(s) for s in surfaces) == 8 * 6 + 8 * 6 + 6 * 6
+    return held
+
+
+def test_with_the_levers_on_a_surface_scene_holds_fewer_values():
+    on = _values_a_surface_scene_holds(True)
+    off = _values_a_surface_scene_holds(False)
+    assert on[Paint] < off[Paint]
+    assert on[FrozenColors] < off[FrozenColors]
+    assert on[FrozenVector] < off[FrozenVector]
+    assert sum(on.values()) < sum(off.values())
+
+
+def _paint_values(mob) -> tuple:
+    return tuple((name, _value(value)) for name, value in mob.paint.fields().items())
+
+
+def test_values_are_shared_only_when_exactly_equal():
+    mobs = [VMobject().set_fill(RED, 0.5).set_stroke(width=2) for _ in range(7)]
+    same, width_float, negative_zero, int_fill, float_fill, listed = mobs[1:]
+    width_float.stroke_width = 2.0
+    negative_zero.sheen_factor = -0.0
+    int_fill.fill_rgbas = np.zeros((1, 4), dtype=np.int64)
+    float_fill.fill_rgbas = np.zeros((1, 4))
+    listed.stroke_width = [2]
+    before = [_paint_values(mob) for mob in mobs]
+    listed_paint = listed.paint
+
+    _share_equal_values(mobs)
+
+    assert [_paint_values(mob) for mob in mobs] == before
+    assert same.paint is mobs[0].paint
+    paints = {id(mob.paint) for mob in mobs}
+    assert len(paints) == len(mobs) - 1
+    assert listed.paint is listed_paint
+    # Their equal arrays are one, whatever paint holds them.
+    assert width_float.fill_rgbas is mobs[0].fill_rgbas
+    assert negative_zero.stroke_rgbas is mobs[0].stroke_rgbas
+    assert int_fill.fill_rgbas is not float_fill.fill_rgbas
