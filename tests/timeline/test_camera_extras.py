@@ -162,7 +162,8 @@ def test_a_fixed_in_frame_set_is_kept_for_its_camera_only_while_it_lives():
 
 def _built_in_observing(camera, levers: bool, times: int) -> int:
     """How many sets and frozensets observing ``camera`` ``times`` times
-    builds in the draw module."""
+    builds in the draw module.
+    """
     built = [0]
 
     def counting(kind):
@@ -177,10 +178,10 @@ def _built_in_observing(camera, levers: bool, times: int) -> int:
         patch.object(draw, "frozenset", counting(frozenset), create=True),
         patch.object(draw, "set", counting(set), create=True),
     ):
-        _observed(camera)
+        # Kept, as a record keeps what it observed.
+        kept = [_observed(camera)]
         built[0] = 0
-        for _ in range(times):
-            _observed(camera)
+        kept.extend(_observed(camera) for _ in range(times))
     return built[0]
 
 
