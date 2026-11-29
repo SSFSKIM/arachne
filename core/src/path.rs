@@ -1350,7 +1350,8 @@ impl<'v> Lowering<'v> {
     }
 
     /// The normals `draw`'s lit corners are lit by, decided from its points as a writer that snaps
-    /// them to `grid` carries them ([`crate::shade::decided_normals`]); `None` for a path CE's
+    /// them to `grid` carries them: a face of a surface's by [`crate::shade::decided_normals`],
+    /// any other path's by [`crate::shade::decided_path_normals`]; `None` for a path CE's
     /// lighting does not shade (not `shade_in_3d`, a camera that does not shade, or pre-projected).
     pub fn normals(&self, draw: &PathDraw<'_>, grid: f64) -> Option<[[f64; 3]; 2]> {
         let shades = matches!(&self.view.camera, Camera::ThreeD(c) if c.should_apply_shading);
@@ -1366,7 +1367,11 @@ impl<'v> Lowering<'v> {
             }
             return Some(crate::shade::soft_decided_normals(&world, grid));
         }
-        Some(crate::shade::decided_normals(&world, grid))
+        Some(if draw.surface {
+            crate::shade::decided_normals(&world, grid)
+        } else {
+            crate::shade::decided_path_normals(&world, grid)
+        })
     }
 
     /// Which of `draw`'s two lit corners the drawer lights by its face's Newell normal: those whose
