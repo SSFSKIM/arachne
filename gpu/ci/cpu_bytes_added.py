@@ -6,7 +6,24 @@ here: drawn with and without the GPU build at one revision, and never at the bas
 
 from __future__ import annotations
 
-from arachne import DOWN, RIGHT, FadeIn, Scene, Still
+from arachne import (
+    DOWN,
+    LEFT,
+    RIGHT,
+    UP,
+    Axes,
+    ComplexPlot,
+    ContourPlot,
+    DensityPlot,
+    ErrorBars,
+    FadeIn,
+    Histogram,
+    ListLinePlot,
+    RegionPlot,
+    ScatterPlot,
+    Scene,
+    Still,
+)
 
 
 class ManifestStill(Scene):
@@ -19,4 +36,34 @@ class ManifestStill(Scene):
         self.wait(0.5)
 
 
-SCENES = (ManifestStill,)
+class PlotFamilies(Scene):
+    """The plot families in a 2D scene: paths, and pictures Cairo draws."""
+
+    def construct(self):
+        axes = Axes(x_range=[-2, 2, 1], y_range=[-2, 2, 1], x_length=3, y_length=3)
+        contour = ContourPlot(
+            lambda x, y: x * x + y * y,
+            (-2, 2),
+            (-2, 2),
+            levels=3,
+            filled=True,
+            axes=axes,
+        )
+        region = RegionPlot(lambda x, y: 1 - x * x - y * y, (-2, 2), (-2, 2), axes=axes)
+        density = DensityPlot(lambda x, y: x * y, (-1, 1), (-1, 1), resolution=(24, 24))
+        domain = ComplexPlot(lambda z: z * z, (-1, 1), (-1, 1), resolution=(24, 24))
+        data = [(-1.5, -1), (-0.5, 1), (0.5, 0), (1.5, 1.5)]
+        listed = [
+            ScatterPlot(data, axes=axes),
+            ListLinePlot(data, axes=axes),
+            ErrorBars(data, [0.25, 0.5, 0.25, 0.5], axes=axes),
+            Histogram([-1.5, -1, -0.2, 0.1, 0.4, 1.2], bins=4, axes=axes),
+        ]
+        density.shift(4 * LEFT + UP)
+        domain.shift(4 * RIGHT + UP)
+        self.add(axes, contour, region)
+        self.play(FadeIn(density), FadeIn(domain), *map(FadeIn, listed), run_time=0.5)
+        self.play(domain.animate.shift(DOWN), run_time=0.5)
+
+
+SCENES = (ManifestStill, PlotFamilies)

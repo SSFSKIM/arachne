@@ -9,6 +9,7 @@ Modules
     ~coordinate_systems
     ~functions
     ~number_line
+    ~plots
     ~probability
     ~scale
 """
