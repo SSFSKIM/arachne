@@ -43,7 +43,7 @@ from ._config import config as global_config
 from ._config import tempconfig
 from .constants import QUALITIES
 from .errors import explain_on
-from .frame_ir.painter import Owner
+from .frame_ir.painter import Owner, owning
 from .mobject.construction_caches import forget_construction_caches
 from .timeline import admission
 from .timeline.admission import (
@@ -794,7 +794,10 @@ def execute(
     # Each execution starts as a fresh process does: another execution of
     # the source in this process left its construction caches filled.
     forget_construction_caches()
-    with imports(path):
+    # The painters the execution draws with, its render's and its visits'
+    # after the script ended alike, are one drawing's: let go of once both
+    # are done, however they end.
+    with imports(path), owning():
         with tempconfig(settings):
             ORIGINS.start(base_dir, str(path))
             # The pixel shape configured before the scene's file runs: what a
