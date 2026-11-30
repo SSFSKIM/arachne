@@ -415,3 +415,48 @@ assert b"".join(rows[r * stride + 1:(r + 1) * stride] for r in range(h)) == raw
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[test]
+fn identity_names_the_revision_and_the_contract_the_binary_was_built_from() {
+    let out = Command::new(env!("CARGO_BIN_EXE_arachne-oracle-judge"))
+        .arg("identity")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let id = Json::parse(text.trim()).unwrap();
+    // The contract it carries is the one in the tree.
+    let contract = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../oracle/CONTRACT.md"
+    ))
+    .unwrap();
+    assert_eq!(
+        id.get("contract_sha256").and_then(Json::as_str),
+        Some(sha256::hex(&contract).as_str()),
+        "{text}"
+    );
+    assert!(matches!(id.get("dirty"), Some(Json::Bool(_))), "{text}");
+    // Built in a git checkout, the commit its HEAD names; else `unknown`.
+    let revision = id.get("revision").and_then(Json::as_str).unwrap();
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output();
+    match head {
+        Ok(h) if h.status.success() => {
+            assert_eq!(
+                revision,
+                String::from_utf8_lossy(&h.stdout).trim(),
+                "{text}"
+            );
+            assert_eq!(revision.len(), 40);
+        }
+        _ => assert_eq!(revision, "unknown"),
+    }
+}
