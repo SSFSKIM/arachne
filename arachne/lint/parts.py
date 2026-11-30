@@ -54,6 +54,17 @@ from arachne.camera.projection import (
 from arachne.timeline.draw import Drawing
 
 from .findings import FindingObject, Holder
+from .framed import (
+    PANEL,
+    Framed,
+    Picture,
+    framed_member,
+    framed_of,
+    holds_framed,
+    in_panel,
+    is_framed,
+    picture_of,
+)
 from .leaf_memo import Lays, LeafMemo, Placed, Viewing
 
 if TYPE_CHECKING:
@@ -107,6 +118,9 @@ class Unit:
     family: tuple[Holder, ...] = ()
     tip: bool = False
     grid: bool = False
+    #: A framed image's panel (:mod:`.framed`): its plate and image, as the
+    #: frame holds the framed image; ``None`` for any other unit.
+    framed: Framed | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -125,9 +139,10 @@ class Leaf:
     drawn, each 0 when that stroke is not seen. ``first_fill_opacity`` is
     the opacity of its fill's first row, which says whether it is filled.
     ``unit`` is what a sweep measures it as part of (:class:`Unit`),
-    ``None`` for a leaf no sweep measures: a point cloud, an image, or what
-    is mounted on axes beside their furniture. ``plate`` says whether it is
-    in its unit's background rectangle: under a text, not one of its glyphs.
+    ``None`` for a leaf no sweep measures: a point cloud, an image outside
+    a framed image's panel, or what is mounted on axes beside their
+    furniture. ``plate`` says whether it is in its unit's background
+    rectangle: under a text, not one of its glyphs.
     ``depth`` is the least and greatest depth of its points toward a
     ThreeDCamera that projects it (the greater the nearer, in scene units),
     ``None`` where none does (:func:`~arachne.camera.projection.member_place`).
@@ -153,6 +168,9 @@ class Leaf:
     first_fill_opacity: float = 0.0
     plate: bool = False
     depth: tuple[float, float] | None = None
+    #: What an image shows (:class:`~.framed.Picture`); ``None`` for a leaf
+    #: that is no image.
+    picture: Picture | None = None
 
     def outline(self, samples: int = 17) -> np.ndarray | None:
         """A path's curves as polylines, ``(curves, samples, 2)``; ``None``
@@ -442,9 +460,18 @@ def _read(
     index = play.index if play is not None else None
     extras = capture.camera
     fixed = frozenset(
-        record.origin(m).id for m in (extras.fixed_in_frame if extras else ())
+        # A read of the scene now (the bridge's) has the camera's own layer.
+        record.origin(m).id
+        for m in (extras.fixed_in_frame if extras else _fixed_now(camera))
     )
     return Parts(t, index, answer, view, tuple(parts), target, fixed)
+
+
+def _fixed_now(camera: Any) -> tuple[Mobject, ...]:
+    """What ``camera`` keeps fixed in the frame now (a ThreeDCamera's layer;
+    nothing for any other camera).
+    """
+    return tuple(getattr(camera, "fixed_in_frame_mobjects", ()))
 
 
 def _viewing_nodes(camera: Any) -> set[int]:
@@ -612,6 +639,11 @@ class _Reader:
         self.camera = camera
         self.view = view
         self.names = names
+        self._chains = chains
+        #: Each framed image's panel unit, and whether a group holds a
+        #: framed image, by id: neither changes in one read.
+        self._panels: dict[int, Unit] = {}
+        self._holding: dict[int, bool] = {}
         #: The lint's memo as this read sees it; ``None`` keeps nothing.
         self._viewing = viewing
         self._units: dict[int, Unit] = {}
@@ -668,7 +700,7 @@ class _Reader:
         drawn = (
             point_thickness(self.view, mob) if kind == "points" else lays.width * scale
         )
-        unit = self.unit(mob, chain) if kind == "path" else None
+        unit = self.unit(mob, chain) if kind == "path" else self.panel(mob, chain)
         return Leaf(
             id=self.record.origin(mob).id,
             type=type(mob).__name__,
@@ -690,6 +722,7 @@ class _Reader:
             first_fill_opacity=lays.first_fill,
             plate=unit is not None and id(mob) in self._plates.get(unit.id, ()),
             depth=placed.depth,
+            picture=picture_of(mob, chain) if kind == "image" else None,
         )
 
     def _place(self, mob: Mobject) -> Placed | None:
@@ -707,7 +740,9 @@ class _Reader:
 
     def unit(self, mob: Mobject, chain: tuple[Mobject, ...]) -> Unit | None:
         """What a sweep measures ``mob`` (held by ``chain``) as part of:
-        :class:`Unit`. ``None`` when no sweep measures it.
+        :class:`Unit`. ``None`` when no sweep measures it. A framed image
+        opens (:mod:`.framed`): its plate is its panel's, its other members
+        are what they are, and so does a plain group holding one.
         """
         tracker, furnished, group = _unit_types()
         path = (*chain, mob)
@@ -716,10 +751,63 @@ class _Reader:
                 return None
             if isinstance(held, furnished):
                 return self._furniture_unit(held, path)
+            if depth + 1 < len(path) and is_framed(held):
+                # A framed image opens: its plate and image are its panel,
+                # its other members the things they are.
+                if in_panel(held, path[depth + 1]):
+                    return self._panel_unit(held, path[:depth])
+                continue
+            if depth + 1 < len(path) and self._holds_framed(held):
+                continue
             if isinstance(held, group) and held.submobjects and not len(held.points):
                 continue
             return self._unit_of(held, path[:depth], furniture=None, source=held)
         return None
+
+    def panel(self, mob: Mobject, chain: tuple[Mobject, ...]) -> Unit | None:
+        """The panel unit of the framed image whose image ``mob`` (held by
+        ``chain``) is; ``None`` for any other image, which no sweep measures.
+        """
+        path = (*chain, mob)
+        for depth, held in enumerate(chain):
+            if is_framed(held) and in_panel(held, path[depth + 1]):
+                return self._panel_unit(held, chain[:depth])
+        return None
+
+    def _holds_framed(self, mob: Mobject) -> bool:
+        found = self._holding.get(id(mob))
+        if found is None:
+            found = self._holding[id(mob)] = holds_framed(mob)
+        return found
+
+    def _panel_unit(self, framed: Mobject, above: tuple[Mobject, ...]) -> Unit:
+        """The panel of ``framed`` (held by ``above``): one unit of its plate
+        and its image, carrying the framed image as the frame holds it.
+        """
+        found = self._panels.get(id(framed))
+        if found is None:
+            origin = self.record.origin(framed)
+            members = [framed]
+            for name in PANEL:
+                held = framed_member(framed, name)
+                if held is not None:
+                    members.extend(held.get_family())
+            found = Unit(
+                id=origin.id,
+                type=type(framed).__name__,
+                name=self.names.get(id(framed)),
+                source_line=origin.source_line,
+                scene_line=origin.scene_line,
+                text=False,
+                furniture=None,
+                within=tuple(self._holder(m) for m in above),
+                family=tuple({id(m): self._holder(m) for m in members}.values()),
+                framed=framed_of(
+                    framed, lambda m: self.record.origin(m).id, self._chains
+                ),
+            )
+            self._panels[id(framed)] = found
+        return found
 
     def _furniture_unit(self, axes: Mobject, path: tuple[Mobject, ...]) -> Unit | None:
         """The furniture of ``axes`` the leaf at the end of ``path`` is in:

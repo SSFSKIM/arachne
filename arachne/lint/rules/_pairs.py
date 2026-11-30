@@ -21,7 +21,8 @@ an axis's line or ticks against anything but text; a grid against anything
 but text drawn after it (content on its background); a point-sized marker
 against a stroke, or another marker; a stroke touching only at its own
 ends (unless the other is text or axis furniture); two strokes drawn along
-each other, or a stroke along a filled shape's own outline.
+each other, or a stroke along a filled shape's own outline; and a text
+drawn over a framed image's panel, a label on the picture.
 
 A contact that overlaps (a stroke whose centre line enters a glyph's ink,
 or anything else past touching) between a text and something drawn after
@@ -173,6 +174,8 @@ def _pair(
             {"covered": round(depth, 4)},
         )
     if excused or _layered(a, b) or _reads_clean(parts, units, terms, a, b, required):
+        return None
+    if _over_a_panel(a, b):
         return None
     shown = f"{_called(a)} and {_called(b)}"
     if not (a.text or b.text):
@@ -367,6 +370,16 @@ def _layered(a: Measured, b: Measured) -> bool:
         return a.leaves[0].order > b.top
     if depth_b[0] - depth_a[1] > DEPTH_APART:
         return b.leaves[0].order > a.top
+    return False
+
+
+def _over_a_panel(a: Measured, b: Measured) -> bool:
+    """A text whose glyphs are drawn over a framed image's panel: a label on
+    the picture, which passes (:mod:`arachne.lint.framed`).
+    """
+    for text, panel in ((a, b), (b, a)):
+        if text.text and panel.unit.framed is not None:
+            return text.glyph_top > panel.top
     return False
 
 

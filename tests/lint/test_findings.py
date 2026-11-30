@@ -64,7 +64,7 @@ def test_a_finding_carries_only_its_code_s_detail_fields():
 
 def test_a_reserved_or_unknown_code_is_no_finding():
     with pytest.raises(KeyError):
-        Finding("image.credit", None, None)
+        Finding("image.future", None, None)
 
 
 # Folding
