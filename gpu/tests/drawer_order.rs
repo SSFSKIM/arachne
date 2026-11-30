@@ -72,6 +72,13 @@ fn scenes() -> Vec<(String, u32, u32, Stream)> {
             sheet(2, [[-3.0, -2.0, 1.0], [3.0, -2.0, -1.0], [3.0, 2.0, -1.0], [-3.0, 2.0, 1.0]], 3, BLUE),
         ],
     );
+    // The same ground see-through: the eye's plane clips each of its two triangles into a fan
+    // of rows sharing one `(order, sub)`, and both rows of a fan stay in the pixels along the
+    // fan's inner edges.
+    add(
+        "see-through-ground-through-the-eye",
+        vec![sheet(1, [[-80.0, -80.0, 0.0], [80.0, -80.0, 0.0], [80.0, 80.0, 0.0], [-80.0, 80.0, 0.0]], 1, GREEN)],
+    );
     // A ground far wider than the frame, reaching behind the eye, and a sheet crossing it.
     add(
         "through-the-eye",
@@ -244,7 +251,6 @@ fn same_trace(what: &str, core: &Pixel, ours: &arachne_gpu::drawer::TracedPixel)
         })
         .collect();
     assert_eq!(ours.entries, entries, "{what}: the entries");
-    assert_eq!(ours.resolve, core.resolve as u8, "{what}: the resolve");
     if let Some(reads) = &core.reads {
         for i in 0..entries.len() {
             assert_eq!(
@@ -275,6 +281,11 @@ fn same_trace(what: &str, core: &Pixel, ours: &arachne_gpu::drawer::TracedPixel)
         .map(|p| (p.a, p.b, p.front, p.how.is_strong()))
         .collect();
     assert_eq!(ours.pairs, pairs, "{what}: the pairwise orders");
+    assert_eq!(
+        ours.resolve,
+        core.resolve as u8,
+        "{what}: the resolve, all else read alike; the core's pixel {core:?}, ours {ours:?}"
+    );
 }
 
 /// What the object map reads of a pixel's leaves: `(object, part, shown, a leaf of another object
@@ -327,6 +338,30 @@ fn same_as_core(name: &str, stream: &Stream, w: u32, h: u32, traced: usize) -> C
         .unwrap_or_else(|e| panic!("{name}: {e}"));
     let drawn = &reported.drawn;
     let g = gap(&core, drawn, w, UNDECIDED);
+    // A pixel whose resolve or bytes are not the core's is traced alone first, so a failure names
+    // what the drawer read there apart from the core.
+    let apart: Vec<(u32, u32)> = (0..w * h)
+        .filter(|&p| {
+            let p = p as usize;
+            drawn.flags[p] & UNDECIDED == 0
+                && (core.resolves[p] != drawn.resolves[p]
+                    || (0..4).any(|k| core.rgba[4 * p + k].abs_diff(drawn.rgba[4 * p + k]) > 1))
+        })
+        .map(|p| (p % w, p / w))
+        .take(3)
+        .collect();
+    if !apart.is_empty() {
+        let report = stream
+            .resolve_trace(0, 0, w, h, true)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        for (x, y) in apart {
+            let (_, ours) = d
+                .draw_resolve_traced(&core.data, [x, y, x + 1, y + 1])
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let what = format!("{name}: pixel {x},{y}, apart from the core's");
+            same_trace(&what, &report[&(x, y)], &ours[&(x, y)]);
+        }
+    }
     let leaves = same_leaves(name, stream, w, h, &reported.leaves);
     println!(
         "{name}: widest {} past-one {} resolves-differ {} flagged {} undecided {} deepest {} \
