@@ -908,10 +908,12 @@ fn a_gradient_stroke_is_refused_where_a_member_s_own_width_strokes_it() {
 
 /// A mesh prototype's stroke is not drawn yet, so it is refused wherever a member strokes it: at
 /// the member's own width where the record carries widths (XF 1.7), whatever its block's. Where
-/// every member strokes at width 0 it paints nothing, and draws as the prototype unstroked.
+/// every member strokes at width 0, or its stroke is a table of no stops, it paints nothing, and
+/// draws as the prototype unstroked.
 #[test]
 fn a_mesh_stroke_is_refused_where_a_member_s_own_width_strokes_it() {
     let ball = common::meshes::sphere([0.0, 0.0, 0.0], 1.0, 6, 10);
+    let empty = Stops::new(Vec::new());
     let placements = [placed(0.0, 0.8, -1.0, 0.0), placed(0.0, 0.8, 1.2, 0.3)];
     let rows = [colour(0, 0.3), colour(1, 0.3)];
     let draw = |stroke: Paint, width: f64, widths: &[f64]| {
@@ -926,6 +928,7 @@ fn a_mesh_stroke_is_refused_where_a_member_s_own_width_strokes_it() {
         record.depth.shade_in_3d = true;
         let mut d = arachne_core::probes::first_delta(looking_down(), &[(shape, record)], &[2]);
         d.upload_paints = paints;
+        d.upload_paints.push(empty.clone());
         let mut s = Stream::new();
         s.apply(&d).expect("the delta applies");
         s.draw(W, H, 2)
@@ -946,6 +949,12 @@ fn a_mesh_stroke_is_refused_where_a_member_s_own_width_strokes_it() {
     for (width, widths) in none {
         let frame = draw(white.clone(), width, widths).unwrap();
         assert!(frame == plain, "at {width}, {widths:?}: drawn otherwise");
+    }
+    // A table of no stops paints nothing, at a member's own width too.
+    let blanks: [(f64, &[f64]); 2] = [(0.0, &[0.0, 2.0]), (2.0, &[2.0, 0.0])];
+    for (width, widths) in blanks {
+        let frame = draw(Paint::Table(empty.key()), width, widths).unwrap();
+        assert!(frame == plain, "empty at {width}, {widths:?}");
     }
 }
 
