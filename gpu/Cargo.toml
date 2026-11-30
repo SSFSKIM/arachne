@@ -41,6 +41,9 @@ lto = "thin"
 serde_json = "1.0"
 # The core's own test fixtures, which the drawer's tests include by path, compute with it.
 libm = "0.2.16"
+# The shaders parsed as wgpu parses them: their bounds and their private memory checked in the
+# unit tests (the version is wgpu's own, already in the lock).
+naga = { version = "=30.0.2", features = ["wgsl-in"] }
 
 [[example]]
 name = "frameset"

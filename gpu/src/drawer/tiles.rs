@@ -92,12 +92,12 @@ pub(crate) fn quarters(grid: &Grid, r: Region) -> Vec<Region> {
 pub(crate) fn split(
     grid: &Grid,
     tile: Region,
-    counts: &[u32],
+    counts: &[u64],
     pool: u64,
 ) -> Result<Vec<(Region, u64)>, (u32, u32, u64)> {
     let sum = |r: Region| -> u64 {
         grid.pixels(r)
-            .map(|(x, y)| u64::from(counts[((y % TILE) * TILE + x % TILE) as usize]))
+            .map(|(x, y)| counts[((y % TILE) * TILE + x % TILE) as usize])
             .sum()
     };
     let mut out = Vec::new();
@@ -265,7 +265,7 @@ mod tests {
     fn a_tile_is_cut_where_its_count_passes_the_pool_and_a_pixel_alone_past_it_is_refused() {
         let grid = Grid::new(100, 70);
         let tile = grid.tile(0);
-        let mut counts = vec![1u32; TILE_PIXELS];
+        let mut counts = vec![1u64; TILE_PIXELS];
         counts[0] = 40;
         // 4095 + 40 fragments over a pool of 2000: the quarter holding the heavy pixel is cut
         // further, the others are not.

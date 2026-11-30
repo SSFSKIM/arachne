@@ -11,6 +11,8 @@ export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CA
 export ARACHNE_GPU_TEST_MODE=software
 echo "--- the GPU crate (gpu/)"
 cargo test --release --locked --no-fail-fast -- --nocapture
+echo "--- the Python feature builds (the binding's matches over the crate's errors)"
+cargo build --release --locked --features python --lib
 echo "--- the GPU crate's lock, as this build left it"
 git --no-pager diff --stat -- Cargo.lock
 git --no-pager diff -- Cargo.lock

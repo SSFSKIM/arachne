@@ -95,7 +95,7 @@ fn a_triangle_s_colour_is_read_at_its_mask_s_centroid() {
         .find(|(n, ..)| n == "mesh-sphere-soft")
         .expect("the soft sphere");
     let core = core_frame(&stream, w, h).unwrap();
-    let d = drawer(w, h);
+    let mut d = drawer(w, h);
     let (_, lists) = d.draw_traced(&core.data, [0, 0, w, h]).unwrap();
     let report = stream.diagnostic_resolves(0, 0, w, h, false).unwrap();
     let mut compared = 0;

@@ -49,19 +49,36 @@ struct Params {
 @group(0) @binding(6) var<storage, read_write> classes: array<u32>;
 @group(0) @binding(7) var<storage, read_write> control: array<atomic<u32>>;
 
+// Per record of the pool, ROW_WORDS * 2 words: its fragment's rows of the pixel's pairwise orders.
+@group(0) @binding(8) var<storage, read_write> scratch: array<u32>;
+
 override STRIDE: u32 = 12u;
 
-// The most fragments one pixel's resolve holds: a shader's running time must be bounded, and the
-// resolve keeps each fragment and every pair's order in its own memory. A pixel holding more is
-// refused by name, with its count.
-const N: u32 = 128u;
-const PAIR_WORDS: u32 = N * N / 32u;
+// The most fragments one pixel's resolve holds. A shader's running time must be bounded, so a
+// pixel holding more is refused by name, with its count. The bound is what the resolve's private
+// and function memory allow together within WGSL's guaranteed 8,192 bytes, from this layout:
+// - per fragment, its `Frag` (48 bytes), one byte in each of the seven index lanes (7), and 16
+//   bytes left to the ordering step that replaces this one: FRAGMENT_BYTES;
+// - fixed, at most FIXED_BYTES: the order points' offsets (128), the shown set (16), the private
+//   scalars (40), and every function's own variables summed (at most 584; fewer are ever live at
+//   once).
+// Nothing quadratic in the bound is private: the pairwise orders live in `scratch`, a region per
+// pool record, so their size follows the pool. N is a multiple of 4 (four lane bytes a word) and
+// below 256 (a lane byte holds an index or a count). The drawer's unit test measures this layout
+// as naga lays it out (`drawer::tests`).
+const PRIVATE_BUDGET: u32 = 8192u;
+const FIXED_BYTES: u32 = 768u;
+const FRAGMENT_BYTES: u32 = 71u;
+const N: u32 = ((PRIVATE_BUDGET - FIXED_BYTES) / FRAGMENT_BYTES) / 4u * 4u;
+const ROW_WORDS: u32 = (N + 31u) / 32u;
+const PAIR_STRIDE: u32 = 2u * ROW_WORDS;
 const RES_WORDS: u32 = 12u;
 const SPLIT: u32 = 0x80000000u;
 const AREA: u32 = 0x10000u;
 const FULL: u32 = 0x20000u;
 const OPAQUE: u32 = 0x40000u;
 const CURVE: u32 = 0x80000u;
+const PASS_TRANSPARENT: u32 = 0x100000u;
 const KIND_BLOCK: u32 = 2u;
 const ERROR_BOUND: u32 = 1u;
 const NONE: u32 = 0xffffffffu;
@@ -76,17 +93,16 @@ const E32: f32 = 4.8e-7;
 
 struct Frag {
     rec: u32,
-    key: u32,
     order: u32,
     sub: u32,
     surface: u32,
-    // Producer (0 meshes, 1 paths, 2 blocks) << 24 | AREA, FULL, OPAQUE, CURVE.
+    // Producer (0 meshes, 1 paths, 2 blocks) << 24 | AREA, FULL, OPAQUE, CURVE, PASS_TRANSPARENT.
     flags: u32,
     // The order points its coverage is not zero at.
     cov: u32,
     colour: u32,
-    plane: vec4<f32>,
     hash: u32,
+    plane: vec4<f32>,
 }
 
 var<private> F: array<Frag, N>;
@@ -95,23 +111,33 @@ var<private> px: f32;
 var<private> py: f32;
 var<private> flat: bool;
 var<private> undecided: bool;
-// The pixel's pairwise orders: bit a * N + b set where `a` is in front of `b`, and where depth
-// decided that pair.
-var<private> fronts: array<u32, PAIR_WORDS>;
-var<private> strongs: array<u32, PAIR_WORDS>;
-var<private> ord: array<u32, N>;
+// Seven lanes of N bytes: the pixel's order (`ORD`, `no` long); the fragments the sub-samples are
+// ranked among, once ranked (`RSET`, `nr` long); a rank's output, what is left to rank, and its
+// input; each unit's first and end place in the order (`nu` units).
+const ORD: u32 = 0u;
+const RSET: u32 = 1u;
+const RK_OUT: u32 = 2u;
+const RK_LEFT: u32 = 3u;
+const RK_IN: u32 = 4u;
+const USTART: u32 = 5u;
+const UEND: u32 = 6u;
+var<private> lanes: array<u32, 7u * N / 4u>;
 var<private> no: u32;
-// The fragments the sub-samples are ranked among, once ranked, in that order.
-var<private> rset: array<u32, N>;
 var<private> nr: u32;
 var<private> ranked_samples: bool;
-var<private> rk_out: array<u32, N>;
-var<private> rk_left: array<u32, N>;
-var<private> rk_in: array<u32, N>;
-var<private> shown: array<u32, N / 32u>;
-var<private> unit_start: array<u32, N>;
-var<private> unit_end: array<u32, N>;
+var<private> shown: array<u32, ROW_WORDS>;
 var<private> nu: u32;
+
+fn lane(l: u32, i: u32) -> u32 {
+    let at = l * N + i;
+    return (lanes[at / 4u] >> (8u * (at % 4u))) & 255u;
+}
+
+fn set_lane(l: u32, i: u32, v: u32) {
+    let at = l * N + i;
+    let shift = 8u * (at % 4u);
+    lanes[at / 4u] = (lanes[at / 4u] & ~(255u << shift)) | ((v & 255u) << shift);
+}
 
 // Each order point's offset in its pixel (`composite::sample_point`).
 var<private> SPX: array<f32, 16> = array<f32, 16>(
@@ -302,30 +328,30 @@ fn strong_at(a: u32, b: u32, k: u32) -> bool {
     return covers(a, k) && covers(b, k) && relation(a, b, k) != TIE;
 }
 
+// The pixel's pairwise orders, in the scratch region of each fragment's record: row `a` (at
+// `a`'s record) holds bit `b` where `a` is in front of `b` (table 0), and where depth decided that
+// pair (table 1).
+fn pair_word(table: u32, a: u32, b: u32) -> u32 {
+    return F[a].rec * PAIR_STRIDE + table * ROW_WORDS + b / 32u;
+}
+
 fn bit_of(table: u32, a: u32, b: u32) -> bool {
-    let i = a * N + b;
-    if (table == 0u) {
-        return ((fronts[i / 32u] >> (i % 32u)) & 1u) != 0u;
-    }
-    return ((strongs[i / 32u] >> (i % 32u)) & 1u) != 0u;
+    return ((scratch[pair_word(table, a, b)] >> (b % 32u)) & 1u) != 0u;
 }
 
 fn set_bit(table: u32, a: u32, b: u32) {
-    let i = a * N + b;
-    if (table == 0u) {
-        fronts[i / 32u] |= 1u << (i % 32u);
-    } else {
-        strongs[i / 32u] |= 1u << (i % 32u);
-    }
+    let w = pair_word(table, a, b);
+    scratch[w] |= 1u << (b % 32u);
 }
 
 // Each pair's order at the pixel (`order::shared`, `Shared::decided`): flat, paint order;
 // otherwise from the order points both cover: depth where every one that is not a tie agrees,
 // the majority where they disagree, paint order where none decides.
 fn pair_orders() {
-    for (var i = 0u; i < PAIR_WORDS; i++) {
-        fronts[i] = 0u;
-        strongs[i] = 0u;
+    for (var a = 0u; a < n; a++) {
+        for (var w = 0u; w < PAIR_STRIDE; w++) {
+            scratch[F[a].rec * PAIR_STRIDE + w] = 0u;
+        }
     }
     for (var a = 0u; a < n; a++) {
         for (var b = a + 1u; b < n; b++) {
@@ -396,24 +422,24 @@ fn strong_in(mode: u32, a: u32, b: u32) -> bool {
 fn rank(m: u32, mode: u32, through: bool) -> u32 {
     var len = 0u;
     for (var q = 0u; q < m; q++) {
-        let i = rk_in[q];
+        let i = lane(RK_IN, q);
         var at = len;
         for (var p = 0u; p < len; p++) {
-            if (front_in(mode, i, rk_out[p])) {
+            if (front_in(mode, i, lane(RK_OUT, p))) {
                 at = p;
                 break;
             }
         }
         for (var p = len; p > at; p--) {
-            rk_out[p] = rk_out[p - 1u];
+            set_lane(RK_OUT, p, lane(RK_OUT, p - 1u));
         }
-        rk_out[at] = i;
+        set_lane(RK_OUT, at, i);
         len += 1u;
     }
     var one = true;
     for (var p = 0u; p < len && one; p++) {
         for (var q = p + 1u; q < len; q++) {
-            if (!front_in(mode, rk_out[p], rk_out[q])) {
+            if (!front_in(mode, lane(RK_OUT, p), lane(RK_OUT, q))) {
                 one = false;
                 break;
             }
@@ -424,7 +450,7 @@ fn rank(m: u32, mode: u32, through: bool) -> u32 {
     }
     var how = 1u;
     for (var q = 0u; q < m; q++) {
-        rk_left[q] = rk_in[q];
+        set_lane(RK_LEFT, q, lane(RK_IN, q));
     }
     var left = m;
     var out = 0u;
@@ -432,10 +458,10 @@ fn rank(m: u32, mode: u32, through: bool) -> u32 {
         var pick = NONE;
         var at = 0u;
         for (var q = 0u; q < left; q++) {
-            let i = rk_left[q];
+            let i = lane(RK_LEFT, q);
             var free = true;
             for (var r = 0u; r < left; r++) {
-                let j = rk_left[r];
+                let j = lane(RK_LEFT, r);
                 if (j != i && strong_in(mode, j, i) && front_in(mode, j, i)) {
                     free = false;
                     break;
@@ -453,10 +479,10 @@ fn rank(m: u32, mode: u32, through: bool) -> u32 {
             how = 2u;
             var best = 0u;
             for (var q = 0u; q < left; q++) {
-                let i = rk_left[q];
+                let i = lane(RK_LEFT, q);
                 var wins = 0u;
                 for (var r = 0u; r < left; r++) {
-                    let j = rk_left[r];
+                    let j = lane(RK_LEFT, r);
                     if (j != i && front_in(mode, i, j)) {
                         wins += 1u;
                     }
@@ -468,10 +494,10 @@ fn rank(m: u32, mode: u32, through: bool) -> u32 {
                 }
             }
         }
-        rk_out[out] = pick;
+        set_lane(RK_OUT, out, pick);
         out += 1u;
         for (var q = at; q + 1u < left; q++) {
-            rk_left[q] = rk_left[q + 1u];
+            set_lane(RK_LEFT, q, lane(RK_LEFT, q + 1u));
         }
         left -= 1u;
     }
@@ -483,9 +509,9 @@ fn rank(m: u32, mode: u32, through: bool) -> u32 {
 fn rank_point(k: u32) -> u32 {
     var m = 0u;
     for (var q = 0u; q < nr; q++) {
-        let i = rset[q];
+        let i = lane(RSET, q);
         if (cov8(i, k) != 0u) {
-            rk_in[m] = i;
+            set_lane(RK_IN, m, i);
             m += 1u;
         }
     }
@@ -499,12 +525,12 @@ fn rank_these(items: u32) {
     // items: 0 the pixel's order (`ord`), 1 every fragment in input order.
     if (items == 0u) {
         for (var q = 0u; q < no; q++) {
-            rset[q] = ord[q];
+            set_lane(RSET, q, lane(ORD, q));
         }
         nr = no;
     } else {
         for (var q = 0u; q < n; q++) {
-            rset[q] = q;
+            set_lane(RSET, q, q);
         }
         nr = n;
     }
@@ -519,17 +545,17 @@ fn is_shown(i: u32) -> bool {
 // that hides the pixel (opaque and covering it whole, and with `tile_end` > `tile_start`, also the
 // members of the unit `ord[tile_start..tile_end]`).
 fn show(tile_start: u32, tile_end: u32) {
-    for (var w = 0u; w < N / 32u; w++) {
+    for (var w = 0u; w < ROW_WORDS; w++) {
         shown[w] = 0u;
     }
     for (var k = 0u; k < 16u; k++) {
         let m = rank_point(k);
         for (var q = 0u; q < m; q++) {
-            let i = rk_out[q];
+            let i = lane(RK_OUT, q);
             shown[i / 32u] |= 1u << (i % 32u);
             var hides = covers_whole(i);
             for (var t = tile_start; t < tile_end; t++) {
-                if (ord[t] == i) {
+                if (lane(ORD, t) == i) {
                     hides = true;
                 }
             }
@@ -548,7 +574,7 @@ fn composite_samples(bg: vec4<u32>) -> vec4<u32> {
         let m = rank_point(k);
         var px4 = bg;
         for (var q = m; q > 0u; q--) {
-            let i = rk_out[q - 1u];
+            let i = lane(RK_OUT, q - 1u);
             px4 = blend(unpack(F[i].colour), cov8(i, k), px4);
         }
         sum += px4;
@@ -558,8 +584,8 @@ fn composite_samples(bg: vec4<u32>) -> vec4<u32> {
 
 fn unit_mask(u: u32) -> u32 {
     var m = 0u;
-    for (var q = unit_start[u]; q < unit_end[u]; q++) {
-        let i = ord[q];
+    for (var q = lane(USTART, u); q < lane(UEND, u); q++) {
+        let i = lane(ORD, q);
         if (is_area(i)) {
             return NONE;
         }
@@ -569,8 +595,8 @@ fn unit_mask(u: u32) -> u32 {
 }
 
 fn opaque_full(u: u32) -> bool {
-    for (var q = unit_start[u]; q < unit_end[u]; q++) {
-        if (!is_opaque(ord[q])) {
+    for (var q = lane(USTART, u); q < lane(UEND, u); q++) {
+        if (!is_opaque(lane(ORD, q))) {
             return false;
         }
     }
@@ -585,10 +611,10 @@ fn partial(u: u32) -> bool {
 // Whether every fragment of unit `u` is in front of every fragment of unit `v` at order point
 // `k`, where both cover it.
 fn before(u: u32, v: u32, k: u32) -> bool {
-    for (var p = unit_start[u]; p < unit_end[u]; p++) {
-        for (var q = unit_start[v]; q < unit_end[v]; q++) {
-            let a = ord[p];
-            let b = ord[q];
+    for (var p = lane(USTART, u); p < lane(UEND, u); p++) {
+        for (var q = lane(USTART, v); q < lane(UEND, v); q++) {
+            let a = lane(ORD, p);
+            let b = lane(ORD, q);
             let skip = !flat && (cov8(a, k) == 0u || cov8(b, k) == 0u);
             if (!skip && behind_at(a, b, k)) {
                 return false;
@@ -620,7 +646,7 @@ fn resolve(bg: vec4<u32>) -> Resolved {
     pair_orders();
     ranked_samples = false;
     for (var q = 0u; q < n; q++) {
-        rk_in[q] = q;
+        set_lane(RK_IN, q, q);
     }
     let how = rank(n, PIXEL, false);
     if (how == 2u) {
@@ -629,12 +655,12 @@ fn resolve(bg: vec4<u32>) -> Resolved {
     }
     no = n;
     for (var q = 0u; q < n; q++) {
-        ord[q] = rk_out[q];
+        set_lane(ORD, q, lane(RK_OUT, q));
     }
     // Drop what an opaque fragment covering the pixel whole hides at every order point.
     var p = NONE;
     for (var q = 0u; q < no; q++) {
-        if (covers_whole(ord[q])) {
+        if (covers_whole(lane(ORD, q))) {
             p = q;
             break;
         }
@@ -647,36 +673,36 @@ fn resolve(bg: vec4<u32>) -> Resolved {
             show(0u, 0u);
             var kept = 0u;
             for (var q = 0u; q < no; q++) {
-                let f = ord[q];
+                let f = lane(ORD, q);
                 if (is_shown(f) || (F[f].cov == 0u && q < p)) {
-                    ord[kept] = f;
+                    set_lane(ORD, kept, f);
                     kept += 1u;
                 }
             }
             no = kept;
         }
-        if (no == 1u && covers_whole(ord[0])) {
-            return Resolved(1u, unpack(F[ord[0]].colour));
+        if (no == 1u && covers_whole(lane(ORD, 0))) {
+            return Resolved(1u, unpack(F[lane(ORD, 0)].colour));
         }
     }
     // Units: a run of one surface's mask fragments whose masks do not overlap is one.
     nu = 0u;
     var held = 0u;
     for (var q = 0u; q < no; q++) {
-        let f = ord[q];
+        let f = lane(ORD, q);
         var joins = false;
         if (nu > 0u && !is_area(f)) {
-            let first = ord[unit_start[nu - 1u]];
+            let first = lane(ORD, lane(USTART, nu - 1u));
             joins = F[f].surface != 0u && F[f].surface == F[first].surface
                 && source(f) == source(first) && !is_area(first) && (held & mask_of(f)) == 0u;
         }
         let m = select(mask_of(f), 0u, is_area(f));
         if (joins) {
-            unit_end[nu - 1u] = q + 1u;
+            set_lane(UEND, nu - 1u, q + 1u);
             held |= m;
         } else {
-            unit_start[nu] = q;
-            unit_end[nu] = q + 1u;
+            set_lane(USTART, nu, q);
+            set_lane(UEND, nu, q + 1u);
             nu += 1u;
             held = m;
         }
@@ -684,16 +710,16 @@ fn resolve(bg: vec4<u32>) -> Resolved {
     // A merged opaque unit covering the pixel hides the units after it where every order point
     // puts them behind it (flat: always).
     for (var u = 0u; u < nu; u++) {
-        if (unit_end[u] - unit_start[u] > 1u && opaque_full(u)) {
+        if (lane(UEND, u) - lane(USTART, u) > 1u && opaque_full(u)) {
             var hidden = flat;
             if (!flat) {
                 if (!ranked_samples) {
                     rank_these(0u);
                 }
-                show(unit_start[u], unit_end[u]);
+                show(lane(USTART, u), lane(UEND, u));
                 hidden = true;
-                for (var q = unit_end[u]; q < no; q++) {
-                    if (is_shown(ord[q])) {
+                for (var q = lane(UEND, u); q < no; q++) {
+                    if (is_shown(lane(ORD, q))) {
                         hidden = false;
                     }
                 }
@@ -710,7 +736,7 @@ fn resolve(bg: vec4<u32>) -> Resolved {
         if (partial(u)) {
             partial_masks += 1u;
         }
-        let first = ord[unit_start[u]];
+        let first = lane(ORD, lane(USTART, u));
         if (is_area(first) && !is_full(first)) {
             partial_area = true;
         }
@@ -720,9 +746,9 @@ fn resolve(bg: vec4<u32>) -> Resolved {
             if (partial(u)) {
                 continue;
             }
-            let first = F[ord[unit_start[u]]].colour;
-            for (var q = unit_start[u]; q < unit_end[u]; q++) {
-                if (F[ord[q]].colour != first) {
+            let first = F[lane(ORD, lane(USTART, u))].colour;
+            for (var q = lane(USTART, u); q < lane(UEND, u); q++) {
+                if (F[lane(ORD, q)].colour != first) {
                     partial_masks += 1u;
                     break;
                 }
@@ -743,17 +769,17 @@ fn resolve(bg: vec4<u32>) -> Resolved {
     if (one_order) {
         var px4 = bg;
         for (var u = nu; u > 0u; u--) {
-            let s = unit_start[u - 1u];
-            let e = unit_end[u - 1u];
+            let s = lane(USTART, u - 1u);
+            let e = lane(UEND, u - 1u);
             if (e - s == 1u) {
-                px4 = blend(unpack(F[ord[s]].colour), coverage8(ord[s]), px4);
+                px4 = blend(unpack(F[lane(ORD, s)].colour), coverage8(lane(ORD, s)), px4);
             } else {
                 var sum = vec4<u32>(0u);
                 var count = 0u;
                 for (var q = s; q < e; q++) {
-                    let c = countOneBits(mask_of(ord[q]));
+                    let c = countOneBits(mask_of(lane(ORD, q)));
                     count += c;
-                    sum += unpack(F[ord[q]].colour) * c;
+                    sum += unpack(F[lane(ORD, q)].colour) * c;
                 }
                 let colour = (sum + vec4<u32>(count / 2u)) / count;
                 let coverage = (countOneBits(unit_mask(u - 1u)) * 255u + 8u) / 16u;
@@ -768,9 +794,10 @@ fn resolve(bg: vec4<u32>) -> Resolved {
     return Resolved(3u, composite_samples(bg));
 }
 
-// The input sequence's key: the opaque pass first, then by producer, then by row.
-fn sequence_key(kind: u32, row: u32, opaque_pass: bool) -> u32 {
-    return select(0x80000000u, 0u, opaque_pass) | (kind << 29u) | row;
+// The input sequence's key of a fragment: the opaque pass first, then by producer, then by row.
+fn sequence_key(f: Frag) -> u32 {
+    let row = pool[f.rec * STRIDE + 1u] & 0x3fffffffu;
+    return select(0u, 0x80000000u, (f.flags & PASS_TRANSPARENT) != 0u) | ((f.flags >> 24u) << 29u) | row;
 }
 
 fn load(i: u32, rec: u32) {
@@ -788,14 +815,13 @@ fn load(i: u32, rec: u32) {
     let tflags = table[t + 3u];
     var f: Frag;
     f.rec = rec;
-    f.key = sequence_key(kind, row, (tflags & 1u) != 0u);
     f.order = table[t];
     f.sub = select(table[t + 1u], pool[at + 2u], kind == KIND_BLOCK);
     f.surface = table[t + 2u];
     f.colour = pool[at + 3u];
     let mf = pool[at + 4u];
     f.flags = (kind << 24u) | (mf & (AREA | FULL)) | select(0u, OPAQUE, (f.colour >> 24u) == 255u)
-        | select(0u, CURVE, (tflags & 2u) != 0u);
+        | select(0u, CURVE, (tflags & 2u) != 0u) | select(PASS_TRANSPARENT, 0u, (tflags & 1u) != 0u);
     if ((mf & AREA) != 0u) {
         if ((mf & FULL) != 0u) {
             f.cov = 0xffffu;
@@ -874,7 +900,8 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
         next = pool[rec * STRIDE];
         var at = n;
         let f = F[n];
-        while (at > 0u && F[at - 1u].key > f.key) {
+        let key = sequence_key(f);
+        while (at > 0u && sequence_key(F[at - 1u]) > key) {
             F[at] = F[at - 1u];
             at -= 1u;
         }
@@ -887,7 +914,7 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
     var last = NONE;
     for (var i = 0u; i < n; i++) {
         let f = F[i];
-        let plain = source(i) == KIND_BLOCK && (f.key >> 31u) == 0u && (f.flags & OPAQUE) != 0u;
+        let plain = source(i) == KIND_BLOCK && (f.flags & PASS_TRANSPARENT) == 0u && (f.flags & OPAQUE) != 0u;
         if (plain) {
             if (last != NONE) {
                 let held = F[last];

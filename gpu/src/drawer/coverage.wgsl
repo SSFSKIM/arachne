@@ -16,6 +16,8 @@
 const MOST_EDGES: u32 = 128u;
 // Areas within this of 0 or 1 are taken as 0 or 1 (the core's `SNAP`, for 32-bit sums).
 const SNAP32: f32 = 1e-5;
+// A band thinner than this adds less than a tenth of SNAP32 to any cell.
+const CROSSING_STEP: f32 = 1e-7;
 
 var<private> reach: array<u32, MOST_EDGES>;
 var<private> band_order: array<u32, MOST_EDGES>;
@@ -35,6 +37,9 @@ struct Covered {
     mask: u32,
     // More edges than MOST_EDGES reach into the pixel: their count; 0 otherwise.
     over: u32,
+    // The bands' budget ran out before the row was covered: the budget; 0 otherwise. No area is
+    // returned then.
+    bands: u32,
 }
 
 // An edge row: x0, y0, x1, y1 in the layer's coordinates (its box's corner at 0), dir.
@@ -146,12 +151,14 @@ fn cover(h: u32, y: u32, origin: vec2<f32>) -> Covered {
     // The edges reaching into the column within the row.
     var n = 0u;
     var over = 0u;
+    var rows_in = 0u;
     for (var i = 0u; i < band.y; i++) {
         let at = candidate(h, band.x + i);
         let e = edge_at(at, origin);
         if (!in_row(e)) {
             continue;
         }
+        rows_in += 1u;
         let xa = x_at(e, max(e.y0, 0.0));
         let xb = x_at(e, min(e.y1, 1.0));
         if (max(xa, xb) <= 0.0 || min(xa, xb) >= 1.0) {
@@ -168,8 +175,16 @@ fn cover(h: u32, y: u32, origin: vec2<f32>) -> Covered {
         out.over = n + over;
         return out;
     }
+    // A band ends at the next cut below its top: one of the three inner quarter rows, an end of
+    // one of the row's edges (two each), or a crossing of two edges reaching into the column. A
+    // crossing closer than CROSSING_STEP to the band's top is taken as at its top (the band it
+    // would cut is thinner than any area the cells keep), so each pair cuts at most twice: once
+    // at its crossing, once where rounding puts it again past the first cut. That bounds the
+    // bands; a row that would take more is refused, never returned in part.
+    let budget = 4u + 2u * rows_in + n * (n - 1u);
+    var bands = 0u;
     var ya = 0.0;
-    for (var guard = 0u; guard < 4096u && ya < 1.0; guard++) {
+    for (; bands < budget && ya < 1.0; bands++) {
         // The band's bottom: the next quarter row, end of an edge, or crossing below its top.
         var yb = min(1.0, (floor(ya * 4.0) + 1.0) * 0.25);
         for (var i = 0u; i < band.y; i++) {
@@ -197,7 +212,7 @@ fn cover(h: u32, y: u32, origin: vec2<f32>) -> Covered {
                 let d1 = x_at(a, bottom) - x_at(b, bottom);
                 if ((d0 < 0.0 && d1 > 0.0) || (d0 > 0.0 && d1 < 0.0)) {
                     let yc = top + d0 / (d0 - d1) * (bottom - top);
-                    if (yc > ya && yc < yb) {
+                    if (yc > ya + CROSSING_STEP && yc < yb) {
                         yb = yc;
                     }
                 }
@@ -264,6 +279,10 @@ fn cover(h: u32, y: u32, origin: vec2<f32>) -> Covered {
             }
         }
         ya = yb;
+    }
+    if (ya < 1.0) {
+        out.bands = budget;
+        return out;
     }
     var sum = 0.0;
     for (var s = 0u; s < 16u; s++) {

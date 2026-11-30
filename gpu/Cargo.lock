@@ -33,6 +33,7 @@ dependencies = [
  "blake2b_simd",
  "bytemuck",
  "libm",
+ "naga",
  "numpy",
  "pollster",
  "pyo3",

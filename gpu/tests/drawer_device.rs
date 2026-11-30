@@ -46,7 +46,7 @@ fn refused(result: Result<arachne_gpu::Drawn, DrawError>) -> String {
 #[test]
 fn a_frame_of_another_version_or_stating_a_need_or_placing_labels_is_refused_by_name() {
     let (w, h, stream) = state("gradient");
-    let d = drawer(w, h);
+    let mut d = drawer(w, h);
     let mut data = core_frame(&stream, w, h).unwrap().data;
     data.version = PREPARED_VERSION + 1;
     let why = refused(d.draw_data(&data));
@@ -56,7 +56,7 @@ fn a_frame_of_another_version_or_stating_a_need_or_placing_labels_is_refused_by_
     let why = refused(d.draw(&prepared));
     assert!(why.contains("`clip`"), "{why}");
 
-    let other = drawer(w + 1, h);
+    let mut other = drawer(w + 1, h);
     match other.draw(&stream.prepared(w, h).unwrap()) {
         Err(DrawError::SizeMismatch(_)) => {}
         Err(e) => panic!("not a size mismatch: {e}"),
@@ -64,7 +64,7 @@ fn a_frame_of_another_version_or_stating_a_need_or_placing_labels_is_refused_by_
     }
 
     let (w, h, stream) = state("label-placed-true");
-    let d = drawer(w, h);
+    let mut d = drawer(w, h);
     let why = refused(d.draw(&stream.prepared(w, h).unwrap()));
     assert!(why.contains("labels"), "{why}");
 }

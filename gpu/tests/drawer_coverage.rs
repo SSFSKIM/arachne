@@ -6,6 +6,8 @@
 
 mod drawer_support;
 
+use arachne_core::composite::{SAMPLES, area_coverage, sample_point};
+use arachne_core::scanline::{self, Edge};
 use arachne_core::stream::Stream;
 use arachne_core::xf::*;
 use arachne_gpu::drawer::{Arm, UNDECIDED, UNPORTED};
@@ -273,4 +275,190 @@ fn point_blocks_lie_within_one_level_of_the_core_and_coincident_points_draw_as_t
     );
     assert_eq!(g.past_one, 0, "{g:?}");
     assert_eq!(g.resolve, 0, "{g:?}");
+}
+
+/// A long sliver whose two long edges lean apart (its pixels covered on one side of each cell
+/// row more than the other), and a horizontal stroke thinner than the rows of order points,
+/// between two of them: coverage at every pixel it crosses and no order point inside.
+fn cell_outlines() -> Vec<(&'static str, Shape, Record)> {
+    let mut out = outlines();
+    let (s, r) = record(
+        1,
+        ring(&[[-3.4, -0.62, 0.0], [3.3, -0.31, 0.0], [-2.9, -0.47, 0.0]]),
+        None,
+    );
+    out.push(("sliver", s, r));
+    // Rows of order points lie at (k + 0.5) / 16 of a pixel; 0.178 is 0.03 px wide at this size,
+    // centred 2/16 into pixel row 60.
+    let y = 4.0 - 60.125 * 8.0 / f64::from(H);
+    let (s, r) = record(1, lines(&[[-3.0, y, 0.0], [3.0, y, 0.0]]), Some(0.178));
+    out.push(("between-order-points", s, r));
+    out
+}
+
+/// Whether order point `s` of pixel `(x, y)` lies within `near` of an edge: where a 32-bit
+/// reading of its winding may go either way.
+fn on_an_edge(edges: &[Edge], x: u32, y: u32, s: usize, near: f64) -> bool {
+    let [px, py] = sample_point(x, y, s);
+    edges
+        .iter()
+        .any(|e| e.y0 <= py + near && py - near <= e.y1 && (e.x_at(py) - px).abs() < near)
+}
+
+#[test]
+fn a_path_s_traced_cells_area_and_mask_lie_within_one_level_of_the_core_s_diagnostics() {
+    for (name, shape, record) in cell_outlines() {
+        let stream = stream_of(flat_view(W, H, CLEAR), shape, record);
+        let core = core_frame(&stream, W, H).unwrap_or_else(|| panic!("{name}: refused"));
+        let trace = stream
+            .resolve_trace(0, 0, W, H, false)
+            .unwrap_or_else(|e| panic!("{name}: the core's trace: {e:?}"));
+        let (_, lists) = drawer(W, H)
+            .draw_traced(&core.data, [0, 0, W, H])
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let edges: Vec<Edge> = core
+            .data
+            .edges
+            .iter()
+            .map(|e| Edge {
+                x0: e.x0,
+                y0: e.y0,
+                x1: e.x1,
+                y1: e.y1,
+                dir: e.dir,
+            })
+            .collect();
+        let every: Vec<u32> = (0..edges.len() as u32).collect();
+        let (mut both, mut core_only, mut gpu_only, mut no_point) = (0, 0, 0, 0);
+        let (mut widest_cell, mut widest_area, mut masks_off_edge) = (0u8, 0u8, 0);
+        let pixels: std::collections::BTreeSet<(u32, u32)> =
+            trace.keys().chain(lists.keys()).copied().collect();
+        for (x, y) in pixels {
+            let c = trace
+                .get(&(x, y))
+                .and_then(|p| Some((p.entries.first()?, p.reads.as_ref()?.coverage8[0])));
+            let g = lists.get(&(x, y)).and_then(|l| l.first());
+            match (c, g) {
+                (Some((entry, area8)), Some(g)) => {
+                    both += 1;
+                    let cells = g.cells.expect("the exact arm's cells");
+                    for s in 0..SAMPLES {
+                        let gap = cells[s].abs_diff(entry.coverage[s]);
+                        widest_cell = widest_cell.max(gap);
+                        assert!(
+                            gap <= 1,
+                            "{name} ({x}, {y}) cell {s}: drawer {:?}, core {:?}",
+                            cells,
+                            entry.coverage
+                        );
+                    }
+                    let a8 = area_coverage(g.area.expect("the exact arm's area"));
+                    widest_area = widest_area.max(a8.abs_diff(area8));
+                    assert!(
+                        a8.abs_diff(area8) <= 1,
+                        "{name} ({x}, {y}): area drawer {a8}, core {area8}"
+                    );
+                    let mask = scanline::mask(&edges, &every, x, y);
+                    if mask == 0 && area8 > 0 {
+                        no_point += 1;
+                    }
+                    for s in 0..SAMPLES {
+                        if (g.mask ^ mask) & (1 << s) != 0 {
+                            assert!(
+                                on_an_edge(&edges, x, y, s, 1e-4),
+                                "{name} ({x}, {y}) point {s}: drawer mask {:016b}, core {mask:016b}",
+                                g.mask
+                            );
+                            masks_off_edge += 1;
+                        }
+                    }
+                }
+                // A pixel only one side holds: its coverage at most one level on the other.
+                (Some((entry, area8)), None) => {
+                    core_only += 1;
+                    assert!(
+                        area8 <= 1 && entry.coverage.iter().all(|&b| b <= 1),
+                        "{name} ({x}, {y}): the core covers it ({area8}, {:?}), the drawer not",
+                        entry.coverage
+                    );
+                }
+                (None, Some(g)) => {
+                    gpu_only += 1;
+                    let a8 = area_coverage(g.area.unwrap_or(0.0));
+                    assert!(
+                        a8 <= 1 && g.cells.is_some_and(|c| c.iter().all(|&b| b <= 1)),
+                        "{name} ({x}, {y}): the drawer covers it ({a8}, {:?}), the core not",
+                        g.cells
+                    );
+                }
+                (None, None) => {}
+            }
+        }
+        println!(
+            "{name}: {both} pixels both, {core_only} core only, {gpu_only} drawer only; widest cell \
+             {widest_cell}, widest area {widest_area}; {no_point} covered with no order point; \
+             {masks_off_edge} mask bits apart on an edge"
+        );
+        assert!(both > 20, "{name}: {both} pixels");
+        if name == "between-order-points" {
+            assert!(
+                no_point > 50,
+                "{name}: {no_point} pixels with no order point"
+            );
+        }
+    }
+}
+
+/// A rectangle filled black to white over `along` of a CE unit, in direction `dir`.
+fn steep(dir: [f64; 2], along: f64) -> Stream {
+    let (shape, mut r) = record(
+        1,
+        ring(&[
+            [-3.0, -2.5, 0.0],
+            [3.0, -2.5, 0.0],
+            [3.0, 2.5, 0.0],
+            [-3.0, 2.5, 0.0],
+        ]),
+        None,
+    );
+    r.paint.fill = Paint::Two([[0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]]);
+    let half = [dir[0] * along / 2.0, dir[1] * along / 2.0];
+    r.paint.gradient = Some([
+        [0.3 - half[0], 0.2 - half[1], 0.0],
+        [0.3 + half[0], 0.2 + half[1], 0.0],
+    ]);
+    stream_of(flat_view(W, H, CLEAR), shape, r)
+}
+
+#[test]
+fn a_steep_gradient_s_colour_lies_within_one_level_of_the_core_s() {
+    // Black to white over about three pixels, across and on a diagonal, and over a hundredth of
+    // one.
+    let d = std::f64::consts::FRAC_1_SQRT_2;
+    for (name, dir, along) in [
+        ("across", [1.0, 0.0], 0.18),
+        ("diagonal", [d, d], 0.18),
+        ("vertical", [0.0, 1.0], 0.18),
+        ("within a pixel", [d, -d], 0.0006),
+    ] {
+        let core = core_frame(&steep(dir, along), W, H).unwrap();
+        assert!(
+            core.data.layers.iter().any(|l| l.paint == 1),
+            "{name}: a gradient layer"
+        );
+        let drawn = drawer(W, H).draw_data(&core.data).unwrap();
+        let g = gap(&core, &drawn, W, 0);
+        let between = (0..(W * H) as usize)
+            .filter(|p| (16..240).contains(&core.rgba[4 * p]))
+            .count();
+        println!(
+            "steep gradient {name}: {between} pixels between its ends; widest {} past-one {} \
+             resolves-differ {}",
+            g.widest, g.past_one, g.resolve
+        );
+        assert_eq!(g.past_one, 0, "{name}: {g:?}");
+        if along > 0.01 {
+            assert!(between > 100, "{name}: {between} pixels between the ends");
+        }
+    }
 }

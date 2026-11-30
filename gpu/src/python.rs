@@ -47,6 +47,8 @@ fn open_error(py: Python<'_>, err: OpenError) -> PyErr {
         OpenError::NoGpu(err) => no_gpu(py, err),
         OpenError::InvalidSize(what) => PyValueError::new_err(what),
         OpenError::ForkedProcess(err) => forked_process(py, err),
+        // Only the drawer opens so, which the binding does not expose.
+        OpenError::Incapable(what) => PyRuntimeError::new_err(what),
     }
 }
 

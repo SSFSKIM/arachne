@@ -39,13 +39,12 @@ fn i32_at(i: u32) -> i32 {
     return bitcast<i32>(chunk[i]);
 }
 
-// `gradient::walker`: pixman's gradient walker under pad, at `pos` (16.16), premultiplied.
-// A gradient block: transform (9 floats, 16.16 scaled to 1), offset (2 ints), p1 and p2 - p1 (2
-// floats each, scaled to 1, the difference taken exactly before it is rounded), the stop count, then per stop its position (16.16) and its colour as
-// 16-bit shorts (r | g << 16, b | a << 16).
+// `gradient::walker`: pixman's gradient walker under pad, at `pos` (16.16), premultiplied. A
+// gradient block: the stop count, then per stop its position (16.16) and its colour as 16-bit
+// shorts (r | g << 16, b | a << 16).
 fn walker(g: u32, pos: i32) -> u32 {
-    let count = chunk[g + 15u];
-    let stops = g + 16u;
+    let count = chunk[g];
+    let stops = g + 1u;
     var n = 0u;
     for (var i = 0u; i < count; i++) {
         if (pos >= i32_at(stops + 3u * i)) {
@@ -96,43 +95,31 @@ fn walker(g: u32, pos: i32) -> u32 {
         u32(clamp(a + 0.5, 0.0, 255.0))));
 }
 
-// `gradient::Linear::parameter`: the parameter (16.16, truncated) at pixel (x, y) and its step per
-// pixel along a row, in reals rather than pixman's fixed point.
-fn gradient_parameter(g: u32, x: i32, y: i32) -> vec2<f32> {
-    let px = f32(x + i32_at(g + 9u)) + 0.5;
-    let py = f32(y + i32_at(g + 10u)) + 0.5;
-    let v0 = f32_at(g) * px + f32_at(g + 1u) * py + f32_at(g + 2u);
-    let v1 = f32_at(g + 3u) * px + f32_at(g + 4u) * py + f32_at(g + 5u);
-    let v2 = f32_at(g + 6u) * px + f32_at(g + 7u) * py + f32_at(g + 8u);
-    let p1 = vec2<f32>(f32_at(g + 11u), f32_at(g + 12u));
-    let d = vec2<f32>(f32_at(g + 13u), f32_at(g + 14u));
-    let l = d.x * d.x + d.y * d.y;
-    let along = d.x * (v0 - p1.x * v2) + d.y * (v1 - p1.y * v2);
-    let t = 65536.0 * along / (l * v2);
-    let inc = 65536.0 * (d.x * f32_at(g) + d.y * f32_at(g + 3u)) / (l * v2);
-    return vec2<f32>(trunc(t), inc);
-}
-
-// `path::Layer::colour` for a linear gradient: its colour fetched from its composite run's start.
-// Runs block: per row of the layer's box, its first run and count; then the runs' starts.
-fn gradient_colour(g: u32, runs: u32, rows: u32, row: u32, x: u32, y: u32) -> u32 {
+// `path::Layer::colour` for a linear gradient: pixman's parameter at its composite run's start,
+// stepped to the pixel (`gradient::Linear::at`). Each run's parameter is pixman's fixed-point fetch
+// with the core's own arithmetic, taken when the frame is packed (`upload::run_line`) at the run's
+// anchor, the pixel nearest the stops' middle; here only the step from the anchor is taken, in
+// 32 bits, clamped at 2^29 (past the stops either way). Runs block: per row of the layer's box, its
+// first run and count; then per run its start, its anchor, the parameter there and the step.
+fn gradient_colour(g: u32, runs: u32, rows: u32, row: u32, x: u32) -> u32 {
     let first = chunk[runs + 2u * row];
     let count = chunk[runs + 2u * row + 1u];
-    let starts = runs + 2u * rows + first;
+    // A row with no run is one the core covers nowhere: no colour of its own to read.
+    if (count == 0u) {
+        return 0u;
+    }
+    let at = runs + 2u * rows + 4u * first;
     var i = 0u;
     for (; i < count; i++) {
-        if (chunk[starts + i] > x) {
+        if (chunk[at + 4u * i] > x) {
             break;
         }
     }
-    var start = x;
-    if (i > 0u) {
-        start = chunk[starts + i - 1u];
-    }
-    let p = gradient_parameter(g, i32(start), i32(y));
-    let step = trunc(p.y * f32(x - start));
-    let pos = clamp(p.x + step, -1073741824.0, 1073741824.0);
-    return walker(g, i32(pos));
+    // Before the row's first run (a pixel the core covers by none) the first run's line is read.
+    let run = at + 4u * max(i, 1u) - 4u;
+    let j = f32(i32(x) - i32(chunk[run + 1u]));
+    let step = i32(trunc(clamp(f32_at(run + 3u) * j, -536870912.0, 536870912.0)));
+    return walker(g, i32_at(run + 2u) + step);
 }
 
 // `shade::FaceShares::at` and `path::Lit::colour` at a pixel's centre, `at` in the layer's

@@ -34,6 +34,7 @@ struct Params {
 @group(0) @binding(2) var<storage, read> inst: array<u32>;
 // Per tile its batch, or SPLIT and where its pixels' batches start; then the recount table.
 @group(0) @binding(3) var<storage, read> member: array<u32>;
+// The counting passes' counters (`count`).
 @group(0) @binding(4) var<storage, read_write> counters: array<atomic<u32>>;
 // Per pixel, its list's head (record + 1, 0 for none) and its count.
 @group(0) @binding(5) var<storage, read_write> pix: array<atomic<u32>>;
@@ -57,6 +58,7 @@ const FULL: u32 = 0x20000u;
 const LAYER_WORDS: u32 = 12u;
 const BLOCK_WORDS: u32 = 8u;
 const ERROR_EDGES: u32 = 2u;
+const ERROR_BANDS: u32 = 3u;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -110,6 +112,14 @@ fn report(code: u32, x: u32, y: u32, count: u32, item: u32) {
     }
 }
 
+// Counter `i` of a counting pass, 64 bits in two words, low first: the one add that wraps the low
+// word carries into the high, so no number of fragments reads as an empty tile or pixel.
+fn count(i: u32) {
+    if (atomicAdd(&counters[2u * i], 1u) == 0xffffffffu) {
+        atomicAdd(&counters[2u * i + 1u], 1u);
+    }
+}
+
 // Counts or publishes one fragment. A list's place is taken with one atomic add and nothing is
 // published unless it lies inside the pool: the bound is tested before the record is written and
 // before the pixel's head is exchanged, and a pass that met it marks its batch, which is thrown
@@ -117,12 +127,12 @@ fn report(code: u32, x: u32, y: u32, count: u32, item: u32) {
 fn emit(kind: u32, row: u32, x: u32, y: u32, sub: u32, colour: u32, flags: u32, covered: Covered) {
     let t = (y / 64u) * P.tiles_x + x / 64u;
     if (P.mode == MODE_COUNT_TILES) {
-        atomicAdd(&counters[t], 1u);
+        count(t);
         return;
     }
     if (P.mode == MODE_COUNT_PIXELS) {
         let r = member[P.recount + t];
-        atomicAdd(&counters[P.tiles + (r - 1u) * 4096u + (y % 64u) * 64u + x % 64u], 1u);
+        count(P.tiles + (r - 1u) * 4096u + (y % 64u) * 64u + x % 64u);
         return;
     }
     let index = atomicAdd(&control[0], 1u);
@@ -234,7 +244,7 @@ fn layer_colour(h: u32, x: u32, y: u32) -> u32 {
     let kind = chunk[h + 2u] & 255u;
     let b = box_of(h);
     if (kind == 1u) {
-        return gradient_colour(chunk[h + 4u], chunk[h + 5u], b.w - b.y, y - b.y, x, y);
+        return gradient_colour(chunk[h + 4u], chunk[h + 5u], b.w - b.y, y - b.y, x);
     }
     if (kind == 2u) {
         return lit_colour(chunk[h + 4u], vec2<f32>(f32(x - b.x) + 0.5, f32(y - b.y) + 0.5));
@@ -257,6 +267,10 @@ fn fs_layer(in: LayerOut) -> @location(0) vec4<u32> {
         covered = cover(h, at.y, origin);
         if (covered.over != 0u) {
             report(ERROR_EDGES, at.x, at.y, covered.over, P.chunk_base + in.local);
+            discard;
+        }
+        if (covered.bands != 0u) {
+            report(ERROR_BANDS, at.x, at.y, covered.bands, P.chunk_base + in.local);
             discard;
         }
         if (covered.area <= 0.0) {

@@ -172,12 +172,26 @@ fn overdraw_in_one_tile_splits_it_to_pixels_and_a_pixel_past_the_pool_or_the_loo
         "{why}"
     );
 
-    // Thousands in one pixel: past the resolve's loop bound.
-    let deep = 2000;
-    let stream = stacked(deep);
-    let core = core_frame(&stream, 160, 90).unwrap();
-    let d = drawer(160, 90);
-    let why = refusal(d.draw_data(&core.data));
+    // At the resolve's loop bound, drawn as the core draws it; one past it, refused with its count.
+    let at = core_frame(&stacked(LOOP_BOUND), 160, 90).unwrap();
+    let drawn = drawer(160, 90).draw_data(&at.data).unwrap();
+    assert_eq!(drawn.stats.deepest, LOOP_BOUND);
+    let g = gap(&at, &drawn, 160, UNDECIDED);
+    assert_eq!(g.past_one, 0, "{g:?}");
+    let past = stacked(LOOP_BOUND + 1).prepared(160, 90).unwrap().export();
+    let why = refusal(drawer(160, 90).draw_data(&past));
+    assert!(
+        why.contains(&format!(
+            "holds {} fragments, past the {LOOP_BOUND} one pixel's resolve holds",
+            LOOP_BOUND + 1
+        )),
+        "{why}"
+    );
+
+    // Thousands in one pixel: past the bound (only the refusal is asserted, so the core does not
+    // draw it).
+    let deep = stacked(2000).prepared(160, 90).unwrap().export();
+    let why = refusal(drawer(160, 90).draw_data(&deep));
     // The pixel named is any of the stack's, whose count lies past the bound.
     assert!(
         why.contains("pixel (")

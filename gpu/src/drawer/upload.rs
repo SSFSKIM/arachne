@@ -3,7 +3,7 @@
 //! one storage binding (the shaders' row layouts are documented beside them: `mesh.wgsl`,
 //! `lists.wgsl`, `coverage.wgsl`, `paint.wgsl`), and one table the resolve reads per item.
 
-use arachne_core::prepared::{BlockRow, LayerRow, PreparedData, TriangleRow};
+use arachne_core::prepared::{BlockRow, GradientRow, LayerRow, PreparedData, TriangleRow};
 
 pub(crate) const TRI_WORDS: usize = 28;
 pub(crate) const LAYER_WORDS: usize = 12;
@@ -13,8 +13,9 @@ pub(crate) const BLOCK_WORDS: usize = 8;
 /// step that replaces this one.
 pub(crate) const RES_WORDS: usize = 12;
 const EDGE_WORDS: usize = 5;
-const GRADIENT_HEAD: usize = 16;
 const LIT_WORDS: usize = 30;
+/// Per composite run of a gradient's layer: its start, its anchor, the parameter there, the step.
+const RUN_WORDS: usize = 4;
 
 /// The producers, in the order of the core's input sequence within a pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,10 +139,9 @@ fn layer_data_words(data: &PreparedData, l: &LayerRow) -> usize {
                     (b - a) as usize
                 })
                 .sum::<usize>();
-            GRADIENT_HEAD
-                + 3 * (g.stops[1] - g.stops[0]) as usize
+            1 + 3 * (g.stops[1] - g.stops[0]) as usize
                 + 2 * (l.bbox[3] - l.bbox[1]) as usize
-                + runs
+                + RUN_WORDS * runs
         }
         2 => LIT_WORDS,
         _ => 0,
@@ -159,7 +159,7 @@ fn band_list(data: &PreparedData, l: &LayerRow) -> Option<(u32, u32)> {
 
 /// A layer's header at `h` and its data appended to `out` (`lists.wgsl`, `coverage.wgsl`,
 /// `paint.wgsl`). Positions are moved to its box's corner before they are rounded to 32 bits.
-fn layer(data: &PreparedData, l: &LayerRow, out: &mut Vec<u32>, h: usize) {
+fn layer(data: &PreparedData, l: &LayerRow, out: &mut Vec<u32>, h: usize) -> Result<(), String> {
     let (ox, oy) = (f64::from(l.bbox[0]), f64::from(l.bbox[1]));
     let mut head = [0u32; LAYER_WORDS];
     let [c0, c1] = corner(l.bbox);
@@ -194,18 +194,9 @@ fn layer(data: &PreparedData, l: &LayerRow, out: &mut Vec<u32>, h: usize) {
         1 => {
             let g = &data.gradients[l.paint_index as usize];
             head[4] = out.len() as u32;
-            let s = 1.0 / 65536.0;
-            for row in &g.transform {
-                out.extend(row.map(|v| f(v as f64 * s)));
-            }
-            out.extend([g.offset[0] as i32 as u32, g.offset[1] as i32 as u32]);
-            out.extend([f(g.p1[0] as f64 * s), f(g.p1[1] as f64 * s)]);
-            out.extend([
-                f((g.p2[0] - g.p1[0]) as f64 * s),
-                f((g.p2[1] - g.p1[1]) as f64 * s),
-            ]);
             out.push(g.stops[1] - g.stops[0]);
-            for stop in &data.gradient_stops[g.stops[0] as usize..g.stops[1] as usize] {
+            let stops = &data.gradient_stops[g.stops[0] as usize..g.stops[1] as usize];
+            for stop in stops {
                 let c = stop.colour.map(u32::from);
                 out.extend([
                     stop.position as i32 as u32,
@@ -220,12 +211,37 @@ fn layer(data: &PreparedData, l: &LayerRow, out: &mut Vec<u32>, h: usize) {
                 out.extend([first, r[1] - r[0]]);
                 first += r[1] - r[0];
             }
-            for r in rows {
-                out.extend(
-                    data.runs[r[0] as usize..r[1] as usize]
-                        .iter()
-                        .map(|run| run[0]),
-                );
+            let span = [
+                stops.first().map_or(0, |s| s.position),
+                stops.last().map_or(0, |s| s.position),
+            ];
+            for (k, r) in rows.iter().enumerate() {
+                let y = i64::from(l.bbox[1]) + k as i64;
+                let runs = &data.runs[r[0] as usize..r[1] as usize];
+                for (i, run) in runs.iter().enumerate() {
+                    let start = i64::from(run[0]);
+                    // The pixels whose colour is read from this run's line: from its start to the
+                    // next run's, the first run's line also before it (`paint.wgsl`).
+                    let lo = if i == 0 {
+                        i64::from(l.bbox[0]).min(start)
+                    } else {
+                        start
+                    };
+                    let hi = runs
+                        .get(i + 1)
+                        .map_or(i64::from(l.bbox[2]), |n| i64::from(n[0]))
+                        .max(start + 1)
+                        - 1;
+                    let (t, inc) = gradient_parameter(g, start, y);
+                    let [j0, t0, step] = run_line(t, inc, lo - start, hi - start, span)
+                        .ok_or_else(|| {
+                            format!(
+                                "a path layer's gradient on row {y} from x {start} crosses its \
+                                 stops in less than 1/4096 of a pixel"
+                            )
+                        })?;
+                    out.extend([run[0], (start + i64::from(j0 as i32)) as u32, t0, step]);
+                }
             }
         }
         2 => {
@@ -254,6 +270,88 @@ fn layer(data: &PreparedData, l: &LayerRow, out: &mut Vec<u32>, h: usize) {
         _ => {}
     }
     out[h..h + LAYER_WORDS].copy_from_slice(&head);
+    Ok(())
+}
+
+/// `gradient::Linear::parameter`, as the core computes it: pixman's 16.16 parameter at pixel
+/// `(x, y)` (truncated) and its step per pixel along the row, from the prepared row's own
+/// fixed-point numbers, in the core's order of operations.
+pub(crate) fn gradient_parameter(g: &GradientRow, x: i64, y: i64) -> (i64, f64) {
+    let t = &g.transform;
+    let v = point_3d(
+        t,
+        [
+            ((x + g.offset[0]) << 16) + 0x8000,
+            ((y + g.offset[1]) << 16) + 0x8000,
+            1 << 16,
+        ],
+    );
+    let wide = |v: i64| v as i128;
+    let (dx, dy) = (wide(g.p2[0]) - wide(g.p1[0]), wide(g.p2[1]) - wide(g.p1[1]));
+    let l = dx * dx + dy * dy;
+    let invden = 65536.0 * 65536.0 / (l as f64 * v[2] as f64);
+    let v2 = v[2] as f64 * (1.0 / 65536.0);
+    let along = (dx * wide(v[0]) + dy * wide(v[1])) as f64
+        - (dx * wide(g.p1[0]) + dy * wide(g.p1[1])) as f64 * v2;
+    let inc = (dx * wide(t[0][0]) + dy * wide(t[1][0])) as f64 * invden;
+    ((along * invden) as i64, inc)
+}
+
+/// `pixman_transform_point_31_16_3d`, as `gradient::point_3d`.
+fn point_3d(t: &[[i64; 3]; 3], v: [i64; 3]) -> [i64; 3] {
+    std::array::from_fn(|i| {
+        let hi: i64 = (0..3).map(|j| t[i][j] * (v[j] >> 16)).sum();
+        let lo: i64 = (0..3).map(|j| t[i][j] * (v[j] & 0xFFFF)).sum();
+        hi + ((lo + 0x8000) >> 16)
+    })
+}
+
+/// The most a run's step from its anchor is taken as, in the shader's 32 bits (`paint.wgsl`).
+const STEP_CLAMP: f64 = (1u64 << 29) as f64;
+/// The steepest gradient a run's line is packed for: its stops crossed in 1/4096 of a pixel.
+const STEEPEST: f64 = (1u64 << 28) as f64;
+
+/// The core's parameter along a run (`gradient::Linear::at`): `t + trunc(inc * j)` at `j`
+/// pixels from its start.
+fn position(t: i64, inc: f64, j: i64) -> i64 {
+    t + (inc * j as f64) as i64
+}
+
+/// A run's line as the shader reads it in 32 bits, for its pixels `j_lo ..= j_hi` from its start,
+/// given the core's parameter `t` there and its step `inc`, against the stops' first and last
+/// positions `span`: the anchor `j0` (from the start), the core's parameter there, and the step.
+/// The shader takes `t0 + trunc(clamp(inc * (j - j0), ±2^29))`:
+/// - A run whose every position lies past one end of the stops paints that end's colour
+///   wherever it lies, and is held at a position past it with no step.
+/// - Otherwise its anchor is the pixel nearest the stops' middle, so `|t0| <= 65536 + |inc|`,
+///   below 2^28 + 2^16 for a step below [`STEEPEST`]; a step clamped at 2^29 then leaves the
+///   position past the same end of the stops as the core's, and an unclamped one differs from the
+///   core's by its 32-bit product's rounding and the truncation taken from the anchor rather than
+///   the start: under one 65536th of the gradient for every position inside the stops, a
+///   256th of a level.
+///
+/// `None` for a step of [`STEEPEST`] or more whose run reaches the stops.
+pub(crate) fn run_line(t: i64, inc: f64, j_lo: i64, j_hi: i64, span: [i64; 2]) -> Option<[u32; 3]> {
+    let ends = [position(t, inc, j_lo), position(t, inc, j_hi)];
+    let (least, most) = (ends[0].min(ends[1]), ends[0].max(ends[1]));
+    if least >= span[1] {
+        return Some([0, span[1] as i32 as u32, 0]);
+    }
+    if most < span[0] {
+        return Some([0, (span[0] - 1) as i32 as u32, 0]);
+    }
+    if inc.abs() >= STEEPEST {
+        return None;
+    }
+    let mid = (span[0] + span[1]) as f64 / 2.0;
+    let j0 = if inc == 0.0 {
+        0
+    } else {
+        (((mid - t as f64) / inc).round() as i64).clamp(j_lo, j_hi)
+    };
+    let t0 = position(t, inc, j0);
+    debug_assert!(t0.unsigned_abs() < (1 << 28) + (1 << 17), "{t0}");
+    Some([j0 as i32 as u32, t0 as i32 as u32, (inc as f32).to_bits()])
 }
 
 fn resolve_row(
@@ -348,7 +446,7 @@ pub(crate) fn pack(
         let mut out = vec![0; rows * LAYER_WORDS];
         out.reserve(words - out.len());
         for k in 0..rows {
-            layer(data, &data.layers[first + k], &mut out, k * LAYER_WORDS);
+            layer(data, &data.layers[first + k], &mut out, k * LAYER_WORDS)?;
         }
         chunks.push(Chunk {
             kind: Kind::Layers,
@@ -418,6 +516,48 @@ pub(crate) fn pack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shader's reading of a run's line (`paint.wgsl`'s `gradient_colour`), in its 32 bits.
+    fn shader(line: [u32; 3], j: i64) -> i64 {
+        let step = (f32::from_bits(line[2]) * (j - line[0] as i32 as i64) as f32)
+            .clamp(-STEP_CLAMP as f32, STEP_CLAMP as f32)
+            .trunc() as i32;
+        i64::from((line[1] as i32).wrapping_add(step))
+    }
+
+    /// Which side of the stops, or where inside them, a position lies (what the walker reads).
+    fn read(pos: i64, span: [i64; 2]) -> i64 {
+        pos.clamp(span[0] - 1, span[1])
+    }
+
+    #[test]
+    fn a_run_s_line_reads_the_core_s_position_inside_the_stops_and_its_side_outside_them() {
+        let span = [0, 65536];
+        // Gentle, steep, steeper than the 32-bit step can carry from the run's start, a run far
+        // past either end, and the core's 65,537-unit step at a run's start.
+        for (t, inc) in [
+            (-5_000, 700.0),
+            (-900_000, 26_000.5),
+            (-3_000_000_000, 7_000_000.25),
+            (5_000_000_000, -1.0),
+            (-5_000_000_000, 3.0),
+            (32_769, 65_537.0 / 2.0),
+            (40_000, -12_345.678),
+        ] {
+            let line = run_line(t, inc, -3, 900, span).unwrap();
+            for j in -3..=900 {
+                let core = position(t, inc, j);
+                let gpu = shader(line, j);
+                let (c, g) = (read(core, span), read(gpu, span));
+                assert!(
+                    (c - g).abs() <= 1,
+                    "t {t} inc {inc} j {j}: core {core} ({c}), shader {gpu} ({g})"
+                );
+            }
+        }
+        // Stops crossed within 1/4096 of a pixel: refused.
+        assert_eq!(run_line(-1 << 40, (1u64 << 30) as f64, 0, 2000, span), None);
+    }
 
     /// The row's edge function at sub-sample point `(px, py)` (1/256 pixel, relative to the box's
     /// corner) as the shader's narrow arm evaluates it, in 32 bits, and as its wide arm does.
