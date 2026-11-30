@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The prepared frame's layout and meaning: any change of either raises it.
-pub const PREPARED_VERSION: u32 = 1;
+pub const PREPARED_VERSION: u32 = 2;
 
 /// A frame prepared and not rasterized ([`Stream::prepared`]).
 pub struct Prepared {
@@ -198,16 +198,14 @@ impl Prepared {
 /// **Order.** `triangles`, `layers` and `blocks` are in the order the core's producers hold them,
 /// and each tile's bin lists its rows by ascending index, the order the rasterizer visits them.
 /// A row's index is its identity: `(order, sub)` is neither a unique key nor a total order (a
-/// triangle clipped to the guard band is fanned into several consecutive rows that share it). At
-/// a pixel the core's resolve receives the fragments in one sequence: the opaque pass's (the rows
-/// marked `opaque`, the blocks whose alpha is 255), the triangles by ascending row, then the
-/// layers, then the blocks; then the transparent pass's, in the same producer and row order. Its
-/// rank (`order::rank`, and per sub-sample `order::rank_sample`) puts in front what depth puts in
-/// front and, where depth does not decide, the later painted (`order::painted`: the greater
-/// `(order, sub)`); between two fragments of equal `(order, sub)` that depth does not order, the
-/// earlier in that sequence is in front. So a drawer reproduces that tie from the pass, the
-/// producer and the row index, never from the order its own fragments arrive in. Rows of one
-/// mesh's `surface` meeting at a pixel composite there as one unit (`composite.rs`, **units**).
+/// triangle clipped to the guard band is fanned into several consecutive rows that share it).
+/// What a drawer must reproduce is the core's input sequence at each pixel, which this order
+/// gives: the opaque pass, then the transparent pass (`tiles::passes_placed`); within each, the
+/// meshes, then the paths, then the blocks; within each producer, ascending row. The core runs
+/// that sequence through its passes (`composite::OpaquePass::add`, `TransparentPass::add`,
+/// `TransparentPass::resolve` and `resolve_pixel_traced`) and its rank (`order::rank`,
+/// `order::rank_sample`); a drawer runs the same on the same sequence, with no rule of its own
+/// for fragments of equal `(order, sub)`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PreparedData {
     pub version: u32,

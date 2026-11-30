@@ -93,7 +93,7 @@ def same(a, b) -> bool:
 def test_the_prepared_frame_is_the_frame_drawn_under_the_overlay():
     for name, width, height, stream in states():
         p = stream.prepared(width, height)
-        assert p["version"] == 1, name
+        assert p["version"] == 2, name
         assert p["size"] == (width, height), name
         assert p["needs"] == [], name
         assert p["background"].shape == (height, width, 4), name
