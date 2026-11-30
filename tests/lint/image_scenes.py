@@ -1,6 +1,8 @@
 """Scenes for the image section of the lint: a framed image, held to the
 layout checks as an opaque panel with its caption and credit as texts, and
-its credit held on screen; and a retrieved image shown outside a frame.
+its credit held on screen; a retrieved image shown outside a frame; and
+text over a picture, which must read against it, and a bare image, asked
+only when painted over a text.
 
 ``Framed`` is the test's own framed image: a group that declares itself one
 by the attribute contract the lint reads (``framed_image``, ``image``,
@@ -19,22 +21,26 @@ import os
 import numpy as np
 
 from arachne import (
+    BLACK,
     DOWN,
     LEFT,
     ORIGIN,
     PI,
     RIGHT,
     UP,
+    WHITE,
     FadeIn,
     FadeOut,
     Group,
     ImageMobject,
     MovingCameraScene,
+    Rectangle,
     RoundedRectangle,
     Scene,
     Square,
     Text,
     ThreeDScene,
+    VGroup,
     ZoomedScene,
 )
 from arachne.lint.bridge import arm, sweep
@@ -655,4 +661,312 @@ class FadedOutWholeIsSilent(Scene):
         self.wait(2.0)
         self.play(FadeOut(f), run_time=1.0)
         self.wait(1.5)
+        sweep()
+
+
+# -- text over a picture: image.legibility -------------------------------------------
+
+
+def field(value: int, width: int = 160, height: int = 90) -> np.ndarray:
+    """A flat grey field of ``value`` (0 black, 255 white)."""
+    return np.full((height, width, 3), value, dtype=np.uint8)
+
+
+def halves(width: int = 160, height: int = 90) -> np.ndarray:
+    """White on the left half, black on the right."""
+    pixels = np.zeros((height, width, 3), dtype=np.uint8)
+    pixels[:, : width // 2] = 255
+    return pixels
+
+
+def picture(pixels: np.ndarray, height: float = 4.0) -> ImageMobject:
+    image = ImageMobject(pixels)
+    image.height = height
+    return image
+
+
+def words(said: str = "Read me", size: int = 48, colour=WHITE) -> Text:
+    return Text(said, font_size=size).set_color(colour)
+
+
+class _Over(Scene):
+    """``said`` in ``colour`` over a picture of ``pixels``."""
+
+    pixels = field(255)
+    colour = WHITE
+    said = "Read me"
+    size = 48
+
+    def construct(self):
+        self.add(picture(self.pixels), words(self.said, self.size, self.colour))
+        self.wait(0.25)
+        sweep()
+
+
+class WhiteOnWhite(_Over):
+    pass
+
+
+class WhiteOnBlack(_Over):
+    pixels = field(0)
+
+
+class WhiteOnLightGrey(_Over):
+    """White on grey 170: about 2.3:1."""
+
+    pixels = field(170)
+
+
+class WhiteOnMidGrey(_Over):
+    """White on grey 120: about 4.4:1."""
+
+    pixels = field(120)
+
+
+class BlackOnWhite(_Over):
+    colour = BLACK
+
+
+class TinyWhiteOnWhite(_Over):
+    """Every glyph under 8 px tall at 1080 rows."""
+
+    size = 6
+    said = "tiny"
+
+
+class AcrossTheHalves(Scene):
+    """A word over the white half and a word over the black half: the first
+    fails, by its own glyphs.
+    """
+
+    def construct(self):
+        image = picture(halves())
+        on_white = words("Left").move_to(image.get_center() + LEFT * 1.8)
+        on_black = words("Right").move_to(image.get_center() + RIGHT * 1.8)
+        self.add(image, on_white, on_black)
+        self.wait(0.25)
+        sweep()
+
+
+class TurnedAndStretched(Scene):
+    """The halves turned half a turn and stretched: white now on the right,
+    where the word sits.
+    """
+
+    def construct(self):
+        image = picture(halves(), height=3.0).rotate(PI).stretch(1.5, 0)
+        self.add(image, words("Right").move_to(image.get_center() + RIGHT * 2.2))
+        self.wait(0.25)
+        sweep()
+
+
+class TurnedAndStretchedClear(Scene):
+    def construct(self):
+        image = picture(halves(), height=3.0).rotate(PI).stretch(1.5, 0)
+        self.add(image, words("Left").move_to(image.get_center() + LEFT * 2.2))
+        self.wait(0.25)
+        sweep()
+
+
+class BackedByItsRectangle(Scene):
+    def construct(self):
+        label = words()
+        label.add_background_rectangle(color=BLACK, opacity=0.75)
+        self.add(picture(field(255)), label)
+        self.wait(0.25)
+        sweep()
+
+
+class BackedByAPanelBetween(Scene):
+    def construct(self):
+        image = picture(field(255))
+        label = words()
+        panel = Rectangle(width=4, height=1.2).set_fill(BLACK, 0.75).set_stroke(width=0)
+        # A card: the label on its own dark panel, one group.
+        self.add(image, VGroup(panel, label))
+        self.wait(0.25)
+        sweep()
+
+
+class APanelBeside(Scene):
+    """A dark panel drawn between the picture and the text, but away from
+    the text: it backs nothing.
+    """
+
+    def construct(self):
+        image = picture(field(255))
+        panel = Rectangle(width=2, height=1).set_fill(BLACK, 1.0).set_stroke(width=0)
+        self.add(image, panel.shift(DOWN * 1.5), words())
+        self.wait(0.25)
+        sweep()
+
+
+class Haloed(Scene):
+    def construct(self):
+        label = words().set_stroke(BLACK, width=8, background=True)
+        self.add(picture(field(255)), label)
+        self.wait(0.25)
+        sweep()
+
+
+class BlackOnFadedWhite(Scene):
+    """A white picture at 0.3 over the black background: black text on it
+    reads at about 2.5:1.
+    """
+
+    def construct(self):
+        self.add(picture(field(255)).set_opacity(0.3), words(colour=BLACK))
+        self.wait(0.25)
+        sweep()
+
+
+class WhiteOnAFramedPicture(Scene):
+    def construct(self):
+        f = Framed(pixels=field(255, 300, 200), height=3.0)
+        self.add(f, words().move_to(f.image))
+        self.wait(0.25)
+        sweep()
+
+
+class ExemptedWhiteOnWhite(Scene):
+    def construct(self):
+        label = words()
+        self.add(picture(field(255)), label)
+        self.wait(0.25)
+        sweep(exempt=[label])
+
+
+class WhiteOnWhiteIn3D(ThreeDScene):
+    """A loose picture and text the camera projects: neither is asked."""
+
+    def construct(self):
+        self.add(picture(field(255)), words())
+        self.wait(0.25)
+        sweep()
+
+
+class WhiteOnWhiteFixedIn3D(ThreeDScene):
+    def construct(self):
+        self.add_fixed_in_frame_mobjects(picture(field(255)), words())
+        self.wait(0.25)
+        sweep()
+
+
+class OverAZoomedDisplay(ZoomedScene):
+    """A white field zoomed into a display, a white word over the display:
+    the display is the scene seen again, not a picture, and is not asked.
+    """
+
+    def construct(self):
+        self.add(picture(field(255), height=8.0).shift(LEFT * 9))
+        self.zoomed_camera.frame.move_to(LEFT * 9)
+        self.activate_zooming(animate=False)
+        display = self.zoomed_display
+        self.add(words("zoomed", 36).move_to(display))
+        self.wait(0.25)
+        sweep()
+
+
+# -- a bare image in the sweep -------------------------------------------------------
+
+
+class BareImageOverText(Scene):
+    def construct(self):
+        self.add(words("underneath", 36), picture(field(120), height=3.0))
+        self.wait(0.25)
+        sweep()
+
+
+class BareImageTouchingASquare(Scene):
+    def construct(self):
+        image = picture(field(120), height=2.0)
+        square = Square(1.0).set_fill(WHITE, 1.0).next_to(image, RIGHT, buff=0)
+        self.add(image, square)
+        self.wait(0.25)
+        sweep()
+
+
+class BareImageOffTheEdge(Scene):
+    def construct(self):
+        self.add(picture(field(120), height=3.0).shift(UP * 3.5))
+        self.wait(0.25)
+        sweep()
+
+
+class TextBesideABareImage(Scene):
+    def construct(self):
+        image = picture(field(120), height=2.0)
+        self.add(image, words("beside", 30).next_to(image, RIGHT, buff=0.02))
+        self.wait(0.25)
+        sweep()
+
+
+class BareImageGroupedWithItsLabel(Scene):
+    """The label over its own picture, one group: it is still read."""
+
+    def construct(self):
+        image = picture(field(255))
+        self.add(Group(image, words()))
+        self.wait(0.25)
+        sweep()
+
+
+# -- the hold watch -----------------------------------------------------------------
+
+
+class HoldWhiteOverWhite(Scene):
+    def construct(self):
+        arm()
+        image = picture(field(255))
+        label = words().shift(DOWN * 3.2)
+        self.add(image, label)
+        self.wait(0.5)
+        self.play(label.animate.shift(UP * 3.2), run_time=0.5)
+        self.wait(1.5)
+        self.play(label.animate.shift(DOWN * 3.2), run_time=0.5)
+        self.wait(0.5)
+        sweep()
+
+
+class HoldWhitePassingOverWhite(Scene):
+    """The label crosses the picture without stopping: under the hold."""
+
+    def construct(self):
+        arm()
+        image = picture(field(255), height=2.0)
+        label = words().shift(LEFT * 6)
+        self.add(image, label)
+        self.play(label.animate.shift(RIGHT * 12), run_time=1.0)
+        self.wait(0.5)
+        sweep()
+
+
+class HoldBareImageSlidesHalfOff(Scene):
+    """A bare image wholly in the frame slides half off it and stays: a
+    shape that left, were it one.
+    """
+
+    def construct(self):
+        arm()
+        image = picture(field(120), height=2.0)
+        self.add(image)
+        self.wait(0.5)
+        self.play(image.animate.shift(RIGHT * 6.5), run_time=0.5)
+        self.wait(2.0)
+        sweep()
+
+
+class HoldLabelBesideABareImageThatLeaves(Scene):
+    """A short label beside a bare image, which moves away without it: a
+    label left behind, were the image a shape.
+    """
+
+    def construct(self):
+        arm()
+        image = picture(field(120), height=2.0)
+        label = words("Fig", 30).next_to(image, RIGHT, buff=0.1)
+        self.add(image, label)
+        self.wait(0.5)
+        self.play(image.animate.shift(LEFT * 4), run_time=0.5)
+        self.wait(2.0)
         sweep()
