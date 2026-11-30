@@ -189,7 +189,9 @@ fn near_parallel_records(low: u32, high: u32) -> bool {
         off_axis = d_add(d_div(D_40U, s), D_16U);
     }
     let axis = array<vec2<u32>, 3>(d_div(c[0], s), d_div(c[1], s), d_div(c[2], s));
-    let ta = np_turn(low, axis, s, off_axis);
-    let tb = np_turn(high, axis, s, off_axis);
-    return d_le(high_dihedral, d_mul(d_add(ta, tb), D_ONE_M2U));
+    var turns: array<vec2<u32>, 2>;
+    for (var t = 0u; t < 2u; t++) {
+        turns[t] = np_turn(select(low, high, t == 1u), axis, s, off_axis);
+    }
+    return d_le(high_dihedral, d_mul(d_add(turns[0], turns[1]), D_ONE_M2U));
 }

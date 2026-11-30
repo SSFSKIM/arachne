@@ -538,19 +538,21 @@ fn d64_atan(x0: vec2<u32>) -> vec2<u32> {
 }
 
 // Rust libm 0.2.16 atan2(y, x), bit for bit.
+// One call of d64_atan serves both of its uses (x == 1, and |y / x|): the shader compiler copies a
+// function's arithmetic into each place it is called.
 fn d_atan2(y: vec2<u32>, x: vec2<u32>) -> vec2<u32> {
     if (d_is_nan(x) || d_is_nan(y)) { return d_add(x, y); }
-    if (((x.y - 0x3FF00000u) | x.x) == 0u) { return d64_atan(y); }
+    let unit = ((x.y - 0x3FF00000u) | x.x) == 0u;
     let m = ((y.y >> 31u) & 1u) | ((x.y >> 30u) & 2u);
     let ix = x.y & 0x7FFFFFFFu;
     let iy = y.y & 0x7FFFFFFFu;
     let neg = (m & 1u) != 0u;
-    if ((iy | y.x) == 0u) {
+    if (!unit && (iy | y.x) == 0u) {
         if (m <= 1u) { return y; }
         return select(D64_PI, D64_NEG_PI, m == 3u);
     }
-    if ((ix | x.x) == 0u) { return select(D64_PI_2, D64_NEG_PI_2, neg); }
-    if (ix == 0x7FF00000u) {
+    if (!unit && (ix | x.x) == 0u) { return select(D64_PI_2, D64_NEG_PI_2, neg); }
+    if (!unit && ix == 0x7FF00000u) {
         if (iy == 0x7FF00000u) {
             if (m == 0u) { return D64_PI_4; }
             if (m == 1u) { return D64_NEG_PI_4; }
@@ -560,12 +562,12 @@ fn d_atan2(y: vec2<u32>, x: vec2<u32>) -> vec2<u32> {
         if (m <= 1u) { return vec2<u32>(0u, select(0u, D64_SIGN, neg)); }
         return select(D64_PI, D64_NEG_PI, m == 3u);
     }
-    if ((ix + (64u << 20u)) < iy || iy == 0x7FF00000u) { return select(D64_PI_2, D64_NEG_PI_2, neg); }
+    if (!unit && ((ix + (64u << 20u)) < iy || iy == 0x7FF00000u)) { return select(D64_PI_2, D64_NEG_PI_2, neg); }
     var z = vec2<u32>(0u, 0u);
-    if (!((m & 2u) != 0u && (iy + (64u << 20u)) < ix)) {
-        z = d64_atan(d_abs(d_div(y, x)));
+    if (unit || !((m & 2u) != 0u && (iy + (64u << 20u)) < ix)) {
+        z = d64_atan(select(d_abs(d_div(y, x)), y, unit));
     }
-    if (m == 0u) { return z; }
+    if (unit || m == 0u) { return z; }
     if (m == 1u) { return d_neg(z); }
     if (m == 2u) { return d_sub(D64_PI, d_sub(z, D64_PI_LO)); }
     return d_sub(d_sub(z, D64_PI_LO), D64_PI);

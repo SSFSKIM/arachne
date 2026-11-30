@@ -83,7 +83,12 @@ const FRAGMENT_BYTES: u32 = 55u;
 const N: u32 = ((PRIVATE_BUDGET - FIXED_BYTES) / FRAGMENT_BYTES) / 4u * 4u;
 const ROW_WORDS: u32 = (N + 31u) / 32u;
 const PAIR_STRIDE: u32 = 2u * ROW_WORDS;
-const SCRATCH_WORDS: u32 = 3u * ROW_WORDS;
+// Past the two tables and the leaves' `before` row: a word for each fragment `b` of the pixel,
+// what the order read of the record's fragment against `b` at each order point both cover (bit
+// `k`: one depth; bit `16 + k`: the lesser by `total_cmp`), and its 16 depths (64-bit).
+const REL_AT: u32 = 3u * ROW_WORDS;
+const DEPTH_AT: u32 = REL_AT + N;
+const SCRATCH_WORDS: u32 = DEPTH_AT + 32u;
 const ROWS_WORDS: u32 = 16u;
 const LEAF_WORDS: u32 = 4u;
 // A traced pixel: its count, resolve, flat, a word spare; per fragment its order, sub, colour and
@@ -375,10 +380,17 @@ fn base_depth(i: u32, k: u32) -> vec2<u32> {
 // Its depth at `k` as the order reads it against a fragment it shares no plane with: its own,
 // or its own fill's where `strokes_on_own_fills` took that.
 fn own_depth(i: u32, k: u32) -> vec2<u32> {
-    if (((F[i].cov >> (16u + k)) & 1u) != 0u) {
-        return base_depth(fill_of(i), k);
-    }
-    return base_depth(i, k);
+    return stored_depth(select(i, fill_of(i), ((F[i].cov >> (16u + k)) & 1u) != 0u), k);
+}
+
+// `base_depth` as `setup` stored it, in the fragment's scratch.
+fn depth_word(i: u32, k: u32) -> u32 {
+    return F[i].rec * SCRATCH_WORDS + DEPTH_AT + 2u * k;
+}
+
+fn stored_depth(i: u32, k: u32) -> vec2<u32> {
+    let w = depth_word(i, k);
+    return vec2<u32>(scratch[w], scratch[w + 1u]);
 }
 
 // Where `a` is read against `b` on a plane both lie on (`Depths::against`): its path layer's
@@ -436,14 +448,6 @@ fn share_of(f: u32, other: u32) -> vec2<u32> {
     return snap_of(f);
 }
 
-// `order::within_term`.
-fn within_term(a: u32, ra: Read, b: u32, rb: Read) -> bool {
-    let sa = share_of(a, b);
-    let sb = share_of(b, a);
-    return !(d_is_finite(sa) && d_is_finite(sb))
-        || tied(ra.d, reach(ra.d, ra.e, sa), rb.d, reach(rb.d, rb.e, sb));
-}
-
 // `order::lines`.
 fn lines(a: u32, b: u32) -> bool {
     return d_ge(F[a].own, D_ZERO) && d_ge(F[b].own, D_ZERO) && !one_plane(a, b);
@@ -456,15 +460,35 @@ fn near_parallel(a: u32, b: u32) -> bool {
     return near_parallel_records(min(ha, hb), max(ha, hb));
 }
 
-// `order::coplanar_tied`.
+// `order::coplanar_tied`: on one plane, `within_term`; for two lines, `lines_term`; for two
+// records, `within_term` and `near_parallel`. The terms are one test, `tied` of the two reaches,
+// written once: each copy of a 64-bit test is a copy of its arithmetic in the compiled shader.
 fn coplanar_tied(a: u32, ra: Read, b: u32, rb: Read) -> bool {
+    var term = 0u;
     if (one_plane(a, b)) {
-        return within_term(a, ra, b, rb);
+        term = 1u;
+    } else if (lines(a, b)) {
+        term = 2u;
+    } else if (record_of(a) != 0u && record_of(b) != 0u) {
+        term = 3u;
     }
-    if (lines(a, b)) {
-        return tied(ra.d, reach(ra.d, ra.e, F[a].own), rb.d, reach(rb.d, rb.e, F[b].own));
+    if (term == 0u) {
+        return false;
     }
-    return record_of(a) != 0u && record_of(b) != 0u && within_term(a, ra, b, rb) && near_parallel(a, b);
+    // `order::within_term`: a share that is not finite ties the two.
+    var sa = share_of(a, b);
+    var sb = share_of(b, a);
+    var within = !(d_is_finite(sa) && d_is_finite(sb));
+    if (term == 2u) {
+        sa = F[a].own;
+        sb = F[b].own;
+        within = false;
+    }
+    let t = within || tied(ra.d, reach(ra.d, ra.e, sa), rb.d, reach(rb.d, rb.e, sb));
+    if (term == 3u) {
+        return t && near_parallel(a, b);
+    }
+    return t;
 }
 
 // What `order::shared` reads of `a` against `b` at an order point both cover: R_TIE where they
@@ -481,8 +505,12 @@ fn relation(a: u32, b: u32, k: u32) -> u32 {
     if (quick != R_UNKNOWN) {
         return quick;
     }
-    let ra = read_against(a, b, k);
-    let rb = read_against(b, a, k);
+    var reads: array<Read, 2>;
+    for (var s = 0u; s < 2u; s++) {
+        reads[s] = read_against(select(a, b, s == 1u), select(b, a, s == 1u), k);
+    }
+    let ra = reads[0];
+    let rb = reads[1];
     var r = 0u;
     if (tied(ra.d, ra.e, rb.d, rb.e) || coplanar_tied(a, ra, b, rb)) {
         r = R_TIE;
@@ -583,15 +611,20 @@ fn relation32(a: u32, b: u32, k: u32) -> u32 {
 
 // `order::at_sample` of `a` against `b` at `k` (0 in front, 1 equal, 2 behind), both covering it:
 // paint order where weak (`weak_at`: own layers, one depth), else `total_cmp`'s.
+// `relation` as `pair_orders` stored it: `a`'s word for `b`.
+fn rel_word(a: u32, b: u32) -> u32 {
+    return F[a].rec * SCRATCH_WORDS + REL_AT + b;
+}
+
 fn at_sample(a: u32, b: u32, k: u32) -> u32 {
-    let r = relation(a, b, k);
-    if (own_layers(a, b) || (r & R_TIE) != 0u) {
+    let r = scratch[rel_word(a, b)];
+    if (own_layers(a, b) || ((r >> k) & 1u) != 0u) {
         return painted(a, b);
     }
-    if ((r & R_A_LESS) != 0u) {
+    if (((r >> (16u + k)) & 1u) != 0u) {
         return 0u;
     }
-    return select(1u, 2u, (r & R_A_GREATER) != 0u);
+    return select(1u, 2u, ((scratch[rel_word(b, a)] >> (16u + k)) & 1u) != 0u);
 }
 
 // The sub-sample orders as the resolve reads them (`front_at`, `behind_at`, `strong_at`): flat,
@@ -618,7 +651,7 @@ fn strong_at(a: u32, b: u32, k: u32) -> bool {
     if (flat) {
         return false;
     }
-    return covers(a, k) && covers(b, k) && !own_layers(a, b) && (relation(a, b, k) & R_TIE) == 0u;
+    return covers(a, k) && covers(b, k) && !own_layers(a, b) && ((scratch[rel_word(a, b)] >> k) & 1u) == 0u;
 }
 
 // The pixel's pairwise orders, in the scratch region of each fragment's record: row `a` (at
@@ -641,10 +674,15 @@ fn set_bit(table_: u32, a: u32, b: u32) {
 // otherwise from the order points both cover: paint order between a path's fill and its own
 // stroke, depth where every one that is not a tie agrees, the majority where they disagree,
 // paint order where none decides.
+// `relation` is read here alone, once for each pair at each order point both cover, and kept
+// (`rel_word`) for the order points' ranks.
 fn pair_orders() {
     for (var a = 0u; a < n; a++) {
         for (var w = 0u; w < PAIR_STRIDE; w++) {
             scratch[F[a].rec * SCRATCH_WORDS + w] = 0u;
+        }
+        for (var b = 0u; b < n; b++) {
+            scratch[rel_word(a, b)] = 0u;
         }
     }
     for (var a = 0u; a < n; a++) {
@@ -656,12 +694,24 @@ fn pair_orders() {
                 var both = 0u;
                 var a_front = 0u;
                 var b_front = 0u;
+                var ab = 0u;
+                var ba = 0u;
                 for (var k = 0u; k < 16u; k++) {
                     if (!covers(a, k) || !covers(b, k)) {
                         continue;
                     }
                     both += 1u;
                     let r = relation(a, b, k);
+                    if ((r & R_TIE) != 0u) {
+                        ab |= 1u << k;
+                        ba |= 1u << k;
+                    }
+                    if ((r & R_A_LESS) != 0u) {
+                        ab |= 1u << (16u + k);
+                    }
+                    if ((r & R_A_GREATER) != 0u) {
+                        ba |= 1u << (16u + k);
+                    }
                     if ((r & R_TIE) == 0u) {
                         if ((r & R_A_NEARER) != 0u) {
                             a_front += 1u;
@@ -670,6 +720,8 @@ fn pair_orders() {
                         }
                     }
                 }
+                scratch[rel_word(a, b)] = ab;
+                scratch[rel_word(b, a)] = ba;
                 if (both > 0u && !own_layers(a, b) && (a_front > 0u || b_front > 0u)) {
                     strong = true;
                     if (b_front == 0u) {
@@ -751,6 +803,15 @@ fn setup() {
         // `Depths::of_plane`.
         F[i].err = d_add(e, read_error(a, b, c, cx, cy));
     }
+    // Each fragment's depths, read once: the order reads them from here (`stored_depth`).
+    for (var i = 0u; i < n; i++) {
+        for (var k = 0u; k < 16u; k++) {
+            let d = base_depth(i, k);
+            let w = depth_word(i, k);
+            scratch[w] = d.x;
+            scratch[w + 1u] = d.y;
+        }
+    }
     // `composite::strokes_on_own_fills`: where a stroke drawn after its fill and the fill both
     // cover an order point, the stroke takes the nearer of the two depths there.
     for (var j = 0u; j < n; j++) {
@@ -770,8 +831,8 @@ fn setup() {
                     err = d_max(err, own_err);
                     continue;
                 }
-                let f = base_depth(j, k);
-                let s = base_depth(i, k);
+                let f = stored_depth(j, k);
+                let s = stored_depth(i, k);
                 let nearer = d_lt(f, s);
                 if (nearer) {
                     taken |= 1u << k;

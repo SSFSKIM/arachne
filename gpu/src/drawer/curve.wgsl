@@ -404,13 +404,33 @@ fn curve_read(layer: u32, x: u32, y: u32) -> CurveRead {
         var near_d2 = CV_ZERO;
         var near_seg = NONE;
         var near_raw = CV_ZERO;
-        for (var j = sc.lo; j < sc.hi; j++) {
-            let s = cv_scan_seg(sc, j);
-            let g = cv_seg(s);
-            let f = cv_foot(g, p0, p1);
-            if (d_le(CV_ZERO, f.raw) && d_le(f.raw, CV_ONE) && d_le(f.d2, body2)) {
-                let ke = cv_keyed(g, td(cv_row(s) + 12u), p0, p1, f.raw);
-                if (!front) {
+        // A step past the range keys the nearest where no segment holds the point (`key_under`):
+        // one call of `cv_keyed` serves both.
+        for (var j = sc.lo; j <= sc.hi; j++) {
+            var s = near_seg;
+            var raw = near_raw;
+            var holds = true;
+            if (j < sc.hi) {
+                s = cv_scan_seg(sc, j);
+                let f = cv_foot(cv_seg(s), p0, p1);
+                raw = f.raw;
+                holds = d_le(CV_ZERO, f.raw) && d_le(f.raw, CV_ONE) && d_le(f.d2, body2);
+                if (!near || d_lt(f.d2, near_d2)) {
+                    near = true;
+                    near_d2 = f.d2;
+                    near_seg = s;
+                    near_raw = f.raw;
+                }
+            } else if (front || !near) {
+                break;
+            }
+            if (holds) {
+                let ke = cv_keyed(cv_seg(s), td(cv_row(s) + 12u), p0, p1, raw);
+                if (j == sc.hi) {
+                    // `key_under`: no holder, the nearest segment keyed at its foot.
+                    res.seg[k] = near_seg;
+                    err = d_max(err, ke.err);
+                } else if (!front) {
                     front = true;
                     front_key = ke.key;
                     front_err = ke.err;
@@ -425,21 +445,10 @@ fn curve_read(layer: u32, x: u32, y: u32) -> CurveRead {
                     front_err = d_max(front_err, ke.err);
                 }
             }
-            if (!near || d_lt(f.d2, near_d2)) {
-                near = true;
-                near_d2 = f.d2;
-                near_seg = s;
-                near_raw = f.raw;
-            }
         }
         if (front) {
             res.seg[k] = front_seg;
             err = d_max(err, front_err);
-        } else if (near) {
-            // `key_under`: no holder, the nearest segment keyed at its foot.
-            res.seg[k] = near_seg;
-            let ke = cv_keyed(cv_seg(near_seg), td(cv_row(near_seg) + 12u), p0, p1, near_raw);
-            err = d_max(err, ke.err);
         }
     }
     res.err = err;
@@ -666,49 +675,6 @@ fn cv_motion(
     return CV_Motion(CV_INF, moves);
 }
 
-// `slide_under`'s `beside`: segment `s` (foot `raw`, `dt` at `p`) lies more than `dt` past an end
-// that its run's previous or next segment, a member of the set, shares while that one's foot is
-// not past it.
-fn cv_beside(
-    cx: CV_Ctx,
-    ks: CV_Set,
-    b: CV_Box,
-    s: u32,
-    p0: vec2<u32>,
-    p1: vec2<u32>,
-    raw: vec2<u32>,
-    dt: vec2<u32>,
-    room: vec2<u32>,
-) -> bool {
-    let row = cv_row(s);
-    for (var end = 0u; end < 2u; end++) {
-        var past: bool;
-        if (end == 0u) {
-            past = d_lt(raw, d_neg(dt));
-        } else {
-            past = d_gt(raw, d_add(CV_ONE, dt));
-        }
-        if (!past) {
-            continue;
-        }
-        let q = table[row + 16u + end];
-        if (q == NONE || !cv_member(ks, b, q)) {
-            continue;
-        }
-        let gq = cv_seg(q);
-        let fq = cv_foot(gq, p0, p1);
-        let mq = cv_motion(cx, q, gq, p0, p1, fq.raw, room, false);
-        if (end == 0u) {
-            if (d_le(fq.raw, d_add(CV_ONE, mq.dt))) {
-                return true;
-            }
-        } else if (d_ge(fq.raw, d_neg(mq.dt))) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // What `slide_under` returns: the most the read may move and its magnitude.
 struct CV_Slide {
     most: vec2<u32>,
@@ -719,7 +685,9 @@ struct CV_Slide {
 // folds them; this streams over the set twice (the nearest, the read, the sure and the fill's
 // reads first, then the folds that need them), each fold over the same reads in the same order.
 // A read's dt, moves and partners are made only where a test of its own needs them (the same
-// tests, evaluated in another order, are the same).
+// tests, evaluated in another order, are the same). Both passes, and `beside`'s partners, take
+// their motion from one call (`cv_motion`): the shader compiler copies a function's arithmetic
+// into each place it is called.
 fn cv_slide_under(cx: CV_Ctx, ks: CV_Set, b: CV_Box, p0: vec2<u32>, p1: vec2<u32>) -> CV_Slide {
     let room = cv_rounding(cx.scale, d_max(d_abs(p0), d_abs(p1)));
     let reach = d_add(d_add(cx.shift, cx.bound), room);
@@ -734,81 +702,124 @@ fn cv_slide_under(cx: CV_Ctx, ks: CV_Set, b: CV_Box, p0: vec2<u32>, p1: vec2<u32
     var sure_key = CV_ZERO;
     var on = false;
     var filled = CV_ZERO;
-    for (var j = ks.scan.lo; j < ks.scan.hi; j++) {
-        let s = cv_scan_seg(ks.scan, j);
-        let g = cv_seg(s);
-        if (!cv_kept(ks, b, g)) {
-            continue;
-        }
-        let f = cv_foot(g, p0, p1);
-        let key = cv_key(g, p0, p1, f.raw);
-        let d = d_sqrt(f.d2);
-        let inside = d_le(CV_ZERO, f.raw) && d_le(f.raw, CV_ONE);
-        if (inside && d_le(f.d2, body2)) {
-            rd = select(key, d_min(rd, key), holds);
-            holds = true;
-        }
-        if (d_le(d_add(d, reach), cx.body)) {
-            let dt = cv_motion(cx, s, g, p0, p1, f.raw, room, false).dt;
-            if (d_ge(f.raw, dt) && d_le(f.raw, d_sub(CV_ONE, dt))) {
-                sure_key = select(key, d_min(sure_key, key), sure);
-                sure = true;
-            }
-        }
-        if (inside && d_le(f.d2, CV_ZERO)) {
-            filled = select(key, d_min(filled, key), on);
-            on = true;
-        }
-        if (!near || d_lt(f.d2, near_d2)) {
-            near = true;
-            near_d2 = f.d2;
-            near_seg = s;
-            near_key = key;
-        }
-    }
-    if (!near) {
-        return CV_Slide(CV_ZERO, CV_INF);
-    }
-    if (!holds) {
-        rd = near_key;
-    }
-    if (!on) {
-        filled = near_key;
-    }
-    let near_lim = d_add(d_sqrt(near_d2), d_mul(CV_TWO, reach));
-    let may_lim = d_add(cx.body, reach);
-    var low = rd;
-    var high = rd;
+    var near_lim = CV_ZERO;
+    var may_lim = CV_ZERO;
+    var low = CV_ZERO;
+    var high = CV_ZERO;
     var most = CV_ZERO;
-    var flo = filled;
+    var flo = CV_ZERO;
     var fill_most = CV_ZERO;
-    for (var j = ks.scan.lo; j < ks.scan.hi; j++) {
-        let s = cv_scan_seg(ks.scan, j);
-        let g = cv_seg(s);
-        if (!cv_kept(ks, b, g)) {
-            continue;
-        }
-        let f = cv_foot(g, p0, p1);
-        let d = d_sqrt(f.d2);
-        // `may` needs `d <= body + reach`; `near` and the fill's set `d <= nearest + 2 reach`.
-        let within = d_le(d, may_lim);
-        let close = d_le(d, near_lim);
-        if (!within && !close) {
-            continue;
-        }
-        let key = cv_key(g, p0, p1, f.raw);
-        let m = cv_motion(cx, s, g, p0, p1, f.raw, room, true);
-        let may = d_ge(f.raw, d_neg(m.dt)) && d_le(f.raw, d_add(CV_ONE, m.dt)) && within;
-        if (may || (!sure && close)) {
-            most = d_max(most, m.moves);
-            low = d_min(low, key);
-            if (!sure) {
-                high = d_max(high, key);
+    for (var sweep = 0u; sweep < 2u; sweep++) {
+        if (sweep == 1u) {
+            if (!near) {
+                return CV_Slide(CV_ZERO, CV_INF);
             }
+            if (!holds) {
+                rd = near_key;
+            }
+            if (!on) {
+                filled = near_key;
+            }
+            near_lim = d_add(d_sqrt(near_d2), d_mul(CV_TWO, reach));
+            may_lim = d_add(cx.body, reach);
+            low = rd;
+            high = rd;
+            flo = filled;
         }
-        if (cx.fill && close && (s == near_seg || !cv_beside(cx, ks, b, s, p0, p1, f.raw, m.dt, room))) {
-            flo = d_min(flo, key);
-            fill_most = d_max(fill_most, m.moves);
+        for (var j = ks.scan.lo; j < ks.scan.hi; j++) {
+            let s = cv_scan_seg(ks.scan, j);
+            let g = cv_seg(s);
+            if (!cv_kept(ks, b, g)) {
+                continue;
+            }
+            let f = cv_foot(g, p0, p1);
+            let d = d_sqrt(f.d2);
+            // `may` needs `d <= body + reach`; `near` and the fill's set `d <= nearest + 2 reach`.
+            let within = d_le(d, may_lim);
+            let close = d_le(d, near_lim);
+            if (sweep == 1u && !within && !close) {
+                continue;
+            }
+            let key = cv_key(g, p0, p1, f.raw);
+            // The first pass reads a motion where the read is sure to hold the segment; the
+            // second reads every one, then, for the fill's test, `beside`: the segment lies more
+            // than its `dt` past an end that its run's previous or next segment, a member of the
+            // set, shares while that one's foot is not past it.
+            let sure_test = sweep == 0u && d_le(d_add(d, reach), cx.body);
+            let fill_test = sweep == 1u && cx.fill && close && s != near_seg;
+            var m = CV_Motion(CV_ZERO, CV_ZERO);
+            var beside = false;
+            for (var t = 0u; t < 3u; t++) {
+                var q = s;
+                var gq = g;
+                var raw = f.raw;
+                if (t == 0u) {
+                    if (sweep == 0u && !sure_test) {
+                        break;
+                    }
+                } else {
+                    if (!fill_test || beside) {
+                        break;
+                    }
+                    var past: bool;
+                    if (t == 1u) {
+                        past = d_lt(f.raw, d_neg(m.dt));
+                    } else {
+                        past = d_gt(f.raw, d_add(CV_ONE, m.dt));
+                    }
+                    if (!past) {
+                        continue;
+                    }
+                    q = table[cv_row(s) + 15u + t];
+                    if (q == NONE || !cv_member(ks, b, q)) {
+                        continue;
+                    }
+                    gq = cv_seg(q);
+                    raw = cv_foot(gq, p0, p1).raw;
+                }
+                let mm = cv_motion(cx, q, gq, p0, p1, raw, room, sweep == 1u && t == 0u);
+                if (t == 0u) {
+                    m = mm;
+                } else if (t == 1u) {
+                    beside = d_le(raw, d_add(CV_ONE, mm.dt));
+                } else {
+                    beside = d_ge(raw, d_neg(mm.dt));
+                }
+            }
+            if (sweep == 0u) {
+                let inside = d_le(CV_ZERO, f.raw) && d_le(f.raw, CV_ONE);
+                if (inside && d_le(f.d2, body2)) {
+                    rd = select(key, d_min(rd, key), holds);
+                    holds = true;
+                }
+                if (sure_test && d_ge(f.raw, m.dt) && d_le(f.raw, d_sub(CV_ONE, m.dt))) {
+                    sure_key = select(key, d_min(sure_key, key), sure);
+                    sure = true;
+                }
+                if (inside && d_le(f.d2, CV_ZERO)) {
+                    filled = select(key, d_min(filled, key), on);
+                    on = true;
+                }
+                if (!near || d_lt(f.d2, near_d2)) {
+                    near = true;
+                    near_d2 = f.d2;
+                    near_seg = s;
+                    near_key = key;
+                }
+                continue;
+            }
+            let may = d_ge(f.raw, d_neg(m.dt)) && d_le(f.raw, d_add(CV_ONE, m.dt)) && within;
+            if (may || (!sure && close)) {
+                most = d_max(most, m.moves);
+                low = d_min(low, key);
+                if (!sure) {
+                    high = d_max(high, key);
+                }
+            }
+            if (cx.fill && close && (s == near_seg || !beside)) {
+                flo = d_min(flo, key);
+                fill_most = d_max(fill_most, m.moves);
+            }
         }
     }
     if (sure) {
@@ -861,23 +872,36 @@ fn curve_own(layer: u32, x: u32, y: u32) -> vec2<u32> {
     let reach = d_add(d_add(shift, ctx.bound), room);
     let wide1 = d_add(body, d_mul(CV_TWO, reach));
     let nr = cv_near(cr, x, y, cx, cy);
-    // The cut's nearest: the centre's nearest segment, in every range used here.
+    // The cut's nearest: the centre's nearest segment, in every range used here (step 0). Then
+    // `among(body + 2 reach)`'s nearest (1), `among(wide)`'s where that is wider (2), and for
+    // `slides_among`, its candidates, every segment where none, and their nearest (3). One call
+    // of `cv_least` reads each step's set.
     let scan1 = cv_scan(cr, nr, cx, cy, wide1);
-    let nearest2 = cv_least(CV_Set(scan1, false, CV_ZERO, false, CV_ZERO), b, cx, cy).d2;
-    let limit1 = cv_cut_limit(scale, nearest2, wide1, b);
-    var ks = CV_Set(scan1, true, d_mul(limit1, limit1), false, CV_ZERO);
-    // `among(body + 2 reach)`'s nearest, then `among(wide)` where that is wider.
-    var least = cv_least(ks, b, cx, cy);
-    let wide = d_add(d_add(d_sqrt(least.d2), CV_3_4), d_mul(CV_THREE, reach));
-    if (d_gt(wide, wide1)) {
-        let limit2 = cv_cut_limit(scale, nearest2, wide, b);
-        ks = CV_Set(cv_scan(cr, nr, cx, cy, wide), true, d_mul(limit2, limit2), false, CV_ZERO);
+    var ks = CV_Set(scan1, false, CV_ZERO, false, CV_ZERO);
+    var nearest2 = CV_ZERO;
+    var least = CV_Least(CV_INF, 0u);
+    for (var step = 0u; step < 4u; step++) {
         least = cv_least(ks, b, cx, cy);
-    }
-    // `slides_among`: its candidates, every segment where none; their nearest; its own cut.
-    if (least.count == 0u) {
-        ks = cv_every(cr);
-        least = cv_least(ks, b, cx, cy);
+        if (step == 0u) {
+            nearest2 = least.d2;
+            let limit1 = cv_cut_limit(scale, nearest2, wide1, b);
+            ks = CV_Set(scan1, true, d_mul(limit1, limit1), false, CV_ZERO);
+            continue;
+        }
+        if (step == 1u) {
+            let wide = d_add(d_add(d_sqrt(least.d2), CV_3_4), d_mul(CV_THREE, reach));
+            if (d_gt(wide, wide1)) {
+                let limit2 = cv_cut_limit(scale, nearest2, wide, b);
+                ks = CV_Set(cv_scan(cr, nr, cx, cy, wide), true, d_mul(limit2, limit2), false, CV_ZERO);
+                continue;
+            }
+            step = 2u;
+        }
+        if (step == 2u && least.count == 0u) {
+            ks = cv_every(cr);
+            continue;
+        }
+        break;
     }
     var extent = d_max(d_add(body, b.spread), d_abs(b.x0));
     extent = d_max(extent, d_abs(b.y0));

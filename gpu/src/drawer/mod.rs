@@ -75,8 +75,10 @@ pub const FRAGMENT_BYTES: u32 = 55;
 /// A row of bits over the fragments of the bound.
 const ROW_WORDS: u32 = LOOP_BOUND.div_ceil(32);
 /// The resolve's scratch per pool record (storage, not private): its fragment's two rows of the
-/// pixel's pairwise orders, and a leaf's row of the contributor report's `before`.
-const SCRATCH_WORDS: u32 = 3 * ROW_WORDS;
+/// pixel's pairwise orders, a leaf's row of the contributor report's `before`, a word per
+/// fragment of the bound holding what the order read against it at each order point, and its 16
+/// depths (64-bit), read once.
+const SCRATCH_WORDS: u32 = 3 * ROW_WORDS + LOOP_BOUND + 32;
 /// Per pool record (storage): at each order point, the curve or outline segment its fragment's
 /// depth is read at.
 const ROWS_WORDS: u32 = 16;
@@ -711,8 +713,8 @@ impl Drawer {
 
     /// The fragment pool's records: what one storage binding holds, or less under [`Tuning`]. The
     /// resolve's scratch ([`SCRATCH_WORDS`] per record) and its rows ([`ROWS_WORDS`] per record)
-    /// fit one binding each as well: at WebGPU's default binding, the rows' 64 bytes a record
-    /// bound the pool at 2,097,152 records.
+    /// fit one binding each as well: at WebGPU's default binding, the scratch's 640 bytes a record
+    /// bound the pool at 209,715 records.
     pub fn pool_records(&self) -> u64 {
         let per = self
             .arm
