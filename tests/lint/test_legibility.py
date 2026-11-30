@@ -154,6 +154,13 @@ def test_a_bare_image_painted_over_a_text_covers_it(run):
     assert [o.kind for o in found.objects] == ["Text", "ImageMobject"]
 
 
+def test_a_bare_image_covers_a_text_only_where_its_pixels_paint(run):
+    assert run("BareImageClearOverText").findings == ()
+    assert [f.code for f in run("BareImageOpaqueOverText").findings] == [
+        "occlusion.glyph"
+    ]
+
+
 def test_a_bare_image_is_asked_nothing_else(run):
     assert run("BareImageTouchingASquare").findings == ()
     assert run("BareImageOffTheEdge").findings == ()
