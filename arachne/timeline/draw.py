@@ -1199,6 +1199,7 @@ class Drawing:
         if not self.captured:
             return contextlib.nullcontext()
         from arachne.frame_ir.live import live
+        from arachne.frame_ir.painter import record_origins
 
         return live(
             self.camera,
@@ -1207,6 +1208,7 @@ class Drawing:
             play,
             reset=reset,
             roots=capture.draw_list(),
+            origins=record_origins(self.record),
         )
 
     def _painted(self, play: PlayRecord, capture: Capture) -> _Picture:
@@ -1377,11 +1379,12 @@ class Drawing:
         drawn after are described as though it had not been drawn.
         """
         from arachne.frame_ir.extract import FrameStream
-        from arachne.frame_ir.painter import IrCairoPainter
+        from arachne.frame_ir.painter import IrCairoPainter, record_origins
 
         assert self.painter is not None
         targets = list(capture.moving) or capture.draw_list()
-        painter = IrCairoPainter(stream=FrameStream(origins=self.record.origin))
+        stream = FrameStream(origins=record_origins(self.record))
+        painter = IrCairoPainter(stream=stream)
         return self._paint(play, capture, targets, prepare, instant, painter=painter)
 
     def _paint(
