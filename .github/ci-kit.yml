@@ -68,6 +68,8 @@ gates:
     timeout: 45
   - name: macos
     lane: hosted-macos
+    # On a pull request, only one into main runs it: the account shares five hosted macOS jobs at a time.
+    bases: [main]
     # GitHub runs five hosted macOS jobs at a time for the whole account, shared with the account's other
     # repositories, so a ci-gate push does not start this one: the pull request's run carries it, and
     # `ci-gate --gates macos` runs it by name.
@@ -110,6 +112,8 @@ gates:
     timeout: 20
   - name: core-macos
     lane: hosted-macos
+    # On a pull request, only one into main runs it: the account shares five hosted macOS jobs at a time.
+    bases: [main]
     # GitHub runs five hosted macOS jobs at a time for the whole account, shared with the account's other
     # repositories, so a ci-gate push does not start this one: the pull request's run carries it, and
     # `ci-gate --gates core-macos` runs it by name.
@@ -158,6 +162,8 @@ gates:
     timeout: 30
   - name: sim-macos
     lane: hosted-macos
+    # On a pull request, only one into main runs it: the account shares five hosted macOS jobs at a time.
+    bases: [main]
     setup: false
     paths: ["sim/**", ".github/ci-kit.yml"]
     run: bash sim/ci/macos.sh
