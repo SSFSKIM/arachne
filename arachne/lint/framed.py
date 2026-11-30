@@ -119,20 +119,18 @@ class Measure(Protocol):
 class Picture:
     """What an image leaf shows: the file it was loaded from (``None`` for
     pixels given as an array), whether it is retrieved (it carries a
-    sidecar), whether a framed image holds it, and the background colour
-    (RGB, 0 to 1) it is laid over. Its pixels are read only when asked
-    (:meth:`pixels`): a media object's are a decoded frame.
+    sidecar), whether a framed image holds it, the background colour (RGB,
+    0 to 1) it is laid over, and its pixels as the frame held them
+    (``raster``: rows from the top, :func:`pixels_of`; ``None`` where it
+    gives none). The raster is taken when the frame is read, never later
+    from the object, which a recording moves on from.
     """
 
     path: str | None
     retrieved: bool
     framed: bool
     ground: tuple[float, float, float] = (0.0, 0.0, 0.0)
-    source: Any = field(default=None, compare=False, repr=False)
-
-    def pixels(self) -> np.ndarray | None:
-        """Its pixels, rows from the top, as :func:`pixels_of` reads them."""
-        return pixels_of(self.source)
+    raster: np.ndarray | None = field(default=None, compare=False, repr=False)
 
     def name(self, kind: str) -> str:
         """How a finding names it: its type and its file."""
@@ -289,7 +287,7 @@ def picture_of(
         retrieved=retrieved,
         framed=any(is_framed(m) for m in chain),
         ground=ground,
-        source=mob,
+        raster=pixels_of(mob),
     )
 
 

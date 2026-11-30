@@ -1,30 +1,30 @@
 """Text over a picture, held to read against it: ``image.legibility``.
 
-A text's glyph is asked when a picture is drawn under it: an image leaf
-drawn before the glyph whose box meets the glyph's ink box, the topmost of
-those (a zoomed display on top leaves the glyph unasked, as do pixels the
-picture's object will not give, :func:`~arachne.lint.framed.pixels_of`,
-and a path the reader takes for a picture, which holds none).
-What is laid behind the glyph is read at a grid of points across its ink
-box: the picture's pixel there (mapped through the picture's corners, so a
-turned or stretched picture is read where it shows each pixel) over the
-background colour by the pixel's alpha (a picture's opacity is in its
-alpha), then every fill drawn between the picture and the glyph that holds
-the point, by its opacity, a text's own background rectangle among them.
-The glyph's colour, over that by the glyph's own opacity, is held to each
-point by WCAG's contrast ratio; the median over the points is the glyph's.
+A text's glyph is asked when a picture is drawn under it. What is laid
+behind the glyph is read at a grid of points across its ink box: every
+picture and every filled path drawn before the glyph, in paint order, over
+the background colour (:meth:`._picture.Sampler.behind`). A picture lays
+its pixel at a point inside its corners (mapped through them, so a turned
+or stretched picture is read where it shows each pixel) by the pixel's
+alpha, which holds the picture's opacity; a fill lays its colour where its
+outline holds the point, by its opacity, a text's own background rectangle
+among them. A point is read only where a picture shows and what lies there
+is known: under a layer whose colour is not read (a zoomed display, a
+picture whose pixels its object will not give,
+:func:`~arachne.lint.framed.pixels_of`, a gradient) a point is skipped,
+unless something opaque and known lies over it. A text whose halo masks
+(:func:`~._pairs.haloed`) lays the halo's colour behind its glyphs, over
+all of that. The glyph's colour, over that by its own opacity, is held to
+each point by WCAG's contrast ratio; the median over the points is the
+glyph's.
 
 A text fails over a picture when any of its glyphs :data:`MIN_HEIGHT_PX`
 tall or more (at :data:`~arachne.lint.codes.THRESHOLD_HEIGHT` rows) stands
-under :data:`FLOOR` there; the finding names the text and the picture (its
-framed image's panel, or the bare image), and gives the worst glyph's
-contrast and height. A text whose halo masks (as a stroke under it is
-masked, :func:`~._pairs.haloed`) reads as backed. Under a ThreeDCamera
-only a text and a picture fixed in the frame are asked. A bare exemption
-naming the text or the picture excuses it.
-
-The picture under a picture is not read: what shows through a transparent
-pixel is taken to be the background.
+under :data:`FLOOR` there; the finding names the text and the picture on
+top at most of the glyph's points (its framed image's panel, or the bare
+image), and gives the worst glyph's contrast and height. Under a
+ThreeDCamera only a text and a picture fixed in the frame are asked. A
+bare exemption naming the text or the picture excuses it.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ from ..findings import Finding
 from ..parts import Box, Leaf, Part, Parts
 from ._excuse import muted
 from ._pairs import haloed
-from ._picture import grid, pixel_at
+from ._picture import Sampler, grid
 from ._rule import Terms
 from ._units import Measured, measured_units
 from .images import _asked, _pixels
@@ -65,8 +65,6 @@ def legibility(
     """:func:`legibility_findings`, each keyed by its text and its picture,
     for the texts of the units ``among`` names when given.
     """
-    # Every image drawn, a zoomed display (which has no picture) among them:
-    # one on top of a glyph leaves it unasked.
     images = [
         leaf
         for part in parts.parts
@@ -77,12 +75,23 @@ def legibility(
         return []
     by_id = {u.id: u for u in measured_units(parts)}
     asked = None if among is None else {u.id for u in among}
-    fills = [
-        leaf
-        for part in parts.parts
-        for leaf in part.leaves
-        if leaf.fill_color is not None and leaf.fill_opacity > 0
-    ]
+    ground = next(
+        (leaf.picture.ground for leaf in images if leaf.picture is not None),
+        (0.0, 0.0, 0.0),
+    )
+    # Every picture and every filled path, in paint order: what may lie
+    # behind a glyph.
+    layers = sorted(
+        (
+            leaf
+            for part in parts.parts
+            for leaf in part.leaves
+            if leaf.draw == "image"
+            or (leaf.draw == "path" and leaf.first_fill_opacity > 0)
+        ),
+        key=lambda leaf: leaf.order,
+    )
+    sampler = Sampler()
     rows = _pixels(parts)
     found: list[tuple[Key, Finding]] = []
     # A text as drawn (its part), whichever unit holds it: a text grouped
@@ -96,95 +105,76 @@ def legibility(
             continue
         if muted(terms.exempt, holder) or not _asked(parts, text.leaves):
             continue
-        if haloed(parts, glyphs):
-            continue
-        worst: dict[str, tuple[float, float, Leaf]] = {}
+        own = {id(leaf) for leaf in glyphs}
+        halo = haloed(parts, glyphs)
+        worst: dict[str, tuple[float, float]] = {}
         for glyph in glyphs:
             height = (glyph.ink_box[3] - glyph.ink_box[1]) * rows
             if height < MIN_HEIGHT_PX or glyph.fill_color is None:
                 continue
+            if halo and glyph.halo_color is None:
+                continue
             under = [
                 leaf
-                for leaf in images
-                if leaf.order < glyph.order and _meets(leaf.screen_box, glyph.ink_box)
+                for leaf in layers
+                if leaf.order < glyph.order
+                and id(leaf) not in own
+                and _meets(leaf.screen_box, glyph.ink_box)
             ]
-            if not under:
+            if not any(leaf.draw == "image" for leaf in under):
                 continue
-            picture = max(under, key=lambda leaf: leaf.order)
-            contrast = _contrast(picture, glyph, fills)
-            if contrast is None or contrast >= FLOOR:
+            read = _contrast(sampler, glyph, under, ground, halo)
+            if read is None:
                 continue
-            held = worst.get(picture.id)
+            contrast, picture = read
+            if contrast >= FLOOR:
+                continue
+            shown = by_id.get(picture.unit.id) if picture.unit is not None else None
+            if shown is None:
+                continue
+            held = worst.get(shown.id)
             if held is None or contrast < held[0]:
-                worst[picture.id] = (contrast, height, picture)
-        for contrast, height, picture in worst.values():
+                worst[shown.id] = (contrast, height)
+        for shown_id, (contrast, height) in worst.items():
             # The picture as a finding names it: its framed image's panel,
             # or the bare image.
-            shown = by_id.get(picture.unit.id) if picture.unit is not None else None
-            if shown is None or muted(terms.exempt, shown):
+            shown = by_id[shown_id]
+            if muted(terms.exempt, shown):
                 continue
             key = ("image.legibility", text.id, shown.id)
-            finding = _finding(parts, text, shown, contrast, height)
-            found.append((key, finding))
+            found.append((key, _finding(parts, text, shown, contrast, height)))
     return found
 
 
-def _contrast(picture: Leaf, glyph: Leaf, fills: list[Leaf]) -> float | None:
-    """The median contrast of ``glyph`` against what is laid behind it
-    over ``picture``; ``None`` where the picture shows none of its box or
-    gives no pixels.
+def _contrast(
+    sampler: Sampler,
+    glyph: Leaf,
+    under: list[Leaf],
+    ground: tuple[float, float, float],
+    halo: bool,
+) -> tuple[float, Leaf] | None:
+    """The median contrast of ``glyph`` against what ``under`` lays behind
+    it where a picture shows and what lies there is known, and the picture
+    on top at most of those points; ``None`` where there are none.
     """
-    shown = picture.picture
     assert glyph.fill_color is not None
-    if shown is None:
-        return None
-    pixels = shown.pixels()
-    if pixels is None or len(picture.points) < 3:
-        return None
     points = grid(glyph.ink_box)
-    at = pixel_at(picture.points, pixels.shape, points)
-    if at is None:
-        return None
-    rows, cols, keep = at
+    behind = sampler.behind(points, under, ground)
+    keep = behind.pictured & behind.known
     if not keep.any():
         return None
-    points, rows, cols = points[keep], rows[keep], cols[keep]
-    sampled = pixels[rows, cols].astype(float) / 255.0
-    alpha = sampled[:, 3:4] if pixels.shape[2] == 4 else np.ones((len(sampled), 1))
-    behind = sampled[:, :3] * alpha + np.asarray(shown.ground) * (1 - alpha)
-    for leaf in fills:
-        if not picture.order < leaf.order < glyph.order:
-            continue
-        if not _meets(leaf.ink_box, glyph.ink_box):
-            continue
-        holds = _holds(leaf, points)
-        if not holds.any():
-            continue
-        assert leaf.fill_color is not None
-        laid = np.asarray(leaf.fill_color) * leaf.fill_opacity + behind * (
-            1 - leaf.fill_opacity
-        )
-        behind = np.where(holds[:, None], laid, behind)
-    ink = np.asarray(glyph.fill_color) * glyph.fill_opacity + behind * (
+    colour = behind.colour[keep]
+    if halo:
+        # A halo that masks lies behind the glyph in its own colour.
+        assert glyph.halo_color is not None
+        alpha = glyph.halo_opacity
+        colour = np.asarray(glyph.halo_color) * alpha + colour * (1 - alpha)
+    ink = np.asarray(glyph.fill_color) * glyph.fill_opacity + colour * (
         1 - glyph.fill_opacity
     )
-    return float(np.median(_ratio(_luminance(ink), _luminance(behind))))
-
-
-def _holds(leaf: Leaf, points: np.ndarray) -> np.ndarray:
-    """Which of ``points`` the filled path ``leaf`` covers (even-odd)."""
-    outline = leaf.outline()
-    if outline is None:
-        return np.zeros(len(points), dtype=bool)
-    starts = outline[:, :-1].reshape(-1, 2)
-    ends = outline[:, 1:].reshape(-1, 2)
-    x, y = points[:, 0:1], points[:, 1:2]
-    (ax, ay), (bx, by) = starts.T[:, None], ends.T[:, None]
-    straddles = (ay > y) != (by > y)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        cross = ax + (y - ay) * (bx - ax) / (by - ay)
-    crossings = np.sum(straddles & (x < cross), axis=1)
-    return crossings % 2 == 1
+    tops = behind.top[keep]
+    picture = under[int(np.bincount(tops[tops >= 0]).argmax())]
+    return float(np.median(_ratio(_luminance(ink), _luminance(colour)))), picture
 
 
 def _luminance(rgb: np.ndarray) -> np.ndarray:
