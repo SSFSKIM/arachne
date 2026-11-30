@@ -35,6 +35,10 @@ keys read while the plays that waited for the workers were drawn: ``here``,
 in this process, and ``workers``, one list per worker. With ``drawings``,
 ``drawings`` reports likewise what each play was asked to be drawn under
 (:func:`record_drawings`), painted on ``paint_on`` when the run names one.
+With ``door`` in the run, the scene's frames on the ``gpu`` route are drawn
+on the run's device (:class:`tests.helpers.gpu_door.LaunchDoor`); with
+``gpu_used`` as well, this process opens a compositor of its own through the
+GPU build before the render, as a scene's own code could.
 """
 
 from __future__ import annotations
@@ -47,6 +51,7 @@ import signal
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
 
@@ -256,6 +261,25 @@ def record_drawings(found: dict, paint_on: str | None = None):
     return undo
 
 
+def launch_door(*, gpu_used: bool) -> Callable[[], None]:
+    """Draw the ``gpu`` route on the run's device, having opened a
+    compositor in this process first when ``gpu_used`` is set; the undoing.
+    """
+    from arachne.compose import device
+    from tests.helpers.gpu_door import LaunchDoor
+
+    door = LaunchDoor()
+    if gpu_used:
+        door.open(8, 8)
+    held = device.door
+    device.door = door
+
+    def undo() -> None:
+        device.door = held
+
+    return undo
+
+
 def children() -> set[int]:
     """The processes alive whose parent is this one."""
     ps = subprocess.Popen(
@@ -396,6 +420,8 @@ def main() -> int:
         drawings: dict = {}
         if run.get("drawings"):
             undo.append(record_drawings(drawings, run.get("paint_on")))
+        if run.get("door"):
+            undo.append(launch_door(gpu_used=bool(run.get("gpu_used"))))
         held = threading.Event()
         if run.get("thread"):
             threading.Thread(target=held.wait, name="held", daemon=True).start()
