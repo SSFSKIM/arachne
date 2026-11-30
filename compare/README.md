@@ -22,7 +22,9 @@ The cheap pass (`cheap`, `cheap_self`) reads every frame. The structural pass (`
 `flicker`) reads the frames `sample` picks, with each side's `ObjectMap` and the `ChangedSet`
 of objects that changed between two frames. `compare` runs both and returns a `Verdict`
 whose `to_json()` is canonical. A backend hands maps in (`HandedMaps`), or a `MapSource`
-lists boxes and draws maps for the objects `choose_objects` picks.
+lists boxes and draws maps for the objects `choose_objects` picks. A footprint's `whole`
+says, where its producer knows, whether its mask is the object's whole picture: nothing
+hides any of it and the frame clips none of it.
 
 ```python
 from fractions import Fraction

@@ -241,17 +241,22 @@ def drawing(
     *,
     leave_out: LeaveOut | None = None,
     reuse: DrawReuse | None = None,
+    draw_path: str | None = None,
 ) -> Drawing:
     """The drawing ``session`` draws frames of ``record`` with (its own, or
     a forward run's), on the session's route; given ``leave_out``, a
     capture filter, and ``reuse``, the frames it may reuse
     (:class:`~arachne.timeline.draw.Drawing`), which a stack's drawing
-    neither takes from nor keeps in.
+    neither takes from nor keeps in. On the ``cpu`` route ``draw_path``,
+    when given, is drawn on instead of the session's.
     """
     route = route_of(session)
     if route.name == "cpu":
         return Drawing(
-            record, draw_path=session.draw_path, leave_out=leave_out, reuse=reuse
+            record,
+            draw_path=session.draw_path if draw_path is None else draw_path,
+            leave_out=leave_out,
+            reuse=reuse,
         )
     from .stack import Stack
 

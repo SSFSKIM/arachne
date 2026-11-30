@@ -256,6 +256,36 @@ def test_a_footprint_known_only_by_its_box_is_untested_for_presence():
     assert result.counts["presence_untested"] == 1
 
 
+def test_a_footprint_s_wholeness_is_unknown_unless_its_producer_says():
+    """``whole`` is ``None`` by default and holds what a producer says; only the
+    stale test reads it, so without a moved set maps that say it give the verdict
+    maps that do not give.
+    """
+    size = (270, 480)
+    box = (10, 10, 40, 40)
+    assert full(*size, box).whole is None
+    assert Footprint(box, np.ones((30, 30), bool), whole=False).whole is False
+    reference = plain(*size)
+    candidate = with_blob(reference, 400, 40)
+
+    def verdict(whole):
+        said = Footprint(box, np.ones((30, 30), bool), whole=whole)
+        maps = HandedMaps({0: ObjectMap(size, {"square": said}, complete=True)}, {})
+        return compare(
+            ArrayFrames([reference], Fraction(15)),
+            ArrayFrames([candidate], Fraction(15)),
+            mode="same",
+            maps=maps,
+            changed=lambda a, b: ChangedSet(frozenset()),
+            plays=[(0, 1)],
+            fps=Fraction(15),
+            seed=0,
+            key="whole",
+        ).to_json()
+
+    assert verdict(None) == verdict(True) == verdict(False)
+
+
 def test_a_part_gives_edges_and_is_not_tested_for_presence():
     size = (270, 480)
     frame = plain(*size)

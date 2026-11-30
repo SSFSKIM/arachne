@@ -504,6 +504,34 @@ class Session:
         with session_drawing(self, record, leave_out=leave_out) as drawing:
             return _draw(drawing, _resolve(record, exact(t)), lambda play: None)
 
+    @_under_its_settings
+    def _drawing(
+        self,
+        quality: str | None,
+        use: Callable[[Drawing], Any],
+        *,
+        leave_out: LeaveOut | None = None,
+        draw_path: str | None = None,
+    ) -> Any:
+        """``use(drawing)``'s answer, ``drawing`` drawing the session's own
+        record at ``quality`` on its route as :meth:`frame` draws, but taking
+        no frame from those the session keeps and keeping none, nor its
+        static picture: what ``use`` draws with it is drawn, and its
+        painter's last frame is that draw's while ``use`` runs. Given
+        ``leave_out``, a capture filter, and ``draw_path``, the path drawn
+        on instead of the session's (:func:`.compose.session.drawing`).
+        """
+        from .compose.session import drawing as session_drawing
+
+        self._live_refused()
+        self._use_quality(quality)
+        record = self.record
+        freeze_mapping_centre(record)
+        with session_drawing(
+            self, record, leave_out=leave_out, draw_path=draw_path
+        ) as drawing:
+            return use(drawing)
+
     def _drawn(
         self,
         record: Record,
