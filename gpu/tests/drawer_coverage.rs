@@ -215,38 +215,17 @@ fn a_lit_face_s_colour_lies_within_one_level_of_the_core_s() {
     let core = core_frame(&stream, w, h).unwrap();
     assert!(core.data.layers.iter().any(|l| l.paint == 2), "a lit layer");
     let drawn = drawer(w, h).draw_data(&core.data).unwrap();
-    let report = stream.diagnostic_resolves(0, 0, w, h, false).unwrap();
-    // Pixels of one fragment: the colour alone. Pixels of several fragments are the resolve's
-    // (whose ordering step is the core's own only in part); their gap is printed.
-    let (mut single, mut several_past_one, mut widest) = (0, 0, 0u8);
-    for y in 0..h {
-        for x in 0..w {
-            let p = (y * w + x) as usize;
-            let gap = (0..4)
-                .map(|k| core.rgba[4 * p + k].abs_diff(drawn.rgba[4 * p + k]))
-                .max()
-                .unwrap();
-            match report.get(&(x, y)).map_or(0, |px| px.entries.len()) {
-                1 => {
-                    single += 1;
-                    widest = widest.max(gap);
-                    assert!(gap <= 1, "pixel {x},{y}: {gap}");
-                }
-                0 => assert_eq!(gap, 0, "pixel {x},{y}: the background"),
-                _ => several_past_one += u32::from(gap > 1),
-            }
-        }
-    }
+    // A pixel inside a face is the face's colour alone, the face in front opaque and covering it
+    // (the fast resolve); the others are the resolve's, whose ordering step is the core's own only
+    // in part, and flagged where the 32-bit reading could not decide.
+    let fast = core.resolves.iter().filter(|r| **r == 1).count();
+    let g = gap(&core, &drawn, w, UNDECIDED | UNPORTED);
     println!(
-        "soft sphere: {single} pixels of one face, widest {widest}; pixels of several past one level: \
-         {several_past_one} (flagged {})",
-        drawn
-            .flags
-            .iter()
-            .filter(|f| **f & (UNDECIDED | UNPORTED) != 0)
-            .count()
+        "soft sphere: {fast} pixels of one face in front; widest {} past-one {} resolves-differ {} flagged {}",
+        g.widest, g.past_one, g.resolve, g.flagged
     );
-    assert!(single > 1000);
+    assert!(fast > 1000, "{fast} fast pixels");
+    assert_eq!(g.past_one, 0, "{g:?}");
 }
 
 #[test]

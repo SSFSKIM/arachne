@@ -1101,7 +1101,13 @@ impl Drawer {
                     .map(|(k, c)| (c.kind, &groups[k], b * (n + 1) + k, counts[b][k]))
                     .collect();
                 self.lists_pass(&mut encoder, &draws);
-                encoder.copy_buffer_to_buffer(&self.control, 0, &batch_stats, b as u64 * 8, Some(8));
+                encoder.copy_buffer_to_buffer(
+                    &self.control,
+                    0,
+                    &batch_stats,
+                    b as u64 * 8,
+                    Some(8),
+                );
                 if let (Some(window), Some(lists)) = (window, lists.as_mut()) {
                     let done = std::mem::replace(&mut encoder, self.encoder());
                     self.trace(done, data, &m, b as u32, &pool, window, lists)?;

@@ -24,11 +24,10 @@ pub(crate) enum Kind {
     Blocks = 2,
 }
 
-/// One producer's consecutive rows `first..first + rows`, as one storage buffer's words.
+/// One producer's consecutive rows from `first`, as one storage buffer's words.
 pub(crate) struct Chunk {
     pub kind: Kind,
     pub first: u32,
-    pub rows: u32,
     pub words: Vec<u32>,
     /// Each row's box, `[x0, y0, x1, y1]`.
     pub boxes: Vec<[u32; 4]>,
@@ -301,7 +300,6 @@ fn fixed(
         chunks.push(Chunk {
             kind,
             first: first as u32,
-            rows: rows as u32,
             words: out,
             boxes: (first..first + rows).map(&boxes).collect(),
         });
@@ -355,7 +353,6 @@ pub(crate) fn pack(
         chunks.push(Chunk {
             kind: Kind::Layers,
             first: first as u32,
-            rows: rows as u32,
             words: out,
             boxes: data.layers[first..first + rows]
                 .iter()
