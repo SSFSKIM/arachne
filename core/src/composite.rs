@@ -1193,6 +1193,48 @@ impl<'a> TransparentPass<'a> {
         }
     }
 
+    /// Hands `visit` each pixel of the rectangle inside `keep` that holds a fragment, with its
+    /// fragments (the opaque pass's, then the transparent pass's, as [`Self::resolve`] takes them)
+    /// and their depths, each made on its first read and kept for the pixel ([`LabelDepths`]):
+    /// the label plan's read of the passes (`label_plan.rs`), which reads depths only of some
+    /// fragments inside a label's box. No coverage row is built, and each stroke's own share is
+    /// left as its producer added it ([`Fragment::own`]): the plan reads neither. Nothing is
+    /// resolved.
+    pub(crate) fn visit_labels(
+        mut self,
+        keep: Rect,
+        mut visit: impl FnMut(u32, u32, &[Fragment], &mut LabelDepths<'_, '_>),
+    ) {
+        let pixels = self.rect.pixels();
+        let transparent = ByPixel::new(std::mem::take(&mut self.fragments), pixels);
+        let w = self.rect.width();
+        let mut fragments = Vec::new();
+        let mut rows: Vec<Option<Depths>> = Vec::new();
+        for i in 0..pixels {
+            let (x, y) = (self.rect.x0 + i as u32 % w, self.rect.y0 + i as u32 / w);
+            if x < keep.x0 || x >= keep.x1 || y < keep.y0 || y >= keep.y1 {
+                continue;
+            }
+            fragments.clear();
+            fragments.extend_from_slice(self.opaque.at(i));
+            fragments.extend_from_slice(transparent.at(i));
+            if fragments.is_empty() {
+                continue;
+            }
+            count!(LABEL_VISIT_FRAGMENTS, fragments.len());
+            rows.clear();
+            rows.resize(fragments.len(), None);
+            let mut depths = LabelDepths {
+                producers: self.producers,
+                frags: &fragments,
+                x,
+                y,
+                rows: &mut rows,
+            };
+            visit(x, y, &fragments, &mut depths);
+        }
+    }
+
     /// Resolves every pixel of the rectangle over its background (the rectangle's bytes, row by
     /// row), then tone-maps the emitted light onto it. The shares the order reads are the pixel's
     /// ([`Boundary::Resolve`]).
@@ -1395,6 +1437,30 @@ impl<'a> TransparentPass<'a> {
                 count!(NEAR_PARALLEL_WIDE_PX);
             }
         }
+    }
+}
+
+/// A pixel's fragments' depths as the label plan's visit hands them
+/// ([`TransparentPass::visit_labels`]): each made on its first read, as [`Depths::of`] makes it,
+/// and kept for the pixel.
+pub(crate) struct LabelDepths<'p, 'f> {
+    producers: &'p [&'p dyn Producer],
+    frags: &'p [Fragment<'f>],
+    x: u32,
+    y: u32,
+    rows: &'p mut Vec<Option<Depths>>,
+}
+
+impl LabelDepths<'_, '_> {
+    /// Fragment `i`'s depths.
+    pub(crate) fn of(&mut self, i: usize) -> &Depths {
+        let (producers, f, x, y) = (self.producers, &self.frags[i], self.x, self.y);
+        self.rows[i].get_or_insert_with(|| {
+            count!(LABEL_VISIT_DEPTHS);
+            #[cfg(test)]
+            VISIT_DEPTH_ROWS.set(VISIT_DEPTH_ROWS.get() + 1);
+            Depths::of(producers, f, x, y)
+        })
     }
 }
 
