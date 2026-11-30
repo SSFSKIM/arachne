@@ -1691,9 +1691,15 @@ fn field_refusal(
     type Rows = Option<Vec<[f64; 4]>>;
     let drawn = |paint: &Rows, width: Option<f64>| paint.is_some() && width.is_none_or(|w| w > 0.0);
     let gradient = |paint: &Rows| paint.as_ref().is_some_and(|r| r.len() > 1);
-    // The widths its strokes are drawn at: an instance's own in place of its block's.
+    // The widths its strokes are drawn at: an instance's own in place of its block's, where a
+    // table of no stops paints nothing at any of them.
+    let stroke_width = match members {
+        Some(_) if p.stroke.as_ref().is_some_and(|r| r.is_empty()) => 0.0,
+        Some(w) => w,
+        None => p.stroke_width,
+    };
     let strokes = [
-        (&p.stroke, members.unwrap_or(p.stroke_width)),
+        (&p.stroke, stroke_width),
         (&p.background_stroke, p.background_stroke_width),
     ];
     let not_yet = |what: &str| Some(format!("a {kind}'s {what} is not drawn yet"));
