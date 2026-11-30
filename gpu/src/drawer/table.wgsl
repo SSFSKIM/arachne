@@ -25,7 +25,14 @@
 //   points [first, end) into H_REG_POINTS (3 x 64-bit each).
 // - H_WIDTH, H_HEIGHT; H_END the table's length.
 
-@group(0) @binding(4) var<storage, read> table: array<u32>;
+// One logical array of words split across TABLE_CHUNKS storage bindings at fixed offsets: chunk `k`
+// holds words `[k * P.table_chunk, (k + 1) * P.table_chunk)`, each chunk within one binding (the
+// last ones may be shorter, or empty). Every read of the table goes through `tw`.
+@group(0) @binding(5) var<storage, read> table0: array<u32>;
+@group(0) @binding(6) var<storage, read> table1: array<u32>;
+@group(0) @binding(7) var<storage, read> table2: array<u32>;
+@group(0) @binding(8) var<storage, read> table3: array<u32>;
+const TABLE_CHUNKS: u32 = 4u;
 
 const H_TRI: u32 = 0u;
 const H_LAYER: u32 = 1u;
@@ -72,14 +79,29 @@ const NONE: u32 = 0xffffffffu;
 // The core's tile, in pixels (`tiles::TILE`).
 const TILE: u32 = 64u;
 
+// The table's word `w`, from the chunk that holds it.
+fn tw(w: u32) -> u32 {
+    let c = P.table_chunk;
+    if w < c {
+        return table0[w];
+    }
+    if w < 2u * c {
+        return table1[w - c];
+    }
+    if w < 3u * c {
+        return table2[w - 2u * c];
+    }
+    return table3[w - 3u * c];
+}
+
 // The 64-bit float at word `w`.
 fn td(w: u32) -> vec2<u32> {
-    return vec2<u32>(table[w], table[w + 1u]);
+    return vec2<u32>(tw(w), tw(w + 1u));
 }
 
 // Where part `h` starts.
 fn th(h: u32) -> u32 {
-    return table[h];
+    return tw(h);
 }
 
 // Read point `k` of pixel `(x, y)` in 32nds of a pixel past its corner: sub-samples 0..15

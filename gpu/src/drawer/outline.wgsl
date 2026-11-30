@@ -102,9 +102,9 @@ fn outline_try(best: Nearest, code: u32, p: D2) -> Nearest {
 // core reads `p` itself).
 fn nearest_on_outline(lx: u32, p: D2, y: u32) -> u32 {
     var best = Nearest(NONE, D_INF, D_INF);
-    let band0 = table[lx + 12u];
-    let b_first = table[lx + 13u];
-    let b_end = table[lx + 14u];
+    let band0 = tw(lx + 12u);
+    let b_first = tw(lx + 13u);
+    let b_end = tw(lx + 14u);
     let lo = select(0u, y - 2u, y >= 2u) / TILE;
     let hi = (y + 2u) / TILE;
     for (var band = lo; band <= hi; band++) {
@@ -112,11 +112,11 @@ fn nearest_on_outline(lx: u32, p: D2, y: u32) -> u32 {
             continue;
         }
         let row = th(H_BANDS) + (b_first + band - band0) * 2u;
-        for (var e = table[row]; e < table[row + 1u]; e++) {
-            best = outline_try(best, table[th(H_BAND_EDGES) + e], p);
+        for (var e = tw(row); e < tw(row + 1u); e++) {
+            best = outline_try(best, tw(th(H_BAND_EDGES) + e), p);
         }
     }
-    for (var f = table[lx + 10u]; f < table[lx + 11u]; f++) {
+    for (var f = tw(lx + 10u); f < tw(lx + 11u); f++) {
         best = outline_try(best, FLAT_CODE | f, p);
     }
     return best.code;
@@ -150,8 +150,8 @@ fn np_point(i: u32) -> array<vec2<u32>, 3> {
 fn np_turn(h: u32, axis: array<vec2<u32>, 3>, s: vec2<u32>, off_axis: vec2<u32>) -> vec2<u32> {
     let r = th(H_REGISTRY) + h * REG_WORDS;
     let across = np_cross(np_normal(h), axis);
-    let p0 = table[r + 8u];
-    let p1 = table[r + 9u];
+    let p0 = tw(r + 8u);
+    let p1 = tw(r + 9u);
     let first = np_point(p0);
     var lo = D_INF;
     var hi = D_NEG_INF;
@@ -205,9 +205,9 @@ fn near_parallel_records(low: u32, high: u32) -> bool {
 // the others are read as the core reads them.
 fn mask64(lx: u32, x: u32, y: u32) -> u32 {
     var winding: array<i32, 16>;
-    let band0 = table[lx + 12u];
-    let b_first = table[lx + 13u];
-    let b_end = table[lx + 14u];
+    let band0 = tw(lx + 12u);
+    let b_first = tw(lx + 13u);
+    let b_end = tw(lx + 14u);
     let band = y / TILE;
     if (band < band0 || band - band0 >= b_end - b_first) {
         return 0u;
@@ -216,13 +216,13 @@ fn mask64(lx: u32, x: u32, y: u32) -> u32 {
     let top = d_from_u32(y);
     let bottom = d_from_u32(y + 1u);
     let right = d_from_u32(x + 1u);
-    for (var e = table[row]; e < table[row + 1u]; e++) {
-        let w = th(H_EDGES) + table[th(H_BAND_EDGES) + e] * EDGE64_WORDS;
+    for (var e = tw(row); e < tw(row + 1u); e++) {
+        let w = th(H_EDGES) + tw(th(H_BAND_EDGES) + e) * EDGE64_WORDS;
         let x0 = td(w);
         let y0 = td(w + 2u);
         let x1 = td(w + 4u);
         let y1 = td(w + 6u);
-        let dir = bitcast<i32>(table[w + 8u]);
+        let dir = bitcast<i32>(tw(w + 8u));
         if (d_le(y1, top) || d_ge(y0, bottom) || d_ge(d_min(x0, x1), right)) {
             continue;
         }

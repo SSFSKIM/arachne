@@ -25,9 +25,9 @@
 //! batch whose lists met it is thrown away whole and drawn again split.
 //!
 //! **What it refuses.** A prepared frame of another layout version, one stating a need, one with
-//! a labels table; a table past one storage binding; a device below WebGPU's default limits or
-//! without stores from the fragment stage and storage reads in the vertex stage
-//! ([`OpenError::Incapable`]).
+//! a labels table; a resolve table past its [`TABLE_CHUNKS`] storage bindings; a device below
+//! WebGPU's default limits or without stores from the fragment stage and storage reads in the
+//! vertex stage ([`OpenError::Incapable`]).
 
 mod tiles;
 mod upload;
@@ -88,6 +88,13 @@ const SCRATCH_WORDS: u32 = 3 * ROW_WORDS + LOOP_BOUND + 32;
 /// Per pool record (storage): at each order point, the curve or outline segment its fragment's
 /// depth is read at.
 const ROWS_WORDS: u32 = 16;
+/// The storage bindings the resolve's table is split across (`table.wgsl`'s `TABLE_CHUNKS`): one
+/// logical array of words cut at fixed offsets into chunks of one binding each, read through one
+/// accessor (`tw`). The resolve's fragment stage binds WebGPU's default eight storage buffers: the
+/// list heads (with the round's membership), the control words, the work buffer (the pool, its
+/// scratch and its rows), the leaves or traces, and these. At the default 128 MiB binding the table
+/// holds 512 MiB.
+pub const TABLE_CHUNKS: u32 = 4;
 /// One reported leaf's words, and one traced pixel's (`resolve.wgsl`'s `TRACE_WORDS`).
 const LEAF_WORDS: u32 = 4;
 const TRACE_WORDS: u32 = 4 + 38 * LOOP_BOUND + 4 * LOOP_BOUND + 2 * ROW_WORDS * LOOP_BOUND;
@@ -268,16 +275,18 @@ impl Pipelines {
         });
         let resolve_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("drawer resolve"),
+            // Params; the list heads, the control words, the work buffer, the leaves or traces;
+            // the table's TABLE_CHUNKS chunks.
             entries: &[
                 layout_entry(0, S::FRAGMENT, Uniform),
-                layout_entry(1, S::FRAGMENT, ro),
+                layout_entry(1, S::FRAGMENT, rw),
                 layout_entry(2, S::FRAGMENT, rw),
-                layout_entry(3, S::FRAGMENT, ro),
-                layout_entry(4, S::FRAGMENT, ro),
-                layout_entry(5, S::FRAGMENT, rw),
-                layout_entry(6, S::FRAGMENT, rw),
-                layout_entry(7, S::FRAGMENT, rw),
-                layout_entry(8, S::FRAGMENT, rw),
+                layout_entry(3, S::FRAGMENT, rw),
+                layout_entry(4, S::FRAGMENT, rw),
+                layout_entry(5, S::FRAGMENT, ro),
+                layout_entry(6, S::FRAGMENT, ro),
+                layout_entry(7, S::FRAGMENT, ro),
+                layout_entry(8, S::FRAGMENT, ro),
             ],
         });
         let layout_of = |group: &wgpu::BindGroupLayout| {
@@ -379,6 +388,8 @@ pub struct Tuning {
     pub pool_records: Option<u64>,
     /// Each producer's chunk, in bytes, below one storage binding.
     pub chunk_bytes: Option<u64>,
+    /// Each of the resolve table's [`TABLE_CHUNKS`] chunks, in bytes, below one storage binding.
+    pub table_chunk_bytes: Option<u64>,
     /// Batches packed from the counts divided by this (a test's under-counting build): their
     /// lists then meet the pool, are thrown away and drawn again. 0 or 1: as counted.
     pub undercount: u64,
@@ -407,6 +418,9 @@ pub struct DrawStats {
     pub record_bytes: u32,
     /// Storage buffers the producers' rows took.
     pub chunks: u32,
+    /// The resolve's table, in bytes, and the bytes of each of its chunks.
+    pub table_bytes: u64,
+    pub table_chunk_bytes: u64,
     /// Packing and uploading the tables, and drawing them (counting, listing, resolving, reading
     /// back).
     pub upload: Duration,
@@ -616,6 +630,15 @@ fn words_of(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+/// The list heads' words for a frame of `width` by `height`: per pixel its list's head and count,
+/// then per pixel its resolve and flags, then room for a round's membership as the resolve reads
+/// it (`tiles::membership`): a word a tile and, for each tile split to pixels, a word a pixel of
+/// it, so room for every tile split.
+fn pix_words(width: u32, height: u32) -> u64 {
+    let count = Grid::new(width, height).tiles() as u64;
+    3 * u64::from(width) * u64::from(height) + count * (1 + u64::from(tiles::TILE * tiles::TILE))
+}
+
 fn unsupported(what: impl Into<String>) -> DrawError {
     DrawError::Unsupported(what.into())
 }
@@ -637,17 +660,16 @@ impl Drawer {
             return Err(OpenError::Incapable(reason));
         }
         let side = wgpu::Limits::defaults().max_texture_dimension_2d;
-        let pixels = u64::from(width) * u64::from(height);
         if width == 0 || height == 0 || width > side || height > side {
             return Err(OpenError::InvalidSize(format!(
                 "a frame of {width} x {height} does not fit the drawer (1 to {side} a side)"
             )));
         }
-        if pixels * 12 > opened.limits.max_storage_buffer_binding_size {
+        let pix_bytes = pix_words(width, height) * 4;
+        if pix_bytes > opened.limits.max_storage_buffer_binding_size {
             return Err(OpenError::InvalidSize(format!(
-                "a frame of {width} x {height} needs {} bytes of list heads and resolves, past one \
-                 storage binding",
-                pixels * 12
+                "a frame of {width} x {height} needs {pix_bytes} bytes of list heads, resolves and \
+                 membership, past one storage binding"
             )));
         }
         let pipes = opened
@@ -683,7 +705,7 @@ impl Drawer {
             })
         };
         Ok(Drawer {
-            pix: buffer("drawer heads", pixels * 12),
+            pix: buffer("drawer heads", pix_bytes),
             control: buffer("drawer control", CONTROL_WORDS as u64 * 4),
             empty: buffer("drawer empty", 16),
             grid: Grid::new(width, height),
@@ -729,17 +751,19 @@ impl Drawer {
     }
 
     /// The fragment pool's records: what one storage binding holds, or less under [`Tuning`]. The
-    /// resolve's scratch ([`SCRATCH_WORDS`] per record) and its rows ([`ROWS_WORDS`] per record)
-    /// fit one binding each as well: at WebGPU's default binding, the scratch's 640 bytes a record
-    /// bound the pool at 209,715 records.
+    /// pool shares its binding (the work buffer) with the resolve's scratch ([`SCRATCH_WORDS`] per
+    /// record) and its rows ([`ROWS_WORDS`] per record), so a record takes its own bytes and
+    /// theirs: at WebGPU's default binding, 48 + 640 + 64 = 752 bytes a record of the exact arm
+    /// bound the pool at 178,481 records (732 bytes, 183,357, the approximate arm's).
     pub fn pool_records(&self) -> u64 {
-        let per = self
-            .arm
-            .record_bytes()
-            .max(SCRATCH_WORDS * 4)
-            .max(ROWS_WORDS * 4);
-        let most = self.opened.limits.max_storage_buffer_binding_size / u64::from(per);
+        let binding = self.opened.limits.max_storage_buffer_binding_size;
+        let most = binding / u64::from(self.work_record_bytes());
         self.tuning.pool_records.map_or(most, |p| p.clamp(1, most))
+    }
+
+    /// One pool record's bytes in the work buffer: its own, its scratch's and its rows'.
+    fn work_record_bytes(&self) -> u32 {
+        self.arm.record_bytes() + SCRATCH_WORDS * 4 + ROWS_WORDS * 4
     }
 
     /// `prepared` drawn: refused as [`Drawer::draw_data`] refuses.
@@ -748,7 +772,8 @@ impl Drawer {
     }
 
     /// `data` drawn. Refused (`render.unsupported`) for a layout version other than the one it
-    /// reads, a need it does not know, labels placed, a table past a storage binding, a pixel past
+    /// reads, a need it does not know, labels placed, a producer's row past a storage binding, a
+    /// resolve table past its [`TABLE_CHUNKS`] storage bindings, a pixel past
     /// the pool or past [`LOOP_BOUND`] fragments, a path layer with more than [`MOST_EDGES`] edges
     /// reaching into one pixel; [`DrawError::SizeMismatch`] for a frame of another size.
     pub fn draw_data(&mut self, data: &PreparedData) -> Result<Drawn, DrawError> {
@@ -931,7 +956,7 @@ impl Drawer {
         inst: &wgpu::Buffer,
         member: &wgpu::Buffer,
         counters: &wgpu::Buffer,
-        pool: &wgpu::Buffer,
+        pool: (&wgpu::Buffer, u64),
     ) -> wgpu::BindGroup {
         let uniform = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
             buffer: params,
@@ -945,7 +970,12 @@ impl Drawer {
             member.as_entire_binding(),
             counters.as_entire_binding(),
             self.pix.as_entire_binding(),
-            pool.as_entire_binding(),
+            // The pool: the work buffer's first region.
+            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: pool.0,
+                offset: 0,
+                size: NonZeroU64::new(pool.1.max(16)),
+            }),
             self.control.as_entire_binding(),
         ];
         let entries: Vec<wgpu::BindGroupEntry> = entries
@@ -1121,14 +1151,32 @@ impl Drawer {
         let (w, h) = self.size();
         let binding = self.opened.limits.max_storage_buffer_binding_size;
         let chunk_bytes = self.tuning.chunk_bytes.unwrap_or(binding).min(binding);
-        let tables: Tables = upload::pack(data, (chunk_bytes / 4) as usize, (binding / 4) as usize)
-            .map_err(unsupported)?;
+        // The resolve's table in TABLE_CHUNKS chunks of `table_chunk` words, its words indexed by
+        // 32 bits.
+        let table_chunk = (self.tuning.table_chunk_bytes.unwrap_or(binding).min(binding) / 4)
+            .clamp(1, u64::from(u32::MAX) / u64::from(TABLE_CHUNKS));
+        let tables: Tables = upload::pack(
+            data,
+            (chunk_bytes / 4) as usize,
+            (table_chunk * u64::from(TABLE_CHUNKS)) as usize,
+        )
+        .map_err(unsupported)?;
         let chunks: Vec<wgpu::Buffer> = tables
             .chunks
             .iter()
             .map(|c| self.storage("drawer chunk", &c.words))
             .collect::<Result<_, _>>()?;
-        let table = self.storage("drawer resolve table", &tables.resolve)?;
+        let table_parts: Vec<wgpu::Buffer> = tables
+            .resolve
+            .chunks(table_chunk as usize)
+            .map(|part| self.storage("drawer resolve table", part))
+            .collect::<Result<_, _>>()?;
+        // A chunk past the table's end is bound to a buffer of its own: `self.empty` may be bound
+        // writable beside it.
+        let spare = self.storage("drawer resolve table spare", &[])?;
+        let table: Vec<&wgpu::Buffer> = (0..TABLE_CHUNKS as usize)
+            .map(|k| table_parts.get(k).unwrap_or(&spare))
+            .collect();
         self.opened.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.target,
@@ -1150,22 +1198,17 @@ impl Drawer {
         );
         let pool_records = self.pool_records();
         let stride = self.arm.record_words();
-        let pool = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("drawer pool"),
-            size: (pool_records * u64::from(stride) * 4).max(16),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-        let scratch = self.scratch_buffer(
-            "drawer resolve scratch",
-            "the resolve's pairwise orders",
-            pool_records * u64::from(SCRATCH_WORDS) * 4,
+        // The work buffer: the pool (bound alone to the list pass), then the resolve's scratch,
+        // then its rows, each a region of `pool_records` records.
+        let pool_bytes = pool_records * u64::from(stride) * 4;
+        let scratch_at = pool_records * u64::from(stride);
+        let rows_at = scratch_at + pool_records * u64::from(SCRATCH_WORDS);
+        let work = self.scratch_buffer(
+            "drawer work",
+            "the pool with the resolve's scratch and rows",
+            pool_records * u64::from(self.work_record_bytes()),
         )?;
-        let rows = self.scratch_buffer(
-            "drawer resolve rows",
-            "the resolve's rows",
-            pool_records * u64::from(ROWS_WORDS) * 4,
-        )?;
+        let pool = (&work, pool_bytes);
         let pixels = u64::from(w) * u64::from(h);
         // A traced window's pixels, written once by the batch that holds each, read at the end.
         let trace_out = match ask {
@@ -1271,7 +1314,7 @@ impl Drawer {
                     &every_buffers[k],
                     &self.empty,
                     &counters,
-                    &pool,
+                    pool,
                 )
             })
             .collect();
@@ -1327,7 +1370,7 @@ impl Drawer {
                         &every_buffers[k],
                         &member,
                         &counters,
-                        &pool,
+                        pool,
                     )
                 })
                 .collect();
@@ -1373,12 +1416,14 @@ impl Drawer {
             pool_records,
             record_bytes: self.arm.record_bytes(),
             chunks: tables.chunks.len() as u32,
+            table_bytes: tables.resolve.len() as u64 * 4,
+            table_chunk_bytes: table_chunk * 4,
             ..DrawStats::default()
         };
         let mut lists = window.map(|_| BTreeMap::new());
         let resolve_slot = |b: u32| -> [u32; 16] {
             let mut p = [0u32; 16];
-            p[..10].copy_from_slice(&[
+            p[..14].copy_from_slice(&[
                 w,
                 h,
                 grid.tiles_x,
@@ -1389,6 +1434,10 @@ impl Drawer {
                 win[1],
                 win[2],
                 win[3],
+                table_chunk as u32,
+                scratch_at as u32,
+                rows_at as u32,
+                (3 * pixels) as u32,
             ]);
             p
         };
@@ -1399,6 +1448,10 @@ impl Drawer {
                 self.round(&tables, left.make_contiguous(), ask == Ask::Leaves)?;
             let pending: Vec<Vec<Region>> = left.drain(..take).collect();
             let member = self.storage("drawer member", &m.words)?;
+            // The resolve reads the membership from the list heads' room for it (`pix_words`).
+            self.opened
+                .queue
+                .write_buffer(&self.pix, 3 * pixels * 4, bytemuck::cast_slice(&m.words));
             let n = tables.chunks.len();
             let mut slots = Vec::with_capacity(pending.len() * (n + 1));
             let mut inst_buffers = Vec::with_capacity(n);
@@ -1446,12 +1499,11 @@ impl Drawer {
                         &inst_buffers[k],
                         &member,
                         &self.empty,
-                        &pool,
+                        pool,
                     )
                 })
                 .collect();
-            let resolve_group =
-                self.resolve_group(&params, &member, &pool, &table, &scratch, &rows, out_buffer);
+            let resolve_group = self.resolve_group(&params, &work, &table, out_buffer);
             let batch_stats = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("drawer batch stats"),
                 size: pending.len() as u64 * 8,
@@ -1479,7 +1531,7 @@ impl Drawer {
                 );
                 if let (Some(window), Some(lists)) = (window, lists.as_mut()) {
                     let done = std::mem::replace(&mut encoder, self.encoder());
-                    self.trace(done, data, &m, b as u32, &pool, window, lists)?;
+                    self.trace(done, data, &m, b as u32, &work, window, lists)?;
                 }
                 let mut pass = self.pass(&mut encoder);
                 pass.set_pipeline(&self.pipes.resolve[self.arm.index()]);
@@ -1620,15 +1672,11 @@ impl Drawer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn resolve_group(
         &self,
         params: &wgpu::Buffer,
-        member: &wgpu::Buffer,
-        pool: &wgpu::Buffer,
-        table: &wgpu::Buffer,
-        scratch: &wgpu::Buffer,
-        rows: &wgpu::Buffer,
+        work: &wgpu::Buffer,
+        table: &[&wgpu::Buffer],
         out: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         let uniform = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
@@ -1638,14 +1686,14 @@ impl Drawer {
         });
         let entries = [
             uniform,
-            member.as_entire_binding(),
             self.pix.as_entire_binding(),
-            pool.as_entire_binding(),
-            table.as_entire_binding(),
             self.control.as_entire_binding(),
-            scratch.as_entire_binding(),
-            rows.as_entire_binding(),
+            work.as_entire_binding(),
             out.as_entire_binding(),
+            table[0].as_entire_binding(),
+            table[1].as_entire_binding(),
+            table[2].as_entire_binding(),
+            table[3].as_entire_binding(),
         ];
         let entries: Vec<wgpu::BindGroupEntry> = entries
             .into_iter()
@@ -1664,7 +1712,8 @@ impl Drawer {
             })
     }
 
-    /// Batch `batch`'s lists, read back after its list pass, for the pixels of `window` it holds.
+    /// Batch `batch`'s lists, read back after its list pass, for the pixels of `window` it holds
+    /// (`pool` the work buffer, the pool its first region).
     #[allow(clippy::too_many_arguments)]
     fn trace(
         &self,
@@ -1829,6 +1878,7 @@ mod tests {
         assert_eq!(constant(&resolve, "ROW_WORDS"), ROW_WORDS);
         assert_eq!(constant(&resolve, "SCRATCH_WORDS"), SCRATCH_WORDS);
         assert_eq!(constant(&resolve, "ROWS_WORDS"), ROWS_WORDS);
+        assert_eq!(constant(&resolve, "TABLE_CHUNKS"), TABLE_CHUNKS);
         assert_eq!(constant(&resolve, "LEAF_WORDS"), LEAF_WORDS);
         assert_eq!(constant(&resolve, "TRACE_WORDS"), TRACE_WORDS);
         assert_eq!(constant(&resolve, "MODE_LEAVES"), MODE_LEAVES);

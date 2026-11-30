@@ -15,7 +15,8 @@
 //! input sequence whichever order their lists arrive in. With no core reference, two crossing
 //! see-through height fields whose triangles are listed from another start draw the same frame and
 //! leaves at every pixel, as do two linked see-through tori wherever the core's own frame and leaves
-//! hold still. At a sample a fill's edge passes within a hair of, the fringe's depths are the core's.
+//! hold still, and a resolve table split across its bindings draws what it draws whole. At a
+//! sample a fill's edge passes within a hair of, the fringe's depths are the core's.
 
 mod drawer_support;
 
@@ -865,4 +866,66 @@ fn at_an_order_point_on_a_fill_s_edge_the_fringe_reads_the_core_s_depths() {
         core_pixel,
         ours.get(&(x, y)).expect("the drawer traces the pixel"),
     );
+}
+
+/// The resolve's table split across its bindings in chunks of an odd number of words, so that it
+/// spans all four: on two of the stress streams (a path's outline and edges; two curves) and on a
+/// see-through sphere dense enough that the first boundary falls inside an item's row, the frame,
+/// the resolves, the flags and the leaves are the unsplit draw's, byte for byte. A table past what
+/// its chunks hold together is refused by name, with its size.
+#[test]
+fn the_resolve_table_split_across_its_bindings_draws_what_it_draws_whole() {
+    let mut cases: Vec<(String, u32, u32, Stream)> = scenes()
+        .into_iter()
+        .filter(|(n, ..)| n == "line-on-mesh" || n == "lines-crossing-on-no-identity")
+        .collect();
+    assert_eq!(cases.len(), 2);
+    let ball = probes::sphere([0.1, -0.2, 0.2], 2.0, 30, 60);
+    let rec = probes::mesh_record(1, &ball, BLUE, false);
+    cases.push(("dense-see-through-sphere".into(), W, H, stream_of(view(), &[(ball, rec)])));
+    for (name, w, h, stream) in &cases {
+        let core = core_frame(stream, *w, *h).unwrap();
+        let mut d = drawer(*w, *h);
+        let whole = d.draw_reported(&core.data).unwrap();
+        let bytes = whole.drawn.stats.table_bytes;
+        assert!(bytes <= whole.drawn.stats.table_chunk_bytes, "{name}: one chunk holds it whole");
+        let words = bytes / 4;
+        let chunk = words.div_ceil(4) | 1;
+        assert!(3 * chunk < words && words <= 4 * chunk, "{name}: {words} words, chunks of {chunk}");
+        if name.starts_with("dense") {
+            // The items' rows, 24 words each, start at word 24: an odd boundary is no row's start.
+            let items = core.data.triangles.len() + core.data.layers.len() + core.data.blocks.len();
+            assert!(
+                chunk < 24 + 24 * items as u64,
+                "{name}: {items} items, chunks of {chunk} words"
+            );
+        }
+        d.tune(Tuning {
+            table_chunk_bytes: Some(chunk * 4),
+            ..Tuning::default()
+        });
+        let split = d.draw_reported(&core.data).unwrap();
+        let what = format!("{name}: a table of {words} words in chunks of {chunk}");
+        assert_eq!(split.drawn.stats.table_bytes, bytes, "{what}");
+        assert_eq!(split.drawn.stats.table_chunk_bytes, chunk * 4, "{what}");
+        assert!(split.drawn.rgba == whole.drawn.rgba, "{what}: the bytes differ");
+        assert!(split.drawn.resolves == whole.drawn.resolves, "{what}: the resolves differ");
+        assert!(split.drawn.flags == whole.drawn.flags, "{what}: the flags differ");
+        assert!(split.leaves == whole.leaves, "{what}: the leaves differ");
+        println!("{what}: {} leaves, the same", whole.leaves.len());
+
+        // Chunks that hold one word less than the table together.
+        d.tune(Tuning {
+            table_chunk_bytes: Some((words - 1) / 4 * 4),
+            ..Tuning::default()
+        });
+        match d.draw_data(&core.data) {
+            Err(arachne_gpu::DrawError::Unsupported(why)) => assert!(
+                why.contains(&format!("the resolve's table takes {bytes} bytes")),
+                "{name}: {why}"
+            ),
+            Err(other) => panic!("{name}: not a refusal: {other}"),
+            Ok(_) => panic!("{name}: drawn past what the table's chunks hold"),
+        }
+    }
 }

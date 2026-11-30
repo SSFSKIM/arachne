@@ -167,15 +167,15 @@ struct CV_Near {
 }
 
 fn cv_near(cr: u32, x: u32, y: u32, cx: vec2<u32>, cy: vec2<u32>) -> CV_Near {
-    let t = (y / TILE) * table[cr + 4u] + x / TILE;
-    let at = th(H_TILE_STARTS) + table[cr + 6u] + t;
-    let lo = table[at];
-    let hi = table[at + 1u];
+    let t = (y / TILE) * tw(cr + 4u) + x / TILE;
+    let at = th(H_TILE_STARTS) + tw(cr + 6u) + t;
+    let lo = tw(at);
+    let hi = tw(at + 1u);
     let margin = td(cr + 2u);
     var has = false;
     var n2 = CV_INF;
     for (var j = lo; j < hi; j++) {
-        let s = table[th(H_TILED) + j];
+        let s = tw(th(H_TILED) + j);
         let g = cv_seg(s);
         let x0 = d_sub(d_min(g.a0, g.b0), margin);
         let y0 = d_sub(d_min(g.a1, g.b1), margin);
@@ -199,7 +199,7 @@ struct CV_Scan {
 
 fn cv_scan_seg(sc: CV_Scan, j: u32) -> u32 {
     if (sc.tiled) {
-        return table[th(H_TILED) + j];
+        return tw(th(H_TILED) + j);
     }
     return j;
 }
@@ -213,7 +213,7 @@ fn cv_in_scan(sc: CV_Scan, q: u32) -> bool {
     var hi = sc.hi;
     while (lo < hi) {
         let mid = lo + (hi - lo) / 2u;
-        let v = table[th(H_TILED) + mid];
+        let v = tw(th(H_TILED) + mid);
         if (v == q) {
             return true;
         }
@@ -239,7 +239,7 @@ fn cv_scan(cr: u32, nr: CV_Near, cx: vec2<u32>, cy: vec2<u32>, body: vec2<u32>) 
             return CV_Scan(true, nr.lo, nr.hi);
         }
     }
-    return CV_Scan(false, table[cr], table[cr + 1u]);
+    return CV_Scan(false, tw(cr), tw(cr + 1u));
 }
 
 // The box of pixel `(x, y)`'s reads (its sub-samples and its centre) and how far the furthest
@@ -298,7 +298,7 @@ struct CV_Set {
 
 // Every segment of the curve at `cr`, unfiltered (the core's empty candidate list).
 fn cv_every(cr: u32) -> CV_Set {
-    return CV_Set(CV_Scan(false, table[cr], table[cr + 1u]), false, CV_ZERO, false, CV_ZERO);
+    return CV_Set(CV_Scan(false, tw(cr), tw(cr + 1u)), false, CV_ZERO, false, CV_ZERO);
 }
 
 // Whether a segment of the set's range passes its filters.
@@ -379,7 +379,7 @@ fn curve_read(layer: u32, x: u32, y: u32) -> CurveRead {
         res.seg[k] = NONE;
     }
     let lx = th(H_LX) + layer * LX_WORDS;
-    let c = table[lx];
+    let c = tw(lx);
     if (c == NONE) {
         return res;
     }
@@ -486,11 +486,11 @@ struct CV_Ctx {
 // `Centreline::slack_bound`. The splits are ordered by `total_cmp`; `partition_point` runs as
 // Rust's `binary_search_by` runs (the same answer as any search on a partitioned list).
 fn cv_slack_bound(cr: u32, shift: vec2<u32>) -> vec2<u32> {
-    if (table[cr + 8u] == table[cr + 9u]) {
+    if (tw(cr + 8u) == tw(cr + 9u)) {
         return CV_ZERO;
     }
-    let lo = table[cr + 10u];
-    let n = table[cr + 11u] - lo;
+    let lo = tw(cr + 10u);
+    let n = tw(cr + 11u) - lo;
     let lim = d_mul(CV_JOINS, shift);
     var k = 0u;
     if (n > 0u) {
@@ -524,8 +524,8 @@ struct CV_Slack {
 
 fn cv_slack(cx: CV_Ctx, s: u32) -> CV_Slack {
     let none = CV_Slack(CV_ZERO, CV_ZERO, false);
-    let lo = table[cx.cr + 8u];
-    let n = table[cx.cr + 9u] - lo;
+    let lo = tw(cx.cr + 8u);
+    let n = tw(cx.cr + 9u) - lo;
     if (n == 0u) {
         return none;
     }
@@ -534,19 +534,19 @@ fn cv_slack(cx: CV_Ctx, s: u32) -> CV_Slack {
     while (size > 1u) {
         let half = size / 2u;
         let mid = base + half;
-        if (!(table[th(H_JOINTS) + (lo + mid) * JOINT_WORDS] > s)) {
+        if (!(tw(th(H_JOINTS) + (lo + mid) * JOINT_WORDS) > s)) {
             base = mid;
         }
         size -= half;
     }
     let row = th(H_JOINTS) + (lo + base) * JOINT_WORDS;
-    if (table[row] != s) {
+    if (tw(row) != s) {
         return none;
     }
     let gap = td(row + 1u);
     let tol = td(row + 3u);
     let key = d_mul(d_add(CV_ONE, cx.share), td(row + 5u));
-    if (table[row + 7u] == 0u) {
+    if (tw(row + 7u) == 0u) {
         return CV_Slack(gap, key, true);
     }
     if (d_le(d_sub(gap, tol), d_mul(CV_JOINS, cx.shift))) {
@@ -557,7 +557,7 @@ fn cv_slack(cx: CV_Ctx, s: u32) -> CV_Slack {
 
 // `Centreline::step` of segment `s`: how far a step of its cubic's piece count may move a read.
 fn cv_step(cx: CV_Ctx, s: u32) -> vec2<u32> {
-    let c = table[cv_row(s) + 18u];
+    let c = tw(cv_row(s) + 18u);
     if (c == NONE) {
         return CV_ZERO;
     }
@@ -770,7 +770,7 @@ fn cv_slide_under(cx: CV_Ctx, ks: CV_Set, b: CV_Box, p0: vec2<u32>, p1: vec2<u32
                     if (!past) {
                         continue;
                     }
-                    q = table[cv_row(s) + 15u + t];
+                    q = tw(cv_row(s) + 15u + t);
                     if (q == NONE || !cv_member(ks, b, q)) {
                         continue;
                     }
@@ -853,7 +853,7 @@ fn cv_slide_under(cx: CV_Ctx, ks: CV_Set, b: CV_Box, p0: vec2<u32>, p1: vec2<u32
 fn curve_own(layer: u32, x: u32, y: u32) -> vec2<u32> {
     let lx = th(H_LX) + layer * LX_WORDS;
     let own = td(lx + 4u);
-    let c = table[lx];
+    let c = tw(lx);
     if (c == NONE) {
         return own;
     }
@@ -864,7 +864,7 @@ fn curve_own(layer: u32, x: u32, y: u32) -> vec2<u32> {
     let scale = td(cr + 14u);
     let body = td(lx + 2u);
     let shift = td(lx + 6u);
-    let ctx = CV_Ctx(cr, scale, body, shift, own, cv_slack_bound(cr, shift), (table[lx + 1u] & 1u) != 0u);
+    let ctx = CV_Ctx(cr, scale, body, shift, own, cv_slack_bound(cr, shift), (tw(lx + 1u) & 1u) != 0u);
     let cx = sample_x(x, 16u);
     let cy = sample_y(y, 16u);
     let b = cv_box(x, y);

@@ -36,33 +36,34 @@ struct Params {
     wy0: u32,
     wx1: u32,
     wy1: u32,
-    pad0: u32,
-    pad1: u32,
-    pad2: u32,
-    pad3: u32,
+    // The table's words per chunk (`table.wgsl`'s `tw`).
+    table_chunk: u32,
+    // Where `work`'s scratch and rows regions start, and `pix`'s membership.
+    scratch_at: u32,
+    rows_at: u32,
+    member_at: u32,
     pad4: u32,
     pad5: u32,
 }
 
 @group(0) @binding(0) var<uniform> P: Params;
-@group(0) @binding(1) var<storage, read> member: array<u32>;
 // Per pixel its list's head and count (`lists.wgsl`), then from word 2 * width * height, per
-// pixel its resolve (0 background, 1 fast, 2 coverage, 3 sample) | its flags << 8.
-@group(0) @binding(2) var<storage, read_write> pix: array<u32>;
-@group(0) @binding(3) var<storage, read> pool: array<u32>;
-// `table` is binding 4 (`table.wgsl`).
-@group(0) @binding(5) var<storage, read_write> control: array<atomic<u32>>;
-// Per record of the pool, SCRATCH_WORDS: its fragment's rows of the pixel's pairwise orders (in
-// front, strong); for the first fragment of a leaf, the leaf's row of the contributor report's
-// `before`; its word for each other fragment of the pixel, what `relation` read at each order
-// point (REL_AT); its 16 depths (DEPTH_AT).
-@group(0) @binding(6) var<storage, read_write> scratch: array<u32>;
-// Per record of the pool, ROWS_WORDS: at each order point, the curve segment its depth is read
-// on (a stroke's), or the outline segment its fringe is read at (`outline.wgsl`; NONE: at the
-// point itself).
-@group(0) @binding(7) var<storage, read_write> rows: array<u32>;
+// pixel its resolve (0 background, 1 fast, 2 coverage, 3 sample) | its flags << 8; then from word
+// P.member_at, the round's membership (`tiles::membership`): per tile its batch, or SPLIT and
+// where its pixels' batches start (from P.member_at).
+@group(0) @binding(1) var<storage, read_write> pix: array<u32>;
+@group(0) @binding(2) var<storage, read_write> control: array<atomic<u32>>;
+// Per pool record, in three regions: from word 0 the pool itself (STRIDE words a record, as the
+// list pass wrote them); from P.scratch_at, SCRATCH_WORDS: its fragment's rows of the pixel's
+// pairwise orders (in front, strong); for the first fragment of a leaf, the leaf's row of the
+// contributor report's `before`; its word for each other fragment of the pixel, what `relation`
+// read at each order point (REL_AT); its 16 depths (DEPTH_AT); from P.rows_at, ROWS_WORDS: at each
+// order point, the curve segment its depth is read on (a stroke's), or the outline segment its
+// fringe is read at (`outline.wgsl`; NONE: at the point itself).
+@group(0) @binding(3) var<storage, read_write> work: array<u32>;
 // The leaves (LEAF_WORDS each) or the window's traces (TRACE_WORDS a pixel).
-@group(0) @binding(8) var<storage, read_write> out: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out: array<u32>;
+// The table's chunks are bindings 5 to 8 (`table.wgsl`).
 
 override STRIDE: u32 = 12u;
 
@@ -249,7 +250,7 @@ fn cov8(i: u32, k: u32) -> u32 {
     if (is_full(i)) {
         return 255u;
     }
-    let word = pool[F[i].rec * STRIDE + 8u + k / 4u];
+    let word = work[F[i].rec * STRIDE + 8u + k / 4u];
     return (word >> (8u * (k % 4u))) & 255u;
 }
 
@@ -258,7 +259,7 @@ fn coverage8(i: u32) -> u32 {
     if (!is_area(i)) {
         return (countOneBits(F[i].cov & 0xffffu) * 255u + 8u) / 16u;
     }
-    return coverage_byte(pool[F[i].rec * STRIDE + 7u]);
+    return coverage_byte(work[F[i].rec * STRIDE + 7u]);
 }
 
 fn mask_of(i: u32) -> u32 {
@@ -293,7 +294,7 @@ fn is_path(i: u32) -> bool {
 }
 
 fn ident(i: u32, s: u32) -> u32 {
-    return table[item(i) + 12u + s];
+    return tw(item(i) + 12u + s);
 }
 
 fn snap_of(i: u32) -> vec2<u32> {
@@ -305,7 +306,7 @@ fn wide_of(i: u32) -> vec2<u32> {
 }
 
 fn record_of(i: u32) -> u32 {
-    return table[item(i) + 20u];
+    return tw(item(i) + 20u);
 }
 
 fn fill_of(i: u32) -> u32 {
@@ -313,7 +314,7 @@ fn fill_of(i: u32) -> u32 {
 }
 
 fn rows_at(i: u32, k: u32) -> u32 {
-    return rows[F[i].rec * ROWS_WORDS + k];
+    return work[P.rows_at + F[i].rec * ROWS_WORDS + k];
 }
 
 // `composite::shared_identity`: where in `a`'s identities lies the first one `b` holds too; NONE.
@@ -396,7 +397,7 @@ fn depth_word(i: u32, k: u32) -> u32 {
 
 fn stored_depth(i: u32, k: u32) -> vec2<u32> {
     let w = depth_word(i, k);
-    return vec2<u32>(scratch[w], scratch[w + 1u]);
+    return vec2<u32>(work[P.scratch_at + w], work[P.scratch_at + w + 1u]);
 }
 
 // Where `a` is read against `b` on a plane both lie on (`Depths::against`): its path layer's
@@ -411,11 +412,11 @@ fn against_row(a: u32, b: u32) -> u32 {
         return NONE;
     }
     let lx = lx_of(a);
-    let bits = table[lx + 1u] >> 4u;
+    let bits = tw(lx + 1u) >> 4u;
     if (((bits >> s) & 1u) == 0u) {
         return NONE;
     }
-    return th(H_ON_PLANE) + (table[lx + 15u] + countOneBits(bits & ((1u << s) - 1u))) * 8u;
+    return th(H_ON_PLANE) + (tw(lx + 15u) + countOneBits(bits & ((1u << s) - 1u))) * 8u;
 }
 
 struct Read {
@@ -583,14 +584,14 @@ fn relation32(a: u32, b: u32, k: u32) -> u32 {
     }
     let ta = item(a);
     let tb = item(b);
-    if (table[ta + 4u] == table[tb + 4u] && table[ta + 5u] == table[tb + 5u]
-        && table[ta + 6u] == table[tb + 6u] && table[ta + 7u] == table[tb + 7u]
-        && table[ta + 8u] == table[tb + 8u] && table[ta + 9u] == table[tb + 9u]
+    if (tw(ta + 4u) == tw(tb + 4u) && tw(ta + 5u) == tw(tb + 5u)
+        && tw(ta + 6u) == tw(tb + 6u) && tw(ta + 7u) == tw(tb + 7u)
+        && tw(ta + 8u) == tw(tb + 8u) && tw(ta + 9u) == tw(tb + 9u)
         && d_is_finite(td(ta + 4u)) && d_is_finite(td(ta + 6u)) && d_is_finite(td(ta + 8u))) {
         return R_TIE;
     }
-    let wa = vec3<u32>(table[ta + 21u], table[ta + 22u], table[ta + 23u]);
-    let wb = vec3<u32>(table[tb + 21u], table[tb + 22u], table[tb + 23u]);
+    let wa = vec3<u32>(tw(ta + 21u), tw(ta + 22u), tw(ta + 23u));
+    let wb = vec3<u32>(tw(tb + 21u), tw(tb + 22u), tw(tb + 23u));
     if (!(f32_below(wa.x, 40u) && f32_below(wa.y, 40u) && f32_below(wa.z, 40u)
         && f32_below(wb.x, 40u) && f32_below(wb.y, 40u) && f32_below(wb.z, 40u)
         && f64_below(F[a].err, 40u) && f64_below(F[b].err, 40u)
@@ -647,14 +648,14 @@ fn rel_word(a: u32, b: u32) -> u32 {
 }
 
 fn at_sample(a: u32, b: u32, k: u32) -> u32 {
-    let r = scratch[rel_word(a, b)];
+    let r = work[P.scratch_at + rel_word(a, b)];
     if (own_layers(a, b) || ((r >> k) & 1u) != 0u) {
         return painted(a, b);
     }
     if (((r >> (16u + k)) & 1u) != 0u) {
         return 0u;
     }
-    return select(1u, 2u, ((scratch[rel_word(b, a)] >> (16u + k)) & 1u) != 0u);
+    return select(1u, 2u, ((work[P.scratch_at + rel_word(b, a)] >> (16u + k)) & 1u) != 0u);
 }
 
 // The sub-sample orders as the resolve reads them (`front_at`, `behind_at`, `strong_at`): flat,
@@ -681,7 +682,7 @@ fn strong_at(a: u32, b: u32, k: u32) -> bool {
     if (flat) {
         return false;
     }
-    return covers(a, k) && covers(b, k) && !own_layers(a, b) && ((scratch[rel_word(a, b)] >> k) & 1u) == 0u;
+    return covers(a, k) && covers(b, k) && !own_layers(a, b) && ((work[P.scratch_at + rel_word(a, b)] >> k) & 1u) == 0u;
 }
 
 // The pixel's pairwise orders, in the scratch region of each fragment's record: row `a` (at
@@ -692,12 +693,12 @@ fn pair_word(table_: u32, a: u32, b: u32) -> u32 {
 }
 
 fn bit_of(table_: u32, a: u32, b: u32) -> bool {
-    return ((scratch[pair_word(table_, a, b)] >> (b % 32u)) & 1u) != 0u;
+    return ((work[P.scratch_at + pair_word(table_, a, b)] >> (b % 32u)) & 1u) != 0u;
 }
 
 fn set_bit(table_: u32, a: u32, b: u32) {
     let w = pair_word(table_, a, b);
-    scratch[w] |= 1u << (b % 32u);
+    work[P.scratch_at + w] |= 1u << (b % 32u);
 }
 
 // Each pair's order at the pixel (`order::shared`, `Shared::decided`): flat, paint order;
@@ -709,10 +710,10 @@ fn set_bit(table_: u32, a: u32, b: u32) {
 fn pair_orders() {
     for (var a = 0u; a < n; a++) {
         for (var w = 0u; w < PAIR_STRIDE; w++) {
-            scratch[F[a].rec * SCRATCH_WORDS + w] = 0u;
+            work[P.scratch_at + F[a].rec * SCRATCH_WORDS + w] = 0u;
         }
         for (var b = 0u; b < n; b++) {
-            scratch[rel_word(a, b)] = 0u;
+            work[P.scratch_at + rel_word(a, b)] = 0u;
         }
     }
     for (var a = 0u; a < n; a++) {
@@ -750,8 +751,8 @@ fn pair_orders() {
                         }
                     }
                 }
-                scratch[rel_word(a, b)] = ab;
-                scratch[rel_word(b, a)] = ba;
+                work[P.scratch_at + rel_word(a, b)] = ab;
+                work[P.scratch_at + rel_word(b, a)] = ba;
                 if (both > 0u && !own_layers(a, b) && (a_front > 0u || b_front > 0u)) {
                     strong = true;
                     if (b_front == 0u) {
@@ -795,7 +796,7 @@ fn setup() {
             F[i].own = curve_own(F[i].row, pxu, pyu);
             let r = curve_read(F[i].row, pxu, pyu);
             for (var k = 0u; k < 16u; k++) {
-                rows[F[i].rec * ROWS_WORDS + k] = r.seg[k];
+                work[P.rows_at + F[i].rec * ROWS_WORDS + k] = r.seg[k];
             }
             F[i].err = r.err;
             continue;
@@ -827,7 +828,7 @@ fn setup() {
                     }
                 }
                 if (k < 16u) {
-                    rows[F[i].rec * ROWS_WORDS + k] = code;
+                    work[P.rows_at + F[i].rec * ROWS_WORDS + k] = code;
                 }
                 rounding = d_max(rounding, read_error(a, b, c, q.x, q.y));
             }
@@ -898,12 +899,12 @@ fn flat_pixel() -> bool {
             continue;
         }
         let lx = lx_of(i);
-        let bits = table[lx + 1u] >> 4u;
+        let bits = tw(lx + 1u) >> 4u;
         for (var s = 0u; s < 4u; s++) {
             if (((bits >> s) & 1u) == 0u) {
                 continue;
             }
-            let row = th(H_ON_PLANE) + (table[lx + 15u] + countOneBits(bits & ((1u << s) - 1u))) * 8u;
+            let row = th(H_ON_PLANE) + (tw(lx + 15u) + countOneBits(bits & ((1u << s) - 1u))) * 8u;
             for (var k = 0u; k < 16u; k++) {
                 let d = d_add(plane_at(td(row), td(row + 2u), td(row + 4u), spx(k), spy(k)), D_ZERO);
                 if (!d_eq(d, first[k])) {
@@ -934,7 +935,7 @@ fn need(i: u32) {
 fn flat_quick() -> u32 {
     var open = false;
     for (var i = 0u; i < n; i++) {
-        if (is_path(i) && (table[lx_of(i) + 1u] >> 4u) != 0u) {
+        if (is_path(i) && (tw(lx_of(i) + 1u) >> 4u) != 0u) {
             open = true;
         }
         if (i == 0u) {
@@ -1004,8 +1005,8 @@ fn orders(tracing: bool) {
             for (var k = 0u; k < 16u; k++) {
                 let d = base_depth(i, k);
                 let w = depth_word(i, k);
-                scratch[w] = d.x;
-                scratch[w + 1u] = d.y;
+                work[P.scratch_at + w] = d.x;
+                work[P.scratch_at + w + 1u] = d.y;
             }
             F[i].flags |= DEPTHS_READ;
         }
@@ -1408,11 +1409,11 @@ fn resolve(bg: vec4<u32>) -> Resolved {
 // reporting its own object, else its record's object and its entry's part.
 fn leaf_key(i: u32) -> vec2<u32> {
     let e = th(H_ENTRIES) + F[i].order * 4u;
-    let per = table[e + 2u];
+    let per = tw(e + 2u);
     if (per > 0u) {
-        return vec2<u32>(table[th(H_ENTRY_OBJECTS) + table[e + 3u] + F[i].sub / per], 0u);
+        return vec2<u32>(tw(th(H_ENTRY_OBJECTS) + tw(e + 3u) + F[i].sub / per), 0u);
     }
-    return vec2<u32>(table[e], table[e + 1u]);
+    return vec2<u32>(tw(e), tw(e + 1u));
 }
 
 // The lanes the leaves reuse once the colour is made: each fragment's leaf; each leaf's first
@@ -1439,7 +1440,7 @@ fn before_word(a: u32, b: u32) -> u32 {
 }
 
 fn is_before(a: u32, b: u32) -> bool {
-    return ((scratch[before_word(a, b)] >> (b % 32u)) & 1u) != 0u;
+    return ((work[P.scratch_at + before_word(a, b)] >> (b % 32u)) & 1u) != 0u;
 }
 
 // `of_pixel_placed`'s `centre`: by the nearest place in the pixel's one order, then by leaf.
@@ -1479,7 +1480,7 @@ fn leaves(p: u32) {
     } else {
         for (var l = 0u; l < nl; l++) {
             for (var w = 0u; w < ROW_WORDS; w++) {
-                scratch[F[lane(L_FIRST, l)].rec * SCRATCH_WORDS + 2u * ROW_WORDS + w] = 0u;
+                work[P.scratch_at + F[lane(L_FIRST, l)].rec * SCRATCH_WORDS + 2u * ROW_WORDS + w] = 0u;
             }
         }
         // Each order point's fragments as the sample resolve ranks them, front to back: a leaf
@@ -1509,7 +1510,7 @@ fn leaves(p: u32) {
                 for (var r = q + 1u; r < m; r++) {
                     let lb = lane(L_OF, lane(RK_OUT, r));
                     if (lb != l) {
-                        scratch[before_word(l, lb)] |= 1u << (lb % 32u);
+                        work[P.scratch_at + before_word(l, lb)] |= 1u << (lb % 32u);
                     }
                 }
             }
@@ -1668,7 +1669,7 @@ fn trace(code: u32) {
     for (var i = 0u; i < n; i++) {
         let w = base + 4u + 42u * N + i * PAIR_STRIDE;
         for (var q = 0u; q < PAIR_STRIDE; q++) {
-            out[w + q] = select(0u, scratch[F[i].rec * SCRATCH_WORDS + q], n > 1u);
+            out[w + q] = select(0u, work[P.scratch_at + F[i].rec * SCRATCH_WORDS + q], n > 1u);
         }
     }
 }
@@ -1680,19 +1681,19 @@ fn sequence_key(f: Frag) -> u32 {
 
 fn load(i: u32, rec: u32) {
     let at = rec * STRIDE;
-    let it = pool[at + 1u];
+    let it = work[at + 1u];
     let kind = it >> 30u;
     let row = it & 0x3fffffffu;
     let t = th(kind) + row * RES_WORDS;
-    let tflags = table[t + 3u];
+    let tflags = tw(t + 3u);
     var f: Frag;
     f.rec = rec;
     f.row = row;
-    f.order = table[t];
-    f.sub = select(table[t + 1u], pool[at + 2u], kind == KIND_BLOCK);
-    f.surface = table[t + 2u];
-    f.colour = pool[at + 3u];
-    let mf = pool[at + 4u];
+    f.order = tw(t);
+    f.sub = select(tw(t + 1u), work[at + 2u], kind == KIND_BLOCK);
+    f.surface = tw(t + 2u);
+    f.colour = work[at + 3u];
+    let mf = work[at + 4u];
     f.flags = (kind << 24u) | (mf & (AREA | FULL)) | select(0u, OPAQUE, (f.colour >> 24u) == 255u)
         | select(0u, CURVE, (tflags & T_CURVE) != 0u) | select(PASS_TRANSPARENT, 0u, (tflags & T_OPAQUE) != 0u);
     if ((mf & AREA) != 0u) {
@@ -1701,7 +1702,7 @@ fn load(i: u32, rec: u32) {
         } else {
             var bits = 0u;
             for (var k = 0u; k < 16u; k++) {
-                let word = pool[at + 8u + k / 4u];
+                let word = work[at + 8u + k / 4u];
                 if (((word >> (8u * (k % 4u))) & 255u) != 0u) {
                     bits |= 1u << k;
                 }
@@ -1722,8 +1723,8 @@ fn plain(f: Frag) -> bool {
     let t = th(f.flags >> 24u) + f.row * RES_WORDS;
     return (f.flags & (PASS_TRANSPARENT | AREA)) == 0u && (f.flags & OPAQUE) != 0u
         && (f.cov & 0xffffu) == 0xffffu && f.surface == 0u && (f.flags >> 24u) != KIND_LAYER
-        && table[t + 12u] == 0u && table[t + 13u] == 0u && table[t + 14u] == 0u && table[t + 15u] == 0u
-        && table[t + 20u] == 0u && d_eq(td(t + 18u), D_NEG_INF);
+        && tw(t + 12u) == 0u && tw(t + 13u) == 0u && tw(t + 14u) == 0u && tw(t + 15u) == 0u
+        && tw(t + 20u) == 0u && d_eq(td(t + 18u), D_NEG_INF);
 }
 
 // `composite::repeats`: one record's, one producer's, at one depth plane with one bound and one
@@ -1734,7 +1735,7 @@ fn repeats(a: Frag, b: Frag) -> bool {
     return a.order == b.order && a.sub != b.sub && (a.flags >> 24u) == (b.flags >> 24u)
         && d_eq(td(ta + 4u), td(tb + 4u)) && d_eq(td(ta + 6u), td(tb + 6u))
         && d_eq(td(ta + 8u), td(tb + 8u)) && d_eq(td(ta + 10u), td(tb + 10u))
-        && table[ta + 16u] == table[tb + 16u] && table[ta + 17u] == table[tb + 17u];
+        && tw(ta + 16u) == tw(tb + 16u) && tw(ta + 17u) == tw(tb + 17u);
 }
 
 fn report(code: u32, p: u32, count: u32) {
@@ -1763,12 +1764,12 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
     let x = u32(pos.x);
     let y = u32(pos.y);
     let t = (y / 64u) * P.tiles_x + x / 64u;
-    let m = member[t];
+    let m = pix[P.member_at + t];
     var mine = false;
     if ((m & SPLIT) == 0u) {
         mine = m == P.batch;
     } else {
-        mine = member[(m & ~SPLIT) + (y % 64u) * 64u + x % 64u] == P.batch;
+        mine = pix[P.member_at + (m & ~SPLIT) + (y % 64u) * 64u + x % 64u] == P.batch;
     }
     // A batch whose list pass met the pool's bound is drawn again split: none of its lists is read.
     if (!mine || atomicLoad(&control[1]) != 0u) {
@@ -1787,15 +1788,15 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
     pxu = x;
     pyu = y;
     let tracing = P.mode == MODE_TRACE && x >= P.wx0 && x < P.wx1 && y >= P.wy0 && y < P.wy1;
-    let bg = unpack(table[th(H_BACKGROUND) + p]);
+    let bg = unpack(tw(th(H_BACKGROUND) + p));
     // The list, in the core's input sequence.
     var unsure = false;
     var next = pix[2u * p];
     n = 0u;
     for (var i = 0u; i < count && next != 0u; i++) {
         let rec = next - 1u;
-        next = pool[rec * STRIDE];
-        unsure = unsure || (pool[rec * STRIDE + 4u] & MF_UNSURE) != 0u;
+        next = work[rec * STRIDE];
+        unsure = unsure || (work[rec * STRIDE + 4u] & MF_UNSURE) != 0u;
         load(n, rec);
         var at = n;
         let f = F[n];

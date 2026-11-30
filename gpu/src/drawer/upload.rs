@@ -3,7 +3,9 @@
 //! one storage binding (the shaders' row layouts are documented beside them: `mesh.wgsl`,
 //! `lists.wgsl`, `coverage.wgsl`, `paint.wgsl`), and one table the resolve reads: per item what
 //! the core's order reads of its fragments, every 64-bit float as its two words, and the
-//! frame's background, entries, outlines, curves and registry (`resolve.wgsl`, "The table").
+//! frame's background, entries, outlines, curves and registry (`table.wgsl`). The drawer splits
+//! the table across several storage bindings at fixed word offsets; its layout and every index in
+//! it are those of one array.
 
 use arachne_core::prepared::{BlockRow, LayerRow, PreparedData, TriangleRow};
 
@@ -308,7 +310,8 @@ fn fixed(
 }
 
 /// The tables of `data`, each producer's rows in chunks of at most `chunk_words` words. Refused
-/// (the reason) where one row passes a chunk or a table passes `table_words`.
+/// (the reason) where one row passes a chunk or the resolve's table passes `table_words`, what its
+/// storage bindings hold together.
 pub(crate) fn pack(
     data: &PreparedData,
     chunk_words: usize,
@@ -447,7 +450,7 @@ fn table(data: &PreparedData, table_words: usize) -> Result<Vec<u32>, String> {
     if words > table_words {
         return Err(format!(
             "the resolve's table takes {} bytes ({items} items, {} registry points, {} curve \
-             segments), past one storage binding's {}",
+             segments), past the {} bytes of the storage bindings it is split across",
             words * 4,
             data.registry_points.len(),
             data.curve_segments.len(),
