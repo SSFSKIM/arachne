@@ -521,6 +521,16 @@ _TABLE = (
         " fields listed to silence the note.",
         ("asset", "materials", "fields"),
     ),
+    Code(
+        "render.core_only",
+        "error",
+        "CoreOnly",
+        "a scene holds an object only the core draws, and this frame would be"
+        " drawn another way",
+        "Draw the scene on the core: a ThreeDScene with the engine's own"
+        " ThreeDCamera, under draw_path auto or core.",
+        ("subject", "path", "cause"),
+    ),
 )
 
 #: Every code, by its string, in the order they were added.

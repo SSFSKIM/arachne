@@ -128,12 +128,22 @@ def _pad(mob: Mobject) -> Mobject:
 def morph_refusal(start: Mobject, end: Mobject) -> ValueError:
     """The error that refuses aligning ``start`` with ``end``, whose
     :meth:`Mobject._morph_key` differ: a still, a clip or a sprite morphs
-    into nothing but itself.
+    into nothing but itself, and a mesh into nothing but a mesh of its own
+    triangles. The rule it states is the first keyed side's
+    (``_morph_rule``), else a media object's.
     """
+    rule = next(
+        (
+            getattr(type(mob), "_morph_rule", None)
+            for mob in (start, end)
+            if mob._morph_key() is not None
+        ),
+        None,
+    )
     return ValueError(
         f"{start._morph_name()} cannot be transformed into {end._morph_name()}:"
-        " stills, clips and sprites do not morph. Fade one out and the other in"
-        " (FadeOut, FadeIn)."
+        f" {rule or 'stills, clips and sprites do not morph'}. Fade one out and"
+        " the other in (FadeOut, FadeIn)."
     )
 
 
@@ -1225,6 +1235,8 @@ class Mobject:
     # Displaying
     def get_image(self, camera: Camera | None = None) -> Image.Image:
         if camera is None:
+            from ..camera.camera import Camera
+
             camera = Camera()
         camera.capture_mobject(self)
         return camera.get_image()

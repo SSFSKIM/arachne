@@ -210,6 +210,10 @@ class _Memoizer:
             # It makes no sense (and it'd slower) to memoize objects of these primitive
             # types.  Hence, we simply return the object.
             return obj
+        if type(obj) is FunctionType and obj is _plain_display():
+            # Every camera holds this one function, where each held a lambda
+            # of its own: read in full in each camera, as each lambda was.
+            return obj
         if isinstance(obj, Hashable):
             try:
                 return self._return(obj, hash, default_function)
@@ -256,6 +260,22 @@ class _Memoizer:
         return default_func(obj)
 
 
+#: How a play's segment key reads a camera's display of plain mobjects
+#: (:func:`arachne.camera.camera.display_plain_mobjects`): as it read the
+#: do-nothing lambda that entry was, which drew nothing as the function does.
+_PLAIN_DISPLAY_CODE = "            Mobject: lambda batch, pa: batch,  # Do nothing\n"
+
+
+def _plain_display() -> Callable[..., Any]:
+    """The engine's display of plain mobjects as its module defined it,
+    frozen at import: a function scene code binds to its name in its place
+    is keyed by its own source.
+    """
+    from arachne.camera.camera import _ENGINE_PLAIN_DISPLAY
+
+    return _ENGINE_PLAIN_DISPLAY
+
+
 class _CustomEncoder(json.JSONEncoder):
     def __init__(
         self,
@@ -294,6 +314,14 @@ class _CustomEncoder(json.JSONEncoder):
             obj,
             (MethodType, FunctionType),
         ):
+            if obj is _plain_display():
+                # A camera's display of plain mobjects draws nothing: keyed as
+                # the do-nothing entry cameras held before it refused what
+                # only the core draws, so no play's segment key moves for it.
+                # Fresh each time: a container met twice is read as a repeat.
+                return self._cleaned_iterable(
+                    {"code": _PLAIN_DISPLAY_CODE, "nonlocals": {}}
+                )
             cvars = inspect.getclosurevars(obj)
             cvardict = {**copy.copy(cvars.globals), **copy.copy(cvars.nonlocals)}
             for i in list(cvardict):
