@@ -149,7 +149,9 @@ fn scenes() -> Vec<(String, u32, u32, Stream)> {
     // Two strokes crossing at a point on no identity, each rising along itself by its own fraction
     // of the input grid, seen from straight above (the core's `crossing_lines`, one frame): their
     // keys part only by what the snap does to them, and `lines` ties them within their shares.
-    out.push(("lines-crossing-on-no-identity".into(), W, H, crossing_lines(3)));
+    // At three times the side: the flags its thin strokes' rounded areas leave are a count of
+    // pixels along their edges, which a small frame makes a large share of.
+    out.push(("lines-crossing-on-no-identity".into(), 3 * W, 3 * H, crossing_lines(3)));
     // A see-through triangle from the frame's centre reaching far past the guard band: the core
     // clips it there and fans the rest from its first corner, so the rows of the fan, sharing one
     // `(order, sub)`, meet along lines from the centre across the frame.
@@ -169,7 +171,7 @@ fn scenes() -> Vec<(String, u32, u32, Stream)> {
 /// of 2^-14, coded on no plane, drawn A then B.
 fn crossing_lines(frame: u32) -> Stream {
     const GRID: f64 = 1.0 / 16384.0;
-    let mut view = probes::view(W, H, 0.0, -90f64.to_radians());
+    let mut view = probes::view(3 * W, 3 * H, 0.0, -90f64.to_radians());
     view.input_grid = GRID;
     let turn = 0.3 + 0.07 * f64::from(frame);
     let lift = 0.3 + 0.37 * GRID * f64::from(frame);
