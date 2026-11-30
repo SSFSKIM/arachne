@@ -40,8 +40,8 @@ struct Covered {
     // The bands' budget ran out before the row was covered: the budget; 0 otherwise. No area is
     // returned then.
     bands: u32,
-    // Whole or empty (`area` 1 or 0) though an edge reaches into the pixel: the core's 64-bit
-    // area, snapped within 1e-9 rather than SNAP32, may be neither there.
+    // Whole or empty (`area` 1 or 0) by a snap, though an edge reaches into the pixel: the core's
+    // 64-bit area, snapped within 1e-9 rather than SNAP32, may be neither there.
     near: bool,
 }
 
@@ -288,11 +288,16 @@ fn cover(h: u32, y: u32, origin: vec2<f32>) -> Covered {
         return out;
     }
     var sum = 0.0;
+    // Whether a snap moved a cell or the area: what the core, snapping within 1e-9, may not do.
+    var moved = false;
     for (var s = 0u; s < 16u; s++) {
-        out.cells[s] = snapped(out.cells[s] * 16.0);
+        let raw = out.cells[s] * 16.0;
+        out.cells[s] = snapped(raw);
+        moved = moved || out.cells[s] != raw;
         sum += out.cells[s];
     }
     out.area = snapped(sum / 16.0);
-    out.near = n > 0u && (out.area >= 1.0 || out.area <= 0.0);
+    moved = moved || out.area != sum / 16.0;
+    out.near = n > 0u && moved && (out.area >= 1.0 || out.area <= 0.0);
     return out;
 }
