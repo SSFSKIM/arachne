@@ -8,6 +8,7 @@ import copy
 import itertools as it
 import operator as op
 import pathlib
+import weakref
 from collections.abc import Callable, Iterable
 from functools import reduce
 from typing import TYPE_CHECKING, Any, Self
@@ -106,6 +107,52 @@ def display_plain_mobjects(
 #: what the camera-code detector and a segment's key recognise as the engine's
 #: entry, whatever the module's name is bound to later.
 _ENGINE_PLAIN_DISPLAY = display_plain_mobjects
+
+#: The code of :func:`display_plain_mobjects` as this module compiled it:
+#: what a renderer drawing plays that waited puts back in the shared entry
+#: (:func:`arachne.timeline.camera_code.as_the_engine_made`), whatever code
+#: scene code put in its place since.
+_ENGINE_PLAIN_CODE = display_plain_mobjects.__code__
+
+
+#: Per camera, by id: the camera, weakly, and what a read of its picture
+#: calls first, weakly (:func:`_on_picture_read`).
+_picture_reads: dict[
+    int, tuple[weakref.ref[Camera], weakref.WeakMethod[Callable[[], object]]]
+] = {}
+
+
+def _on_picture_read(camera: Camera, call: Callable[[], object] | None) -> None:
+    """Have the next read of ``camera``'s picture call ``call`` (a bound
+    method) first, once, unless ``call`` is ``None``, which forgets it: its
+    ``pixel_array``, and every read made through it (``get_image``, a
+    capture, a mobject's ``get_image`` of it). A renderer whose plays wait
+    to be drawn draws them there, so that the picture read is the one they
+    leave.
+    """
+    key = id(camera)
+    if call is None:
+        _picture_reads.pop(key, None)
+        return
+
+    def gone(ref: weakref.ref[Camera]) -> None:
+        entry = _picture_reads.get(key)
+        if entry is not None and entry[0] is ref:
+            del _picture_reads[key]
+
+    _picture_reads[key] = (weakref.ref(camera, gone), weakref.WeakMethod(call))
+
+
+def _read_picture(camera: Camera) -> None:
+    """Call what a read of ``camera``'s picture calls first, if anything."""
+    entry = _picture_reads.get(id(camera))
+    if entry is None or entry[0]() is not camera:
+        return
+    # Once: what it calls draws through the camera.
+    del _picture_reads[id(camera)]
+    call = entry[1]()
+    if call is not None:
+        call()
 
 
 class Camera:
@@ -376,6 +423,27 @@ class Camera:
         # record cannot rebuild that one, so the record keeps it.
         self._built_background: FrozenBackground = self._background
 
+    @property
+    def pixel_array(self) -> PixelArray:
+        """The camera's picture: what it drew last. Read while its renderer's
+        plays wait to be drawn (:func:`_on_picture_read`), it is drawn first.
+        """
+        if _picture_reads:
+            _read_picture(self)
+        # Its storage, read as a plain attribute is: the read of
+        # ``pixel_array`` itself, not a read of the camera's whole state.
+        try:
+            return object.__getattribute__(self, "__dict__")["pixel_array"]
+        except KeyError:
+            raise AttributeError(
+                f"{type(self).__name__!r} object has no attribute 'pixel_array'"
+            ) from None
+
+    @pixel_array.setter
+    def pixel_array(self, value: PixelArray) -> None:
+        # Kept where a plain attribute is: the camera's state is read whole.
+        object.__getattribute__(self, "__dict__")["pixel_array"] = value
+
     def get_image(
         self, pixel_array: PixelArray | list | tuple | None = None
     ) -> Image.Image:
@@ -441,7 +509,7 @@ class Camera:
             # Set in place
             np.copyto(self.pixel_array, converted_array, casting="unsafe")
         else:
-            self.pixel_array: PixelArray = converted_array.copy()
+            self.pixel_array = converted_array.copy()
 
     def set_background(
         self, pixel_array: PixelArray | list | tuple, convert_from_floats: bool = False

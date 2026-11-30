@@ -273,6 +273,13 @@ class _ForwardRecorder(Recorder):
     whole lines, as :class:`.Recorder` takes them).
     """
 
+    #: The frames it answers are kept as its render writes them, and it may
+    #: stop before the script ends, so nothing of it waits for the end.
+    draws_live = (
+        "a forward run keeps the frames it answers as they are written, and"
+        " may stop before its script ends"
+    )
+
     def __init__(
         self,
         scene: Scene,

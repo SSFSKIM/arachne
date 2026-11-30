@@ -670,15 +670,13 @@ lifted.
 
 ## Render workers (`arachne/renderer/cairo_renderer.py`)
 
-- **A frame the script reads from the camera itself while plays wait for the workers is not one process's.** With
-  `render_workers` above 1, a drawn play's frames wait until the scene has run. A frame read through the renderer
-  (`update_frame`, `show_frame`, `render`, `get_frame`, `freeze_current_frame`), whenever it comes, draws the render
-  in this process from then on, the waiting plays first. A read from the camera does not reach the renderer:
-  `camera.get_image()`, `camera.pixel_array`, a mobject drawn into the scene's camera (`capture_mobject`,
-  `Mobject.get_image(camera)`) read or draw over a pixel array the waiting plays have not been drawn into, mapped
-  around the frame centre of that moment. Reproduced by `CameraImageGot` (`tests/renderer/test_workers.py`, an expected failure). Direction: a
-  camera told by its renderer that plays wait, which hands the read to it first, and leaves the record's own draws
-  alone.
+- **Camera code an updater puts in place while a play runs is found at the next play.** A render draws each play once
+  its scene's record is complete, unless the scene's code draws through its camera (a replaced camera method or
+  display function, a camera class of its own), which is looked for as each play begins: from that play on, the
+  render is drawn as it runs, and the plays that waited are drawn with the engine's camera they began with. A camera
+  method replaced by an updater midway through a waiting play is therefore not in that play's later frames, where
+  drawing it as it ran would show it. No engine path does this. Direction: look for camera code at each capture,
+  as the record notes it (`Record.camera_replaced`), and draw from the capture it was first found at.
 
 ## Test output
 

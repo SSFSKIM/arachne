@@ -514,6 +514,10 @@ class Recorder:
     :meth:`arm_states` on; ``"none"`` never.
     """
 
+    #: Why a run that draws draws each play as it runs, before its record is
+    #: complete, if it must: ``None`` for a render's, which waits for it.
+    draws_live: str | None = None
+
     def __init__(
         self,
         scene: Scene,

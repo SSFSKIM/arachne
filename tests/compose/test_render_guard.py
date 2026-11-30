@@ -1,57 +1,21 @@
-"""A render of a scene holding a GPU-only capability is refused, and leaves
-every file that existed before it as it was, with nothing new beside them:
-what it drew before the refusal waited in its staging, which goes with it.
+"""A render of a scene holding a GPU-only capability on a host with no GPU,
+or drawn before its record was complete, is refused, and leaves every file
+that existed before it as it was, with nothing new beside them: what a live
+render drew before the refusal waited in its staging, which goes with it.
 """
 
 from __future__ import annotations
-
-import threading
 
 import pytest
 
 from arachne import Scene, ValueTracker, linear
 from arachne.compose import guard
-from arachne.renderer import cairo_renderer
 from arachne.routing import GpuLive, GpuRequired
 from arachne.scene.scene_file_writer import SceneFileWriter
-from arachne.scene.video_segment_encoder import VideoSegmentEncoder
 from arachne.session import Session
 
 from .compose_scenes import AfterLastPlay, HashDot, LastPlay, Live, NoPlay, Plain
 from .conftest import SCENES, SMALL, render, snapshot
-
-
-@pytest.fixture
-def held(monkeypatch):
-    """Once started, every segment encoder holds its last step until the
-    guard refuses, which notes how many encoders were still running then
-    and lets them go.
-    """
-    release = threading.Event()
-    running: list[int] = []
-    finish = VideoSegmentEncoder.finish
-    check = cairo_renderer.check_render
-
-    def held_finish(self, *args, **kwargs):
-        release.wait(timeout=60)
-        return finish(self, *args, **kwargs)
-
-    def counted(record, live=None):
-        try:
-            check(record, live)
-        except (GpuRequired, GpuLive):
-            writer = record._scene.renderer.file_writer
-            jobs = writer._inflight_encode_jobs
-            running.append(sum(job.thread.is_alive() for job in jobs))
-            release.set()
-            raise
-
-    def start() -> None:
-        monkeypatch.setattr(VideoSegmentEncoder, "finish", held_finish)
-        monkeypatch.setattr(cairo_renderer, "check_render", counted)
-
-    yield start, running
-    release.set()
 
 
 def _warm(media, monkeypatch) -> None:
@@ -62,34 +26,27 @@ def _warm(media, monkeypatch) -> None:
     monkeypatch.setattr(LastPlay, "switch", True)
 
 
-def test_an_effect_in_the_last_play_is_refused_with_nothing_written(
-    tmp_path, monkeypatch, no_gpu, held
+def test_with_no_gpu_an_effect_in_the_last_play_is_refused_before_anything_is_drawn(
+    tmp_path, monkeypatch, no_gpu
 ):
-    start, running = held
+    written: list[int] = []
+    write_frame = SceneFileWriter.write_frame
+
+    def counted(self, pixels, *, repeat=1):
+        written.append(repeat)
+        return write_frame(self, pixels, repeat=repeat)
+
     media = tmp_path / "media"
     _warm(media, monkeypatch)
     before = snapshot(media)
-    start()
     assert any(name.endswith("LastPlay.mp4") for name in before)
+    monkeypatch.setattr(SceneFileWriter, "write_frame", counted)
     with pytest.raises(GpuRequired) as refused:
         render(LastPlay, media, max_inflight_encoders=4)
     assert refused.value.code == "render.gpu_required"
     assert refused.value.finding.detail["play"] == 2
-    # The second play was drawn anew (its colour changed) and its encoder was
-    # still running when the third was refused.
-    assert running == [1]
-    assert snapshot(media) == before
-
-
-def test_on_a_host_with_a_gpu_the_render_is_refused_for_now(
-    tmp_path, monkeypatch, a_gpu
-):
-    media = tmp_path / "media"
-    _warm(media, monkeypatch)
-    before = snapshot(media)
-    with pytest.raises(GpuLive) as refused:
-        render(LastPlay, media, max_inflight_encoders=4)
-    assert refused.value.cause == guard.RECORD_FIRST
+    # Refused once the record was complete, before any play was drawn.
+    assert written == []
     assert snapshot(media) == before
 
 
@@ -237,14 +194,15 @@ class _Untouchable(dict):
 
 
 def test_the_render_check_inspects_only_what_it_has_not_inspected():
-    """Checked again with no new capture, the render's check reads nothing
+    """Checked again with no new capture, a live render's check reads nothing
     of the record: its cost follows the captures added, not the record's
     size, so checking at every capture of a growing record stays linear.
     """
     session = Session.open(SCENES, "DeclaredUnseen", config=SMALL)
     record = session.record
     try:
-        guard.check_render(record)
+        # As a live render checks.
+        guard.check_render(record, "drawn as it runs")
         nodes, walk = record._nodes, record._walk
 
         def walked(*args, **kwargs):
@@ -252,8 +210,8 @@ def test_the_render_check_inspects_only_what_it_has_not_inspected():
 
         record._nodes, record._walk = _Untouchable(nodes), walked
         try:
-            guard.check_render(record)
-            guard.check_render(record)
+            guard.check_render(record, "drawn as it runs")
+            guard.check_render(record, "drawn as it runs")
         finally:
             record._nodes, record._walk = nodes, walk
     finally:

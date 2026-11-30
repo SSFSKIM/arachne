@@ -46,7 +46,7 @@ from .staging import InPlace, Staging
 from .video_segment_encoder import VideoSegmentEncoder
 
 if TYPE_CHECKING:
-    from collections.abc import Collection
+    from collections.abc import Collection, Mapping
 
     from arachne.typing import RGBAPixelArray, StrPath
 
@@ -89,6 +89,11 @@ _UNCACHED = "uncached_"
 def uncached_key(index: int) -> str:
     """The key of play ``index`` when it is drawn with caching off."""
     return f"{_UNCACHED}{index:05}"
+
+
+def is_uncached(key: str) -> bool:
+    """Whether ``key`` is a play's drawn with caching off (:func:`uncached_key`)."""
+    return key.startswith(_UNCACHED)
 
 
 class _PartialMovieEncodeJob:
@@ -431,6 +436,30 @@ class SceneFileWriter:
             new_partial_movie_file = str(self.output_plan.segment_path(hash_animation))
         self.partial_movie_files.append(new_partial_movie_file)
         self.sections[-1].partial_movie_files.append(new_partial_movie_file)
+
+    def rename_segments(self, renamed: Mapping[str, str]) -> None:
+        """Plan the segment of each play registered under a key of
+        ``renamed`` under its new key instead, in the writer's list and its
+        sections': a play's key is qualified once the scene's record is
+        complete, after its segment was planned, before anything is written.
+        """
+        if not renamed:
+            return
+        paths = {
+            str(self.output_plan.segment_path(old)): str(
+                self.output_plan.segment_path(new)
+            )
+            for old, new in renamed.items()
+        }
+
+        def moved(planned: list[str | None]) -> list[str | None]:
+            return [
+                paths.get(path, path) if path is not None else None for path in planned
+            ]
+
+        self.partial_movie_files = moved(self.partial_movie_files)
+        for section in self.sections:
+            section.partial_movie_files = moved(section.partial_movie_files)
 
     def _streamed(self, hash_animation: str) -> bool:
         """Whether the play keyed ``hash_animation`` is written to a stream:

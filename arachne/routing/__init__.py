@@ -8,7 +8,10 @@ on the ``gpu`` route (:func:`route`), any other on the ``cpu`` route, where
 nothing imports the GPU build. :func:`pin_for` gives a ``gpu``-route scene
 the device it draws on, or refuses it with ``render.gpu_required`` on a host
 with no GPU; ``render.gpu_live`` refuses one whose frames must be drawn as
-it runs.
+it runs. A still of a range of plays (``-s -n``) ends its script at the
+range's end and is routed from its own record, what it shows, so it can be
+drawn by another renderer than a render of the whole scene, as a session
+server's clip or render of a range can.
 
 This package imports nothing of the GPU build when imported.
 """

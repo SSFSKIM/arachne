@@ -19,8 +19,10 @@ import pytest
 
 from arachne import tempconfig
 from arachne.compose import device
+from arachne.scene.scene_file_writer import SceneFileWriter
 from arachne.session import Session
 from arachne.timeline import SourceLine
+from arachne.timeline.draw import Drawing
 
 SCENES = Path(__file__).parent / "compose_scenes.py"
 
@@ -30,7 +32,7 @@ SMALL = {"pixel_width": 96, "pixel_height": 54, "frame_rate": 15}
 if importlib.util.find_spec("arachne_gpu") is None:
     # These draw on a device: the software adapter, through the GPU build's
     # testing door.
-    collect_ignore = ["test_gpu_session.py"]
+    collect_ignore = ["test_gpu_session.py", "test_gpu_render.py"]
 
 #: A pin no device here has.
 PIN = {
@@ -127,3 +129,51 @@ def run_child(code: str, env: dict[str, str] | None = None) -> str:
     )
     assert done.returncode == 0, done.stdout + done.stderr
     return done.stdout
+
+
+@pytest.fixture
+def calls(monkeypatch):
+    """Every cache look-up, as ``[key, found]``, every drawing made, every
+    frame written and every file the writer assembles, from now on.
+    """
+    found: dict[str, list] = {"lookups": [], "drawings": [], "written": []}
+    is_already_cached = SceneFileWriter.is_already_cached
+    init = Drawing.__init__
+    write_frame = SceneFileWriter.write_frame
+
+    def looked_up(self, key):
+        hit = is_already_cached(self, key)
+        found["lookups"].append([key, hit])
+        return hit
+
+    def drawing(self, *args, **kwargs):
+        found["drawings"].append(args[0] if args else kwargs["record"])
+        return init(self, *args, **kwargs)
+
+    def written(self, pixels, *, repeat=1):
+        found["written"].append(repeat)
+        return write_frame(self, pixels, repeat=repeat)
+
+    monkeypatch.setattr(SceneFileWriter, "is_already_cached", looked_up)
+    monkeypatch.setattr(Drawing, "__init__", drawing)
+    monkeypatch.setattr(SceneFileWriter, "write_frame", written)
+    for name in ("begin_animation", "save_image", "finish"):
+        method = getattr(SceneFileWriter, name)
+
+        def wrapped(self, *args, _name=name, _method=method, **kwargs):
+            found["written"].append(_name)
+            return _method(self, *args, **kwargs)
+
+        monkeypatch.setattr(SceneFileWriter, name, wrapped)
+    return found
+
+
+def config_of(tmp_path, **options):
+    """The small size, rendering into ``tmp_path``'s media directory."""
+    return tempconfig({**SMALL, "media_dir": str(tmp_path / "media"), **options})
+
+
+def clear(found: dict[str, list]) -> None:
+    """Forget what :func:`calls` noted so far."""
+    for each in found.values():
+        each.clear()

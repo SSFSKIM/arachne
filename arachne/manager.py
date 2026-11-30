@@ -167,8 +167,7 @@ class Manager(Generic[SceneT]):
         initialised anew with the arguments it was made with, draws that play
         and every later one as it runs. Each such refusal costs at most one
         execution. The interrupted execution is not torn down, as CE tears
-        down no run that raised: :meth:`tear_down` runs once, for the
-        execution that completes. An execution again finds the configuration
+        down no run that raised. An execution again finds the configuration
         as the first one found it, whatever the scene set in it.
 
         A scene drawn on the core that the core cannot draw
@@ -177,7 +176,12 @@ class Manager(Generic[SceneT]):
         start, drawn on Cairo: the core may refuse a scene, but never makes
         an unrenderable one of a scene Cairo renders. A ``render.fallback``
         finding carries the refusal; the draw path asked for is the
-        option's again once the render ends.
+        option's again once the render ends. Its frames are drawn once its
+        script has ended, so the refusal can come after a completed
+        :meth:`tear_down`, which then runs again in the execution drawn on
+        Cairo: whatever it does beyond the scene, it does twice. Only a scene
+        asked for on the core reaches this: ``draw_path`` ``core``, or
+        ``auto`` with a ThreeDCamera; the default, ``cairo``, does not.
 
         Every file the render writes (segments, frames of a sequence, the
         still, sections, the movie) waits in the file writer's staging and
@@ -187,7 +191,11 @@ class Manager(Generic[SceneT]):
         publishes nothing:
         every file that existed before it is as it was, and nothing new is
         beside them. A render that raises otherwise publishes only the
-        segments it finished, into the cache.
+        segments it finished, into the cache: a script that raises (or is
+        interrupted, as by Ctrl-C) before it ends has drawn nothing, its
+        plays waiting for the complete record, so it leaves no segment and
+        a render again draws every play; a live execution
+        (:meth:`.CairoRenderer._draw_here`) keeps those it finished.
 
         Parameters
         ----------
@@ -217,6 +225,9 @@ class Manager(Generic[SceneT]):
                 or _refuses_the_render(error)
                 or self._drawing_refused()
             )
+            # Nothing of the scene waits to be drawn, whatever ended it: a
+            # read of its camera's picture after draws nothing.
+            self.renderer.abandon()
             try:
                 self.file_writer.discard(keep_segments=not refused)
             except Exception:
@@ -268,8 +279,10 @@ class Manager(Generic[SceneT]):
                     if self._decided or not self._refused_by_the_core(unable):
                         raise
                     self._draw_on_cairo(unable)
-                    # As for a play's refusal: the interrupted execution's
-                    # encoders were aborted and its run abandoned.
+                    # The refused execution's encoders were aborted. Refused
+                    # mid-script, its run was abandoned, untorn down; refused
+                    # as its frames were drawn once its script had ended, its
+                    # tear_down ran, and runs again in the next execution.
                     record = self.scene._arachne_timeline.ensure_record()
                     earlier.append((record.execution.number, play_keys(record)))
                     restore_construction_caches(caches)
@@ -389,6 +402,7 @@ class Manager(Generic[SceneT]):
         """Execute the scene's script once, recording it."""
         timeline = self.scene._arachne_timeline
         timeline.begin_run()
+        self.renderer.begin_script()
         try:
             self.setup()
             # Reaching the configured animation boundary ends the scene normally.
@@ -402,6 +416,8 @@ class Manager(Generic[SceneT]):
             # process at exit.
             self.file_writer.abort_encode_jobs()
             timeline.abandon_run()
+            # Nothing of the stopped script waits to be drawn.
+            self.renderer.abandon()
             raise
         timeline.end_run()
 
@@ -411,6 +427,10 @@ class Manager(Generic[SceneT]):
         """
         scene = self.scene
         arguments = scene._arguments
+        # What of the renderer is the render's, not the execution's: the
+        # renderer that draws the next execution resumes it, whether the
+        # scene makes it anew or was given this one.
+        state = scene.renderer.render_state()
         # A renderer the scene was given (rather than made) is used again.
         scene.renderer.renew()
         vars(scene).clear()
@@ -418,6 +438,7 @@ class Manager(Generic[SceneT]):
         args, kwargs = arguments
         type(scene).__init__(scene, *args, **kwargs)
         scene.manager = self
+        scene.renderer.resume(state)
 
     def setup(self) -> None:
         """Run the managed scene's :meth:`~arachne.scene.scene.Scene.setup` hook."""
