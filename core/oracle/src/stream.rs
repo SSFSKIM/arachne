@@ -51,7 +51,14 @@ pub enum Reason {
     /// delta's frame and every later one are `truth_unable` under it, and no later delta clears it.
     /// The refusal carries the delta's seq and its [`StreamCause`].
     StreamRefused = 9,
+    /// A record the core draws by a rule the contract does not state yet (§11, "Owed"): its
+    /// detail names the case.
+    RuleOwed = 10,
 }
+
+/// The owed case of a shaded path or face group under soft diffuse light, which the core draws
+/// (`XF.md`, Light) and the contract has no colour rule for yet.
+const OWED_SOFT_LIGHT: &str = "a shaded path or face group under soft diffuse light";
 
 /// Why a stream is refused from a delta on: the delta's source-row refusal code (`XF.md`,
 /// "Refusals, each by its code"). Codes are `ORACLE_FORMAT`'s.
@@ -112,6 +119,7 @@ impl Reason {
             Reason::NoView => "no_view",
             Reason::CoreRefuses => "core_refuses",
             Reason::StreamRefused => "stream_refused",
+            Reason::RuleOwed => "rule_owed",
         }
     }
 
@@ -127,6 +135,7 @@ impl Reason {
             Reason::NoView,
             Reason::CoreRefuses,
             Reason::StreamRefused,
+            Reason::RuleOwed,
         ]
         .into_iter()
         .find(|r| r.code() == code)
@@ -615,6 +624,9 @@ impl State {
             .map(Shape::data);
         let mesh = matches!(prototype, Some(ShapeData::Mesh { .. }));
         if let Some(what) = self.paint_refusal(rec, mesh, shading, ce_light) {
+            if what == OWED_SOFT_LIGHT {
+                return Some(Refusal::of(Reason::RuleOwed, entry, rec, what));
+            }
             return refuses(what);
         }
         match (&rec.body, prototype) {
@@ -731,7 +743,7 @@ impl State {
                 || drawn(&p.fill, None)
                 || strokes.iter().any(|(rows, w)| drawn(rows, Some(*w))))
         {
-            return Some("a shaded path under a light model other than CE's".into());
+            return Some(OWED_SOFT_LIGHT.into());
         }
         if (gradient(&p.fill)
             || strokes
