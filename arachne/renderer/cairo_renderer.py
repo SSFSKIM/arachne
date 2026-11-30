@@ -34,6 +34,10 @@ if TYPE_CHECKING:
 __all__ = ["CairoRenderer"]
 
 
+#: A render's light before it is asked for (``None`` is CE's).
+_UNSET: Any = object()
+
+
 @dataclass(frozen=True)
 class _DrawConfig:
     """The configuration a play's frames are drawn under, as it is when the
@@ -145,10 +149,9 @@ class CairoRenderer:
         self.static_image: PixelArray | None = None
         self.draws = DrawReuse(1)
         self.frame_runs: dict[int, tuple[int, ...]] = {}
-        #: The painter state (:meth:`_painter_state`) the first play keyed on
-        #: the core was keyed by, which the render's painters latch; ``None``
-        #: until such a play.
-        self._latched_state: tuple[str, ...] | None = None
+        #: The light the render's core painters are built in, taken once
+        #: (:meth:`painted_light`); unset until asked for.
+        self._light: Any = _UNSET
         #: The plays run so far, while their frames wait for the workers;
         #: ``None`` when each play is drawn as the render reaches it.
         self._deferred: list[_Deferred] | None = None
@@ -242,6 +245,7 @@ class CairoRenderer:
         scene.compile_animation_data(*args, **kwargs)
         skipped = self.skip_animations
         cache_key: str | None = None
+        changed = not skipped and self._light_changed()
         if skipped:
             logger.debug(f"Skipping animation {self.num_plays}")
         elif config["disable_caching"]:
@@ -260,7 +264,7 @@ class CairoRenderer:
                 ),
                 renderer_state=(*self._grid_phase(scene), *self._painter_state()),
             )
-            if self._light_changed():
+            if changed:
                 cache_key = uncached_key(self.num_plays)
 
         timeline = scene._arachne_timeline
@@ -437,25 +441,37 @@ class CairoRenderer:
         light = light_model()
         return ("core",) if light is None else ("core", repr(light))
 
-    def _light_changed(self) -> bool:
-        """Whether the play about to run is keyed by another light than the
-        one the render's painters latched, which draw it all the same: its
-        key would name a light it is not drawn in, so it is unrepeatable and
-        never cached (``core_light`` and its parameters are a render's
-        options, read as its painters are built). The first play keyed on the
-        core latches the light; Cairo does not read it.
+    def painted_light(self) -> Any:
+        """The light the core's painters are built in, for the whole render:
+        the configured one (:func:`~.core_painter.light_model`) as it is
+        when first asked for, which the painters of its recorded frames and
+        of its live ones are all given, as the plays' cache keys read it
+        (``core_light`` and its parameters are a render's options, which
+        scene code changing them does not change for its painters).
         """
-        state = self._painter_state()
-        if not state:
+        if self._light is _UNSET:
+            from ..frame_ir.core_painter import light_model
+
+            self._light = light_model()
+        return self._light
+
+    def _light_changed(self) -> bool:
+        """Whether the play about to run on the core is keyed by another
+        light than the one the render's painters draw in, which the config
+        names now: its key would name a light it is not drawn in, so it is
+        unrepeatable and never cached. The first play of the render on the
+        core takes the light.
+        """
+        from ..frame_ir.core_painter import light_model
+        from ..frame_ir.painter import scene_path
+
+        if scene_path(self.camera, config.draw_path) != "core":
             return False
-        if self._latched_state is None:
-            self._latched_state = state
-            return False
-        if state == self._latched_state:
+        if light_model() == self.painted_light():
             return False
         logger.warning(
-            "Play %(n)s is not cached: core_light changed after the render's"
-            " painters took it, so the play is drawn in the light they kept.",
+            "Play %(n)s is drawn in the light the render began in, not the"
+            " one core_light names now, and is not cached.",
             {"n": self.num_plays},
         )
         return True
@@ -767,7 +783,16 @@ class CairoRenderer:
         play = ("static", self.num_plays) if self._capturing_static else self.num_plays
         roots = list_update(scene.mobjects, scene.foreground_mobjects)
         # Outside a render or a session, this frame owns its live painter.
-        with owning(join=True), live(self.camera, self.clock, play=play, roots=roots):
+        with (
+            owning(join=True),
+            live(
+                self.camera,
+                self.clock,
+                play=play,
+                roots=roots,
+                light=self.painted_light,
+            ),
+        ):
             if self.static_image is not None:
                 self.camera.set_frame_to_background(self.static_image)
             else:

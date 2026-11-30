@@ -906,6 +906,7 @@ class Drawing:
             captured,
             owner_entered,
             painter_for,
+            render_light,
             user_camera,
         )
 
@@ -935,8 +936,9 @@ class Drawing:
         #: Whether :attr:`_owner` is entered (within the ``with`` block).
         self._owning = False
         with self._owner or contextlib.nullcontext():
-            self.painter = painter_for(record, painted)
-            self.static_painter = painter_for(record, painted, "static")
+            light = render_light(record._scene.renderer)
+            self.painter = painter_for(record, painted, light=light)
+            self.static_painter = painter_for(record, painted, "static", light)
         #: The painter that drew last, which settles the cameras on exit.
         self._painted_by: Any = None
         self.camera: Camera = record._scene.renderer.camera
@@ -1199,7 +1201,7 @@ class Drawing:
         if not self.captured:
             return contextlib.nullcontext()
         from arachne.frame_ir.live import live
-        from arachne.frame_ir.painter import record_origins
+        from arachne.frame_ir.painter import record_origins, render_light
 
         return live(
             self.camera,
@@ -1209,6 +1211,7 @@ class Drawing:
             reset=reset,
             roots=capture.draw_list(),
             origins=record_origins(self.record),
+            light=render_light(self.record._scene.renderer),
         )
 
     def _painted(self, play: PlayRecord, capture: Capture) -> _Picture:
@@ -1657,6 +1660,7 @@ class LiveFrames:
         self._static = None
         if play.held and play.static and self.static_layer:
             from arachne.frame_ir.live import keep_static_picture, live
+            from arachne.frame_ir.painter import render_light
 
             # Reset before the frame's route is read off the camera, as its
             # code has always seen it; the live scope is told of the reset,
@@ -1672,6 +1676,7 @@ class LiveFrames:
                 play=("static", play.index),
                 reset=True,
                 roots=roots,
+                light=render_light(scene.renderer),
             ):
                 self.camera.capture_mobjects(list(play.static))
             self._static = self.camera.pixel_array.copy()
@@ -1701,8 +1706,15 @@ class LiveFrames:
         targets = list(scene.moving_mobjects) or roots
         camera = self.camera
         from arachne.frame_ir.live import live
+        from arachne.frame_ir.painter import render_light
 
-        with live(camera, instant, play=self._play, roots=roots):
+        with live(
+            camera,
+            instant,
+            play=self._play,
+            roots=roots,
+            light=render_light(scene.renderer),
+        ):
             if self._static is not None:
                 camera.set_frame_to_background(self._static)
             else:

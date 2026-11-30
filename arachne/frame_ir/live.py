@@ -470,9 +470,19 @@ class LivePainter:
     ``core``).
     """
 
-    def __init__(self, *, draw: bool = True, path: str = "ir_cairo") -> None:
+    def __init__(
+        self,
+        *,
+        draw: bool = True,
+        path: str = "ir_cairo",
+        light: Callable[[], Any] | None = None,
+    ) -> None:
         self.draw = draw
         self.path = path
+        #: Asks for the light the core's painter of the scene's camera is
+        #: built in (:func:`.painter.render_light`); ``None`` for the
+        #: configured one.
+        self.light = light
         #: The play the frame within :meth:`around` belongs to, if known.
         self.play: Any = None
         #: The frames :meth:`around` has drawn, the one within it included.
@@ -570,11 +580,13 @@ class LivePainter:
         """
         found = self._painters.get(id(camera))
         if found is None or found[0] is not camera:
-            from .painter import painter_class
+            from .painter import core_light, painter_class
 
             stream = _LiveStream(origins=self._origins)
             if self._is_scene_camera(camera):
-                painter = painter_class(self.path)(stream=stream)
+                painter = painter_class(self.path)(
+                    stream=stream, **core_light(self.path, self.light)
+                )
             else:
                 painter = painter_class("ir_cairo")(stream=stream)
             painter.live = True
@@ -1756,6 +1768,7 @@ def live(
     reset: bool = False,
     roots: Sequence[Any] = (),
     origins: Any = None,
+    light: Callable[[], Any] | None = None,
 ) -> Iterator[LivePainter | None]:
     """Within: ``camera`` captures through the draw path ``draw_path`` (the
     option of that name, unless given), each capture a frame at the scene's
@@ -1767,7 +1780,9 @@ def live(
     families draws its faces as one face group though a capture's list
     holds its faces alone. ``origins`` names the objects drawn: a record's
     (``painter.record_origins``) when the captures replay it, the process's
-    origin table when not given.
+    origin table when not given. ``light`` asks for the light the core's
+    painter of the camera is built in, when this call builds it
+    (:func:`.painter.render_light`).
     """
     from .painter import DRAW_PATHS, camera_path, owned
 
@@ -1784,7 +1799,7 @@ def live(
     if found is None or found[0] != pid or found[1].path != path:
         # On the core, CE's own draw of the capture is not wanted: the core
         # draws the picture (its real draw would only be thrown away).
-        found = (pid, LivePainter(draw=path != "core", path=path))
+        found = (pid, LivePainter(draw=path != "core", path=path, light=light))
         _LIVE[camera] = found
         owned(camera, _let_go)
     with found[1].around(

@@ -11,6 +11,10 @@ __all__ = [
 
 _SEGMENT_EXTENSIONS = frozenset({".mov", ".mp4", ".webm"})
 
+#: How the name of a segment drawn without caching begins: no later render
+#: looks it up.
+UNCACHED_PREFIX = "uncached_"
+
 
 def _segment_cache_files(directory: Path) -> list[Path]:
     """Return recognized segment files currently present in ``directory``."""
@@ -28,7 +32,9 @@ def _segment_cache_files(directory: Path) -> list[Path]:
 
 
 def prune_segment_cache(directory: Path, max_files: int) -> None:
-    """Remove the least recently accessed segments beyond ``max_files``.
+    """Remove the least recently accessed segments beyond ``max_files``,
+    those drawn without caching (:data:`UNCACHED_PREFIX`) first: nothing
+    reuses them, so they never take the place of a segment that can be.
 
     ``max_files=-1`` leaves the cache unlimited. Files that disappear during
     pruning count toward the number selected for removal, preventing a race
@@ -50,7 +56,10 @@ def prune_segment_cache(directory: Path, max_files: int) -> None:
         except FileNotFoundError:
             return float("-inf")
 
-    for segment in sorted(cached_segments, key=access_time)[:excess]:
+    def eviction_order(path: Path) -> tuple[bool, float]:
+        return (not path.name.startswith(UNCACHED_PREFIX), access_time(path))
+
+    for segment in sorted(cached_segments, key=eviction_order)[:excess]:
         segment.unlink(missing_ok=True)
 
     logger.info(
