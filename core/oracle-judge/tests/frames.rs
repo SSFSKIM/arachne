@@ -393,3 +393,37 @@ fn depth_reads_no_band_tests_are_counted_apart() {
         "{clean:?} {c:?}"
     );
 }
+
+#[test]
+fn coincident_sheets_are_tied_pair_by_pair() {
+    // A red and a blue sheet in one plane, overlapping: wherever both cover a sample the oracle
+    // ties them exactly, so paint order decides, and the pair's counts say so.
+    let delta = sheets(&[
+        Sheet {
+            x: [-3.0, 1.0],
+            y: [-2.0, 2.0],
+            z: 0.0,
+            rgba: RED,
+        },
+        Sheet {
+            x: [-1.0, 3.0],
+            y: [-2.0, 2.0],
+            z: 0.0,
+            rgba: BLUE,
+        },
+    ]);
+    let f = Frame::of(&[delta]);
+    let r = f.read();
+    let both = f.report.values().filter(|p| whole(2)(p)).count() as u64;
+    assert!(both > 20, "{both}");
+    let pair = r
+        .by_pair
+        .get("probe-1|probe-2")
+        .unwrap_or_else(|| panic!("{:?} {:?}", r.by_pair, r.counts));
+    assert!(pair.tie >= 16 * both, "{pair:?} {:?}", r.counts);
+    assert!(
+        pair.exact >= 16 * both && pair.exact <= pair.tie,
+        "{pair:?}"
+    );
+    assert_eq!(pair.mismatch, 0, "{pair:?}");
+}

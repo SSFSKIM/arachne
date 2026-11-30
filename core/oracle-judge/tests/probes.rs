@@ -44,6 +44,7 @@ fn every_probe_frame_judges_with_no_mismatch_and_no_excess() {
                 "members.png",
                 "classes.png",
                 "decisive.png",
+                "ties.png",
                 "aid.png",
             ] {
                 assert!(at.join(file).is_file(), "{name} {seq}: {file}");

@@ -5,7 +5,8 @@
 //! - for a judged frame, `members.png` (one byte per pixel: 0, or the pixel's strength) and
 //!   `classes.png` (one byte per pixel: 0 nothing drawn, 1 decisive agreement, 2 tied, 3 unable or
 //!   open, 4 mismatched) and `decisive.png` (one byte per pixel: how many of its 16 samples are
-//!   decisive, agreeing or mismatched, 0 to 16);
+//!   decisive, agreeing or mismatched, 0 to 16) and `ties.png` (the pixel's tie region, its index
+//!   into `tie_regions` from 1, or 0; 16-bit where there are more than 255);
 //! - with the aid asked for, `aid.png`: each member pixel painted by its strength over the core's
 //!   frame dimmed, for triage and sheets. Nothing reads it.
 
@@ -157,6 +158,22 @@ pub fn frame_json(f: &Frame) -> Json {
             })
             .collect()
     });
+    let by_pair = reading.map_or(Vec::new(), |r| {
+        r.by_pair
+            .iter()
+            .map(|(key, p)| {
+                (
+                    key.clone(),
+                    Json::obj([
+                        ("tie", Json::int(p.tie)),
+                        ("exact", Json::int(p.exact)),
+                        ("decisive", Json::int(p.decisive)),
+                        ("mismatch", Json::int(p.mismatch)),
+                    ]),
+                )
+            })
+            .collect()
+    });
     let by_object = reading.map_or(Vec::new(), |r| {
         r.by_object
             .iter()
@@ -181,6 +198,7 @@ pub fn frame_json(f: &Frame) -> Json {
         ("tie_regions", Json::Arr(tie_regions)),
         ("footprints", Json::Obj(footprints)),
         ("by_object", Json::Obj(by_object)),
+        ("by_pair", Json::Obj(by_pair)),
     ]);
     Json::obj(members)
 }
@@ -199,6 +217,17 @@ pub fn aid(r: &Reading, rgba: &[u8]) -> Vec<u8> {
     out
 }
 
+/// `ties.png`: one byte per pixel, the pixel's tie region as its index into `tie_regions` from 1,
+/// or 0; two bytes per pixel (16-bit greyscale) where the frame has more than 255 regions.
+pub fn ties_png(r: &Reading) -> Vec<u8> {
+    if r.tie_regions.len() <= 255 {
+        let bytes: Vec<u8> = r.ties.iter().map(|v| *v as u8).collect();
+        png::grey(r.width, r.height, &bytes)
+    } else {
+        png::grey16(r.width, r.height, &r.ties)
+    }
+}
+
 /// Writes a frame's files into `dir/<seq>/`, with the aid where asked and the frame was drawn.
 pub fn write_frame(dir: &Path, f: &Frame, with_aid: bool) -> Result<(), String> {
     let at = dir.join(f.seq.to_string());
@@ -212,6 +241,7 @@ pub fn write_frame(dir: &Path, f: &Frame, with_aid: bool) -> Result<(), String> 
         write("members.png", &png::grey(r.width, r.height, &r.members))?;
         write("classes.png", &png::grey(r.width, r.height, &r.classes))?;
         write("decisive.png", &png::grey(r.width, r.height, &r.decisive))?;
+        write("ties.png", &ties_png(r))?;
         if with_aid && let Some(rgba) = &f.pixels {
             write("aid.png", &png::rgb(r.width, r.height, &aid(r, rgba)))?;
         }

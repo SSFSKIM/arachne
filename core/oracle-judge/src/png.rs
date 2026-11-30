@@ -1,19 +1,33 @@
-//! PNG files of one byte or three bytes per pixel, written whole: zlib's fixed-Huffman deflate,
+//! PNG files of one byte, two bytes or three bytes per pixel, written whole: zlib's fixed-Huffman deflate,
 //! each run of a repeated byte coded as a match at distance 1 and every other byte as a literal.
 //! A frame's mismatch set and classes are mostly one value, so they stay small.
 
 /// A greyscale PNG, one byte per pixel, `data` row by row.
 pub fn grey(width: u32, height: u32, data: &[u8]) -> Vec<u8> {
-    encode(width, height, 0, 1, data)
+    encode(width, height, 8, 0, 1, data)
+}
+
+/// A greyscale PNG, sixteen bits per pixel, `data` row by row (each value big-endian, as PNG
+/// stores it).
+pub fn grey16(width: u32, height: u32, data: &[u16]) -> Vec<u8> {
+    let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_be_bytes()).collect();
+    encode(width, height, 16, 0, 2, &bytes)
 }
 
 /// An RGB PNG, three bytes per pixel, `data` row by row.
 pub fn rgb(width: u32, height: u32, data: &[u8]) -> Vec<u8> {
-    encode(width, height, 2, 3, data)
+    encode(width, height, 8, 2, 3, data)
 }
 
-fn encode(width: u32, height: u32, colour_type: u8, channels: usize, data: &[u8]) -> Vec<u8> {
-    let row = width as usize * channels;
+fn encode(
+    width: u32,
+    height: u32,
+    depth: u8,
+    colour_type: u8,
+    bytes_per_pixel: usize,
+    data: &[u8],
+) -> Vec<u8> {
+    let row = width as usize * bytes_per_pixel;
     assert_eq!(
         data.len(),
         row * height as usize,
@@ -28,7 +42,7 @@ fn encode(width: u32, height: u32, colour_type: u8, channels: usize, data: &[u8]
     let mut header = Vec::with_capacity(13);
     header.extend(width.to_be_bytes());
     header.extend(height.to_be_bytes());
-    header.extend([8, colour_type, 0, 0, 0]);
+    header.extend([depth, colour_type, 0, 0, 0]);
     let mut out = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
     chunk(&mut out, b"IHDR", &header);
     chunk(&mut out, b"IDAT", &zlib(&raw));

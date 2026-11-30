@@ -2,8 +2,9 @@
 //! facts: a label the report places outside the label rule's orders counts whatever else lies
 //! behind the front, and is named alone among the labels at the sample; where a cycle's rank
 //! decides the order no fragment is read as one that must show; and a label the rule puts in
-//! front must show, so one the report drops is missing at any size. Each frame here is one pixel
-//! whose decisions are written out by hand, so the facts are exactly those named.
+//! front must show, so one the report drops is missing at any size; and a tie region keeps a
+//! pixel that is also mismatched. Each frame here has its decisions written out by hand, so the
+//! facts are exactly those named.
 
 use std::collections::BTreeMap;
 
@@ -111,6 +112,12 @@ fn frame(
 /// The pixel reported with the fragments `order` names (ids, front first) whole, in `rgba`
 /// (by id), in that order at every sample; the others not reported.
 fn read(d: &Decisions, rgba: &[[u8; 4]], order: &[usize]) -> Reading {
+    let report = Report::from([((0, 0), pixel(d, rgba, order, 0, 0))]);
+    read_frame(d, &BTreeMap::new(), &report, &Thresholds::default())
+}
+
+/// Pixel `(x, y)` reported as [`read`] reports its pixel.
+fn pixel(d: &Decisions, rgba: &[[u8; 4]], order: &[usize], x: u32, y: u32) -> ReportedPixel {
     let mut ids = order.to_vec();
     ids.sort();
     let entries = ids
@@ -124,18 +131,16 @@ fn read(d: &Decisions, rgba: &[[u8; 4]], order: &[usize]) -> Reading {
         })
         .collect();
     let at = |id: &usize| ids.iter().position(|i| i == id).unwrap();
-    let pixel = ReportedPixel {
+    ReportedPixel {
         rep: Reported {
-            x: 0,
-            y: 0,
+            x,
+            y,
             entries,
             order: vec![order.iter().map(at).collect(); 16],
         },
         colours: ids.iter().map(|&id| rgba[id]).collect(),
         reads: None,
-    };
-    let report = Report::from([((0, 0), pixel)]);
-    read_frame(d, &BTreeMap::new(), &report, &Thresholds::default())
+    }
 }
 
 /// Label `label`'s `LABL` rows against each fragment of `roles`, at every sample.
@@ -290,4 +295,42 @@ fn a_label_in_front_that_the_report_drops_is_missing_whatever_its_size() {
     assert_eq!(label.presence, Some("missing"), "{label:?}");
     let pixels = r.members.iter().filter(|m| **m > 0).count() as f64;
     assert!(pixels < Thresholds::default().cluster_share * 100.0 * 100.0);
+}
+
+#[test]
+fn a_tie_region_shows_in_ties_png_where_it_is_also_mismatched() {
+    // Red (0) and blue (1) cover a 4 x 4 frame whole, tied in a band the oracle cannot break, red
+    // reported in front. At pixel (1, 1) the front is reported green: a colour mismatch there,
+    // still a tie between strongly different colours.
+    let rgba = [RED, BLUE];
+    let one = frame(
+        vec![fragment(0, 0, NONE_U32), fragment(1, 1, NONE_U32)],
+        &rgba,
+        pair(0, 1, 7, 3, 7),
+        Vec::new(),
+    );
+    let (w, h) = (4u32, 4u32);
+    let mut d = one.clone();
+    (d.header.width, d.header.height, d.header.window) = (w, h, [0, 0, w, h]);
+    let (mut covers, mut pairs, mut report) = (Vec::new(), Vec::new(), Report::new());
+    for y in 0..h {
+        for x in 0..w {
+            covers.extend(one.covers.iter().map(|c| CoverRow { x, y, ..c.clone() }));
+            pairs.extend(one.pairs.iter().map(|p| PairRow { x, y, ..p.clone() }));
+            report.insert((x, y), pixel(&one, &rgba, &[0, 1], x, y));
+        }
+    }
+    (d.covers, d.pairs) = (covers, pairs);
+    report.get_mut(&(1, 1)).unwrap().colours[0] = [0, 255, 0, 255];
+    let r = read_frame(&d, &BTreeMap::new(), &report, &Thresholds::default());
+    let at = (w + 1) as usize;
+    assert_eq!(r.counts.tie_band, 15 * 16, "{:?}", r.counts);
+    assert_eq!(r.counts.mismatch_colour, 16, "{:?}", r.counts);
+    assert!(r.members[at] > 0 && r.classes[at] == 4);
+    assert_eq!(r.tie_regions.len(), 1, "{:?}", r.tie_regions);
+    assert_eq!(r.tie_regions[0].pixels, 16);
+    assert_eq!(r.ties, vec![1; 16]);
+    let pair = &r.by_pair["object:100|object:101"];
+    assert_eq!((pair.tie, pair.exact), (256, 0), "{pair:?}");
+    assert_eq!((pair.decisive, pair.mismatch), (16, 16), "{pair:?}");
 }

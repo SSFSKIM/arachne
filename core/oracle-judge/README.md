@@ -89,7 +89,7 @@ holds there, or an unbounded fragment whose box holds the pixel.
   "unable": {<name>: n}, "open": {<name>: n}, "mismatch": {"order", "presence", "coverage",
   "colour"}, "hidden_differences", "colour_outside", "excess": {"reads", "over", "untested"},
   "groups": [...],
-  "tie_regions": [...], "footprints": {...}, "by_object": {...}}`.
+  "tie_regions": [...], "footprints": {...}, "by_object": {...}, "by_pair": {...}}`.
   - `samples` is `agree` + the tied + the unable + the open + the mismatched; `decisive` is `agree`
     + the mismatched. A tied sample is counted once, under the first of `band`, `either` and
     `policy` that holds; `tie.exact` counts agreements an exact tie's paint order decided, within
@@ -102,9 +102,12 @@ holds there, or an unbounded fragment whose box holds the pixel.
     "kind", "name", "peak"}`: `kind` one of `order`, `presence`, `coverage`, `colour` or `mixed`;
     `name` the judge's (`mismatch`, `zero_alpha_fragment`, `invisible_registry_offer`,
     `label_plate_model`, or `colour`) or `mixed`; `peak` the strongest pixel.
-  - `tie_regions`: 8-connected regions larger than the cluster share whose agreeing samples tie
-    two reported fragments (one of them visible) whose colours the oracle computes and differ by
-    more than `strong_delta`, `{"box", "pixels", "objects", "peak"}`.
+  - `tie_regions`: 8-connected regions larger than the cluster share whose samples tie two
+    reported fragments (one of them visible) whose colours the oracle computes and differ by more
+    than `strong_delta`, `{"box", "pixels", "objects", "peak"}`. A sample ties a pair where the
+    oracle labels it `TieBand` or a tie policy and the report holds both present there, whatever
+    else the sample reads: a pixel tied and mismatched is in both its tie region and the mismatch
+    set. `ties.png` maps each pixel to its region.
   - `footprints`: per object, by the stable id of the stream's object table, `{"shown", "must",
     "may", "missing", "extra", "presence", "source"}`, each area `{"pixels", "box"}` or null:
     `shown` where the core shows it (in a visible stack at a sample at least); `must` where the
@@ -119,6 +122,13 @@ holds there, or an unbounded fragment whose box holds the pixel.
     else null; the areas say where it is partly wrong.
   - `by_object`: per object, the samples where a fragment of it is present on either side,
     `{"decisive", "agree", "tie", "unable", "open", "mismatch", "colour_outside"}`.
+  - `by_pair`: per pair of objects whose fragments met at a sample (each present there on either
+    side), keyed `"<a>|<b>"` with the two stable ids sorted bytewise, `{"tie", "exact",
+    "decisive", "mismatch"}`: `tie` the samples where the oracle ties a fragment of one with a
+    fragment of the other (`TieBand`, `ExactTie` or a tie policy, whatever the sample reads),
+    `exact` those of them where the tie is an `ExactTie` (coincident fragments, which paint order
+    decides: those samples are decisive, not tied); of the samples where both met, the decisive
+    and the mismatched. Two fragments of one object make no pair.
   - Boxes are `[x0, y0, x1, y1]`, half-open. An unjudged frame has its status, its reasons and
     zero counts.
 - `members.png`, judged frames: one byte per pixel, 0 or the pixel's strength.
@@ -128,6 +138,10 @@ holds there, or an unbounded fragment whose box holds the pixel.
 - `decisive.png`, judged frames: one byte per pixel, how many of its 16 samples are decisive
   (agreeing, hidden differences included, or mismatched), 0 to 16; summed over the frame it is
   `decisive`.
+- `ties.png`, judged frames: per pixel, the tie region it is in, as its index into `tie_regions`
+  counted from 1, or 0; independent of `classes.png`'s precedence. One byte per pixel where the
+  frame has at most 255 regions; past that the file is 16-bit greyscale (two bytes per pixel,
+  big-endian as PNG stores them), so every index fits up to 65,535 regions.
 - `aid.png`, with `--aid`: each member pixel by its strength, pale to red, over the core's frame
   dimmed. For triage and sheets; nothing reads it.
 

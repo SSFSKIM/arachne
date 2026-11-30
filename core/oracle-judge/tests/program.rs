@@ -262,7 +262,20 @@ fn the_command_line_writes_every_asked_frame_s_files() {
     let blue = frame.get("footprints").unwrap().get("probe-2").unwrap();
     assert_eq!(blue.get("presence"), Some(&Json::Null));
     assert!(frame.get("excess").unwrap().get("untested").is_some());
-    for name in ["members.png", "classes.png", "decisive.png", "aid.png"] {
+    assert!(
+        frame
+            .get("by_pair")
+            .unwrap()
+            .get("probe-1|probe-2")
+            .is_some()
+    );
+    for name in [
+        "members.png",
+        "classes.png",
+        "decisive.png",
+        "ties.png",
+        "aid.png",
+    ] {
         assert!(out.join("0").join(name).is_file(), "{name}");
     }
     // A seq neither the stream nor frames.json holds: a usage error, exit 2.
@@ -315,6 +328,80 @@ rows = zlib.decompress(idat)
 assert len(rows) == h * (w + 1)
 assert all(rows[r * (w + 1)] == 0 for r in range(h))
 assert b"".join(rows[r * (w + 1) + 1:(r + 1) * (w + 1)] for r in range(h)) == raw
+"#;
+    let out = Command::new("python3")
+        .args(["-c", check])
+        .arg(&path)
+        .arg(&raw)
+        .output()
+        .expect("python3 reads the PNG");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn ties_png_is_sixteen_bits_past_255_regions_and_reads_back_as_its_values() {
+    use arachne_oracle_judge::files::ties_png;
+    use arachne_oracle_judge::read::{Counts, Reading, TieRegion};
+    let region = TieRegion {
+        bbox: [0, 0, 1, 1],
+        pixels: 1,
+        objects: Vec::new(),
+        peak: 255,
+    };
+    let (w, h) = (300u32, 2u32);
+    let reading = |regions: usize, ties: Vec<u16>| Reading {
+        width: w,
+        height: h,
+        counts: Counts::default(),
+        groups: Vec::new(),
+        tie_regions: vec![region.clone(); regions],
+        footprints: Default::default(),
+        by_object: Default::default(),
+        by_pair: Default::default(),
+        members: vec![0; (w * h) as usize],
+        classes: vec![0; (w * h) as usize],
+        decisive: vec![0; (w * h) as usize],
+        ties,
+    };
+    // The IHDR's bit depth, the 25th byte of the file.
+    let few = ties_png(&reading(3, vec![2; (w * h) as usize]));
+    assert_eq!(few[24], 8);
+    let ties: Vec<u16> = (0..w * h).map(|i| (i % 300 + 1) as u16).collect();
+    let many = ties_png(&reading(300, ties.clone()));
+    assert_eq!(many[24], 16);
+    let dir = Scratch::new("judge-png16");
+    let path = dir.path().join("ties.png");
+    std::fs::write(&path, &many).unwrap();
+    let raw = dir.path().join("ties.raw");
+    std::fs::write(
+        &raw,
+        ties.iter()
+            .flat_map(|v| v.to_be_bytes())
+            .collect::<Vec<u8>>(),
+    )
+    .unwrap();
+    let check = r#"
+import struct, sys, zlib
+png, raw = open(sys.argv[1], "rb").read(), open(sys.argv[2], "rb").read()
+at, idat, size = 8, b"", None
+while at < len(png):
+    n, tag = struct.unpack(">I4s", png[at:at + 8])
+    body = png[at + 8:at + 8 + n]
+    if tag == b"IHDR":
+        size = struct.unpack(">IIBB", body[:10])
+    if tag == b"IDAT":
+        idat += body
+    at += 12 + n
+w, h, depth, colour = size
+assert (depth, colour) == (16, 0), size
+rows = zlib.decompress(idat)
+stride = 2 * w + 1
+assert len(rows) == h * stride
+assert b"".join(rows[r * stride + 1:(r + 1) * stride] for r in range(h)) == raw
 "#;
     let out = Command::new("python3")
         .args(["-c", check])

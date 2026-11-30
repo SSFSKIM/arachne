@@ -125,6 +125,18 @@ pub struct ObjectCounts {
     pub colour_outside: u64,
 }
 
+/// A pair of objects' samples: those where a fragment of each is present on either side.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PairCounts {
+    /// Samples where the oracle ties a fragment of one with a fragment of the other (`TieBand`,
+    /// `ExactTie` or a tie policy), whatever the sample reads.
+    pub tie: u64,
+    /// Of those, the samples where the tie is an `ExactTie`, which paint order decides.
+    pub exact: u64,
+    pub decisive: u64,
+    pub mismatch: u64,
+}
+
 /// A set of pixels, summarised.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Area {
@@ -171,7 +183,8 @@ pub struct Group {
 }
 
 /// A connected region (8-connected) of pixels whose samples tie two fragments of strongly
-/// different reported colours, larger than the cluster share.
+/// different reported colours, larger than the cluster share: the oracle's tie, both fragments
+/// reported present and one in the visible stack, whatever else the sample reads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TieRegion {
     pub bbox: [u32; 4],
@@ -198,6 +211,11 @@ pub struct Reading {
     pub classes: Vec<u8>,
     /// Row by row: how many of the pixel's 16 samples are decisive (agree or mismatched).
     pub decisive: Vec<u8>,
+    /// Row by row: the tie region the pixel is in, as its index into `tie_regions` from 1, or 0.
+    pub ties: Vec<u16>,
+    /// Each pair of objects whose fragments met at a sample (present there on either side), by
+    /// `"<a>|<b>"`, the two names sorted.
+    pub by_pair: BTreeMap<String, PairCounts>,
 }
 
 /// The name an object is mapped by: its stable id in the stream's object table.
@@ -400,6 +418,7 @@ pub fn read_frame(
 
     let mut counts = Counts::default();
     let mut by_object: BTreeMap<String, ObjectCounts> = BTreeMap::new();
+    let mut by_pair: BTreeMap<String, PairCounts> = BTreeMap::new();
     let (mut shown, mut must, mut may) = (Sets::default(), Sets::default(), Sets::default());
     let mut members: HashMap<u32, Member> = HashMap::new();
     let mut ties: HashMap<u32, (u8, BTreeSet<String>)> = HashMap::new();
@@ -668,30 +687,29 @@ pub fn read_frame(
             class = class.max(read.class());
             decisive[at as usize] += matches!(read, Read::Agree | Read::Mismatch) as u8;
             // Ties between strongly different colours the oracle computes, where at least one
-            // tied fragment shows.
-            if matches!(read, Read::Agree | Read::Tie) {
-                for p in ix.pairs(x, y, s).filter(|p| {
-                    matches!(p.label, 3 | 6..=8)
-                        && admitted(&ix, x, y, p.a).is_some()
-                        && admitted(&ix, x, y, p.b).is_some()
-                }) {
-                    let ea = (0..rep.entries.len())
-                        .find(|&e| ids[e] == Some(p.a) && rep.entries[e].cells[s] > 0);
-                    let eb = (0..rep.entries.len())
-                        .find(|&e| ids[e] == Some(p.b) && rep.entries[e].cells[s] > 0);
-                    let (Some(ea), Some(eb)) = (ea, eb) else {
-                        continue;
-                    };
-                    if !stack.contains(&ea) && !stack.contains(&eb) {
-                        continue;
-                    }
-                    let diff = max_channel_difference(colours[ea], colours[eb]);
-                    if diff > thresholds.strong_delta {
-                        let t = ties.entry(at).or_default();
-                        t.0 = t.0.max(diff);
-                        t.1.insert(names[p.a as usize].clone());
-                        t.1.insert(names[p.b as usize].clone());
-                    }
+            // tied fragment shows: the oracle's tie and the report's presence, whatever the
+            // sample reads.
+            for p in ix.pairs(x, y, s).filter(|p| {
+                matches!(p.label, 3 | 6..=8)
+                    && admitted(&ix, x, y, p.a).is_some()
+                    && admitted(&ix, x, y, p.b).is_some()
+            }) {
+                let ea = (0..rep.entries.len())
+                    .find(|&e| ids[e] == Some(p.a) && rep.entries[e].cells[s] > 0);
+                let eb = (0..rep.entries.len())
+                    .find(|&e| ids[e] == Some(p.b) && rep.entries[e].cells[s] > 0);
+                let (Some(ea), Some(eb)) = (ea, eb) else {
+                    continue;
+                };
+                if !stack.contains(&ea) && !stack.contains(&eb) {
+                    continue;
+                }
+                let diff = max_channel_difference(colours[ea], colours[eb]);
+                if diff > thresholds.strong_delta {
+                    let t = ties.entry(at).or_default();
+                    t.0 = t.0.max(diff);
+                    t.1.insert(names[p.a as usize].clone());
+                    t.1.insert(names[p.b as usize].clone());
                 }
             }
             // The objects present at the sample, on either side.
@@ -703,6 +721,28 @@ pub fn read_frame(
                 .map(|&e| entry_name(&rep.entries[e].identity))
                 .collect();
             named.extend(reported_names.iter().map(String::as_str));
+            // Each pair of objects met there, and whether the oracle ties a pair of their
+            // fragments there, and how.
+            let mut tied: BTreeMap<(&str, &str), bool> = BTreeMap::new();
+            for p in ix
+                .pairs(x, y, s)
+                .filter(|p| matches!(p.label, 3 | 4 | 6..=8))
+            {
+                let (a, b) = (names[p.a as usize].as_str(), names[p.b as usize].as_str());
+                *tied.entry((a.min(b), a.max(b))).or_default() |= p.label == 4;
+            }
+            let met: Vec<&str> = named.iter().copied().collect();
+            for (i, &a) in met.iter().enumerate() {
+                for &b in &met[i + 1..] {
+                    let o = by_pair.entry(format!("{a}|{b}")).or_default();
+                    if let Some(&exact) = tied.get(&(a, b)) {
+                        o.tie += 1;
+                        o.exact += exact as u64;
+                    }
+                    o.decisive += matches!(read, Read::Agree | Read::Mismatch) as u64;
+                    o.mismatch += (read == Read::Mismatch) as u64;
+                }
+            }
             for name in named {
                 let o = by_object.entry(name.to_owned()).or_default();
                 match read {
@@ -770,9 +810,18 @@ pub fn read_frame(
         })
         .collect();
     let limit = thresholds.cluster_share * width as f64 * height as f64;
-    let tie_regions = components(width, height, |at| ties.contains_key(&at))
+    let regions: Vec<Vec<u32>> = components(width, height, |at| ties.contains_key(&at))
         .into_iter()
         .filter(|comp| comp.len() as f64 > limit)
+        .collect();
+    let mut tie_map = vec![0u16; (width * height) as usize];
+    for (i, comp) in regions.iter().enumerate() {
+        for &at in comp {
+            tie_map[at as usize] = (i + 1).min(u16::MAX as usize) as u16;
+        }
+    }
+    let tie_regions = regions
+        .into_iter()
         .map(|comp| TieRegion {
             bbox: bbox_of(&comp, width),
             pixels: comp.len() as u64,
@@ -833,9 +882,11 @@ pub fn read_frame(
         tie_regions,
         footprints,
         by_object,
+        by_pair,
         members: member_bytes,
         classes,
         decisive,
+        ties: tie_map,
     }
 }
 
