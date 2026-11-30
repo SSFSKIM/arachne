@@ -6,6 +6,11 @@ Usage::
         [--frames 100] [--threads 2] [--cpus 0,1] [--size 1920x1080]
         [--light ce|soft] [--json FILE] [--save DIR | --xf DIR]
     python benchmarks/scale/run.py --smoke
+    python benchmarks/scale/run.py --whole --engine arachne|ce --scene NAME ...
+
+``--whole`` is the whole-frame mode, each engine's frame from the scene's
+state to pixels, CE 0.20.1's among them (``whole.py``, which documents it).
+Without it the benchmark times the core's draw alone, as follows.
 
 Each scene (``scenes.py``: 10,000 shaded spheres orbiting, 10,000 arrows
 under a turning 3D camera, the same under a still 2D one (``arrows_flat``, not
@@ -32,14 +37,15 @@ file, ``DIR/<scene>.xf``, with its counts beside it (``<scene>.json``);
 
 ``--smoke`` builds tiny versions of the scenes without drawing them, and
 needs no compiled core: it checks the arrows batch into one ``instances``
-record, every arrow factored, and the points into one ``points`` record.
+record, every arrow factored, and the points into one ``points`` record, and
+that the scene sources the whole-frame mode draws are built and set to a
+frame id's state.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import platform
 import statistics
 import sys
@@ -50,13 +56,8 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import scenes  # noqa: E402
-
-
-def _pin(cpus: list[int]) -> str:
-    if not hasattr(os, "sched_setaffinity"):
-        return "not pinned (no sched_setaffinity here)"
-    os.sched_setaffinity(0, set(cpus))
-    return "pinned to cpus " + ",".join(str(c) for c in sorted(os.sched_getaffinity(0)))
+import sources  # noqa: E402
+from whole import pin  # noqa: E402
 
 
 def _ms(seconds: list[float]) -> dict[str, float]:
@@ -139,15 +140,25 @@ def smoke() -> int:
     orbit = scenes.spheres(50, 2, size=size, light="ce", encode=False)
     assert orbit.frames[0].shape == (50, 3, 4)
     assert (orbit.frames[0] != orbit.frames[1]).any()
+    import arachne
+
+    with arachne.tempconfig({"pixel_width": size[0], "pixel_height": size[1]}):
+        for name in sources.NAMES:
+            sources.build(arachne, name, 4).set_state(37)
     print(
         f"smoke: arrows {arrows.count} -> {arrows.instances} instances record,"
         f" {arrows.factored} leaves factored; points {cloud.count} -> 1 points"
-        " record; spheres move between frames"
+        " record; spheres move between frames; the scene sources set frame 37"
     )
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if "--whole" in argv:
+        import whole
+
+        return whole.main([a for a in argv if a != "--whole"])
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--scenes", default="spheres,arrows,points")
     parser.add_argument("--frames", type=int, default=100)
@@ -183,7 +194,7 @@ def main(argv: list[str] | None = None) -> int:
         args.save.mkdir(parents=True, exist_ok=True)
         for scene in built:
             _store(args.save, scene)
-    pinned = _pin([int(c) for c in args.cpus.split(",")])
+    pinned = pin([int(c) for c in args.cpus.split(",")])
     import arachne_core
 
     print(
