@@ -825,6 +825,87 @@ fn a_prototype_s_paint_in_a_table_of_no_stops_draws_as_a_record_s() {
     assert!(mesh(Paint::Table(empty.key()), vec![empty.clone()]) == mesh(Paint::None, Vec::new()));
 }
 
+/// A prototype's gradient stroke (a table of two stops) is refused wherever a member strokes it:
+/// at the member's own width where the record carries widths (XF 1.7), whatever its block's, for
+/// the record's prototype and a part's alike. Where no member strokes it, every one at width 0,
+/// it paints nothing and draws as the prototype unstroked.
+#[test]
+fn a_gradient_stroke_is_refused_where_a_member_s_own_width_strokes_it() {
+    let (shaft, tip) = arrow();
+    let (shaft_paint, tip_paint) = arrow_paints();
+    // Members 0 and 2 are shafts, 1 and 3 tips.
+    let placements = arrow_placements(2);
+    let rows: Vec<[f64; 4]> = (0..placements.len()).map(|i| colour(i, 0.3)).collect();
+    let two = Stops::new(vec![[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]]);
+    let stroked = |block: &PaintBlock, stroke: Paint, width: f64| PaintBlock {
+        stroke,
+        stroke_width: width,
+        ..block.clone()
+    };
+    let graded = |block: &PaintBlock, width: f64| stroked(block, Paint::Table(two.key()), width);
+    let unstroked = |block: &PaintBlock, width: f64| stroked(block, Paint::None, width);
+    let draw = |shaft_paint: PaintBlock, tip_paint: PaintBlock, widths: &[f64]| {
+        let prototypes = [(shaft.clone(), shaft_paint), (tip.clone(), tip_paint)];
+        let (shape, record, mut paints) = batch(2, &prototypes, &placements, &rows, widths, 300);
+        paints.push(two.clone());
+        let mut d = arachne_core::probes::first_delta(looking_down(), &[(shape, record)], &[2]);
+        d.upload.push(tip.clone());
+        d.upload_paints = paints;
+        let mut s = Stream::new();
+        s.apply(&d).expect("the delta applies");
+        s.draw(W, H, 2)
+    };
+    let refused = |drawn: Result<Vec<u8>, DrawError>| match drawn {
+        Err(DrawError::Unsupported(u)) => {
+            assert_eq!(u.reason, "a instances's gradient paint is not drawn yet")
+        }
+        Ok(_) => panic!("a member's gradient stroke drawn"),
+        Err(e) => panic!("{e:?}"),
+    };
+    // A block of width 0, one of its members stroking at a width of its own: the record's
+    // prototype's, then a part's.
+    let shaft_wide = [0.0, 3.0, 4.0, 3.0];
+    let tip_wide = [9.0, 0.0, 9.0, 2.0];
+    refused(draw(
+        graded(&shaft_paint, 0.0),
+        tip_paint.clone(),
+        &shaft_wide,
+    ));
+    refused(draw(
+        shaft_paint.clone(),
+        graded(&tip_paint, 0.0),
+        &tip_wide,
+    ));
+    // A block of width above 0, without widths: refused as before.
+    refused(draw(graded(&shaft_paint, 9.0), tip_paint.clone(), &[]));
+    refused(draw(shaft_paint.clone(), graded(&tip_paint, 3.0), &[]));
+
+    // No member strokes the gradient: its block at width 0 without widths, or every member of
+    // it at width 0 whatever its block's.
+    let shaft_none = [0.0, 3.0, 0.0, 3.0];
+    let tip_none = [9.0, 0.0, 9.0, 0.0];
+    let shafts: [(f64, &[f64]); 3] = [(0.0, &[]), (0.0, &shaft_none), (9.0, &shaft_none)];
+    for (width, widths) in shafts {
+        let frame = draw(graded(&shaft_paint, width), tip_paint.clone(), widths).unwrap();
+        let plain = draw(unstroked(&shaft_paint, width), tip_paint.clone(), widths).unwrap();
+        assert!(
+            frame == plain,
+            "shaft at {width}, {widths:?}: drawn otherwise"
+        );
+        let n = drawn_pixels(&frame);
+        assert!(n > 50, "{n} pixels");
+    }
+    let tips: [(f64, &[f64]); 2] = [(0.0, &[]), (3.0, &tip_none)];
+    for (width, widths) in tips {
+        let frame = draw(shaft_paint.clone(), graded(&tip_paint, width), widths).unwrap();
+        let plain = draw(shaft_paint.clone(), unstroked(&tip_paint, width), widths).unwrap();
+        assert!(
+            frame == plain,
+            "tip at {width}, {widths:?}: drawn otherwise"
+        );
+    }
+}
+
 /// A thousand coincident points of one cloud, each a 64-pixel block: the frame its last point
 /// draws alone. (The opaque pass keeps one block's fragment per pixel: `composite.rs`.)
 #[test]
