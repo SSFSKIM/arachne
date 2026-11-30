@@ -18,7 +18,13 @@ mapping of its own (a framed image gives its image one), or a file
 
 A framed image's plate and image are one opaque panel; its caption and
 credit are the texts they are (:mod:`.parts`). What the image checks read
-of it, at the frame it is read in, is its :class:`Framed`.
+of it, at the frame it is read in, is its :class:`Framed`, read off its own
+members: the panel is the box of its plate while the plate shows, else of
+its image while the image shows; the credit is held to where its image is
+laid out, shown or not.
+
+A zoomed display (an image of what another camera sees) is no picture: no
+image check reads one, as a framed image's image or alone.
 """
 
 from __future__ import annotations
@@ -32,15 +38,19 @@ __all__ = [
     "holds_framed",
     "in_panel",
     "is_framed",
+    "is_display",
     "picture_of",
+    "raster_shows",
+    "raster_size",
 ]
 
 import os
 from collections.abc import Callable, Container
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
+    from arachne.camera.projection import Box
     from arachne.mobject.mobject import Mobject
 
 #: The attribute that makes a group a framed image.
@@ -57,6 +67,15 @@ class Framed:
     otherwise), whether its credit is one of its members and whether the
     scene holds it there, the margin it was built with and its image's
     height then, and the size in pixels of the picture it shows.
+
+    Where its members are on the screen (home-frame units, as a leaf's
+    boxes): ``source``, the stable id of what its panel is the box of (its
+    plate while that shows, else its image while that shows; ``None`` when
+    neither does), and ``box``, that box; ``image_box``, where its image is
+    laid out, shown or not, and whether it shows (``image_shows``);
+    ``caption_box``, its caption's while the caption shows; ``credit_box``
+    and ``credit_tallest`` (its tallest glyph's height), and whether its
+    credit shows (``credit_inks``).
     """
 
     name: str
@@ -69,6 +88,27 @@ class Framed:
     margin: float
     built_height: float | None
     pixel_size: tuple[int, int] | None
+    source: str | None = None
+    box: Box | None = None
+    image_box: Box | None = None
+    image_shows: bool = False
+    caption_box: Box | None = None
+    credit_box: Box | None = None
+    credit_tallest: float = 0.0
+    credit_inks: bool = False
+
+
+class Measure(Protocol):
+    """How the reader of a frame measures a member of a framed image."""
+
+    def box(self, mob: Mobject) -> Box | None:
+        """Where ``mob``'s family is laid out on the screen."""
+
+    def tallest(self, mob: Mobject) -> float:
+        """The height of the tallest member of ``mob``'s family there."""
+
+    def inks(self, mob: Mobject) -> bool:
+        """Whether ``mob``'s family lays any paint."""
 
 
 @dataclass(frozen=True)
@@ -106,47 +146,108 @@ def holds_framed(mob: Mobject) -> bool:
     )
 
 
+def is_display(mob: Any) -> bool:
+    """Whether ``mob`` is a zoomed display: an image of what a camera sees."""
+    from arachne.mobject.types.image_mobject import ImageMobjectFromCamera
+
+    return isinstance(mob, ImageMobjectFromCamera)
+
+
 def framed_member(framed: Mobject, name: str) -> Mobject | None:
-    """``framed``'s member ``name`` while it is one of its members."""
+    """``framed``'s member ``name`` while it is one of its members (never a
+    zoomed display).
+    """
     from arachne.mobject.mobject import Mobject
 
     held = getattr(framed, name, None)
-    if not isinstance(held, Mobject):
+    if not isinstance(held, Mobject) or is_display(held):
         return None
     return held if any(m is held for m in framed.get_family()) else None
 
 
 def in_panel(framed: Mobject, child: Mobject) -> bool:
     """Whether ``child``, a member of ``framed``, is of its panel."""
+    if is_display(child):
+        return False
     return any(getattr(framed, name, None) is child for name in PANEL)
 
 
+def raster_size(mob: Any) -> tuple[int, int] | None:
+    """The width and height of the pixels a still image holds; ``None`` for
+    anything else, whose pixels are not read for their size (a clip's are a
+    decoded frame).
+    """
+    from arachne.mobject.types.image_mobject import ImageMobject
+
+    if not isinstance(mob, ImageMobject):
+        return None
+    shape = tuple(mob.pixel_array.shape)
+    return (int(shape[1]), int(shape[0])) if len(shape) >= 2 else None
+
+
+def raster_shows(mob: Any) -> bool:
+    """Whether an image shows any of its picture: a still image while any of
+    its pixels is not wholly transparent; any other image always.
+    """
+    from arachne.mobject.types.image_mobject import ImageMobject
+
+    if not isinstance(mob, ImageMobject):
+        return True
+    pixels = mob.pixel_array
+    return pixels.ndim != 3 or pixels.shape[2] != 4 or bool(pixels[..., 3].max() > 0)
+
+
 def framed_of(
-    framed: Mobject, stable_id: Callable[[Mobject], str], shown: Container[int]
+    framed: Mobject,
+    stable_id: Callable[[Mobject], str],
+    shown: Container[int],
+    measure: Measure,
 ) -> Framed:
-    """``framed`` as the frame holds it, its members named by ``stable_id``;
-    ``shown`` holds the ids of every mobject the frame's scene holds.
+    """``framed`` as the frame holds it, its members named by ``stable_id``
+    and measured by ``measure``; ``shown`` holds the ids of every mobject
+    the frame's scene holds.
     """
     from arachne.mobject.mobject import Mobject
 
     image = framed_member(framed, "image")
+    plate = framed_member(framed, "plate")
+    caption = framed_member(framed, "caption")
     credit = getattr(framed, "credit", None)
     credit = credit if isinstance(credit, Mobject) else None
     held = framed_member(framed, "credit")
     sidecar = getattr(framed, "sidecar", None)
     size = sidecar.get("pixel_size") if isinstance(sidecar, dict) else None
     built = getattr(framed, "built_image_height", None)
+    image_shows = image is not None and raster_shows(image)
+    if plate is not None and measure.inks(plate):
+        source: Mobject | None = plate
+    elif image_shows:
+        source = image
+    else:
+        source = None
     return Framed(
         name=_name(framed, image),
         image=_id(image, stable_id),
-        plate=_id(framed_member(framed, "plate"), stable_id),
-        caption=_id(framed_member(framed, "caption"), stable_id),
+        plate=_id(plate, stable_id),
+        caption=_id(caption, stable_id),
         credit=_id(credit, stable_id),
         credit_member=held is not None,
         credit_shown=held is not None and id(held) in shown,
         margin=float(getattr(framed, "margin", 0.0) or 0.0),
         built_height=_positive_float(built),
-        pixel_size=_size(size) or _pixels(image),
+        pixel_size=_size(size) or raster_size(image),
+        source=_id(source, stable_id),
+        box=measure.box(source) if source is not None else None,
+        image_box=measure.box(image) if image is not None else None,
+        image_shows=image_shows,
+        caption_box=(
+            measure.box(caption)
+            if caption is not None and measure.inks(caption)
+            else None
+        ),
+        credit_box=measure.box(held) if held is not None else None,
+        credit_tallest=measure.tallest(held) if held is not None else 0.0,
+        credit_inks=held is not None and measure.inks(held),
     )
 
 
@@ -193,14 +294,3 @@ def _size(value: Any) -> tuple[int, int] | None:
     ):
         return int(value[0]), int(value[1])
     return None
-
-
-def _pixels(image: Mobject | None) -> tuple[int, int] | None:
-    """The width and height of ``image``'s pixels; ``None`` for a leaf that
-    holds none to read.
-    """
-    pixels = getattr(image, "pixel_array", None)
-    shape: tuple[int, ...] = tuple(getattr(pixels, "shape", ()))
-    if len(shape) < 2:
-        return None
-    return int(shape[1]), int(shape[0])

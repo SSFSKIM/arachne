@@ -22,6 +22,7 @@ from arachne import (
     DOWN,
     LEFT,
     ORIGIN,
+    PI,
     RIGHT,
     UP,
     FadeIn,
@@ -34,6 +35,7 @@ from arachne import (
     Square,
     Text,
     ThreeDScene,
+    ZoomedScene,
 )
 from arachne.lint.bridge import arm, sweep
 
@@ -381,6 +383,136 @@ class FixedIn3D(ThreeDScene):
         fixed = Framed().scale(0.5)  # @fixed
         self.add(loose)
         self.add_fixed_in_frame_mobjects(fixed)
+        self.wait(0.25)
+        sweep()
+
+
+# -- where a framed image's panel is, and what reads it ------------------------------
+
+
+class ImageOverhangsItsPlate(Scene):
+    """The image slid past the frame's right edge inside a plate that stays
+    centred: the panel is the plate's box, which the frame holds.
+    """
+
+    def construct(self):
+        f = Framed(height=3.0)
+        f.image.shift(RIGHT * 6)
+        self.add(f)
+        self.wait(0.25)
+        sweep()
+
+
+class OnlyTheImageFixedIn3D(ThreeDScene):
+    """The plate projects and only the image is fixed in the frame: the
+    panel is the plate's, which is not fixed, so nothing is asked.
+    """
+
+    def construct(self):
+        f = Framed().scale(0.5)
+        self.add(f)
+        # The camera's own layer, so the framed image stays whole.
+        self.renderer.camera.add_fixed_in_frame_mobjects(f.image)
+        self.wait(0.25)
+        sweep()
+
+
+class UnplatedTurnedPastTheTop(Scene):
+    """A square picture without a plate, turned an eighth of a turn, its top
+    corner past the top edge: the panel is the box of all four corners.
+    """
+
+    def construct(self):
+        f = Framed(photo(400, 400), plate=False, height=3.0)
+        f.rotate(PI / 4)
+        f.shift(UP * (4.0 - f.image.get_top()[1] + 0.5))
+        self.add(f)
+        self.wait(0.25)
+        sweep()
+
+
+class ImageHiddenItsCreditUnder(Scene):
+    """Only the image is made transparent: the credit still sits under
+    where the image is laid out.
+    """
+
+    def construct(self):
+        f = Framed(height=3.0)
+        f.image.set_opacity(0)
+        self.add(f)
+        self.wait(0.25)
+        sweep()
+
+
+class ACopyOfTheCreditUnderneath(Scene):
+    """A copy of the credit drawn first at the same spot: the frame's own
+    credit is still on screen and visible.
+    """
+
+    def construct(self):
+        f = Framed(height=3.0)
+        self.add(f.credit.copy(), f)
+        self.wait(0.25)
+        sweep()
+
+
+class ZoomedDisplayWithProvenance(ZoomedScene):
+    """A zoomed display that carries a sidecar: no picture, no credit asked."""
+
+    def construct(self):
+        self.add(Square(1.0))
+        self.activate_zooming(animate=False)
+        self.zoomed_display.sidecar = {}
+        self.wait(0.25)
+        sweep()
+
+
+class ZoomedDisplayAsAFramedImage(ZoomedScene):
+    """A group marked as a framed image whose image is a zoomed display, with
+    no plate and no credit: no image rule reads a display, so no panel.
+    """
+
+    def construct(self):
+        self.add(Square(1.0))
+        self.activate_zooming(animate=False)
+        display = self.zoomed_display
+        self.remove(display)
+        holder = Group(display)
+        holder.framed_image = True
+        holder.image = display
+        holder.plate = holder.caption = holder.credit = None
+        holder.sidecar = {"credit_line": CREDIT, "pixel_size": [2, 2]}
+        holder.margin = 0.15
+        holder.built_image_height = float(display.height)
+        self.add(holder)
+        self.wait(0.25)
+        sweep()
+
+
+class HoldUpscaledArrivingExempted(Scene):
+    """An enlarged framed image carried off the frame and back, exempted:
+    the hold that opens while it comes back is excused with it.
+    """
+
+    def construct(self):
+        arm()
+        f = Framed(photo(300, 200), height=3.0)
+        self.add(f)
+        self.play(f.animate.shift(RIGHT * 12), run_time=0.5)
+        self.play(f.animate.move_to(ORIGIN), run_time=2.0)
+        self.wait(1.0)
+        sweep(exempt=[f])
+
+
+class CreditSmallInPortrait(Scene):
+    """A portrait frame (4.5 by 8 units): the credit's tallest glyph is 0.09
+    units, 12 px of the frame's 1080 rows.
+    """
+
+    def construct(self):
+        f = Framed(height=3.0)
+        f.scale(0.09 / max(glyph.height for glyph in f.credit.submobjects))
+        self.add(f)
         self.wait(0.25)
         sweep()
 
