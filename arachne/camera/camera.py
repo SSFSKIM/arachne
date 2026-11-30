@@ -108,6 +108,12 @@ def display_plain_mobjects(
 #: entry, whatever the module's name is bound to later.
 _ENGINE_PLAIN_DISPLAY = display_plain_mobjects
 
+#: The code of :func:`display_plain_mobjects` as this module compiled it:
+#: what a renderer drawing plays that waited puts back in the shared entry
+#: (:func:`arachne.timeline.camera_code.as_the_engine_made`), whatever code
+#: scene code put in its place since.
+_ENGINE_PLAIN_CODE = display_plain_mobjects.__code__
+
 
 #: Per camera, by id: the camera, weakly, and what a read of its picture
 #: calls first, weakly (:func:`_on_picture_read`).

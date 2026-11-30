@@ -22,6 +22,7 @@ from arachne import (
     FadeIn,
     Group,
     ImageMobject,
+    Mobject,
     Rectangle,
     Scene,
     Square,
@@ -732,6 +733,43 @@ class DisplayEntryReplaced(Scene):
         self.play(square.animate.shift(LEFT), run_time=0.2)
         self.camera.display_funcs[VMobject] = lambda batch, pixel_array: batch
         self.play(square.animate.shift(RIGHT), run_time=0.2)
+
+
+def _paints_red(batch, pixel_array):
+    """Code a scene can put in place of the plain display entry's: it paints
+    the whole picture red.
+    """
+    pixel_array[:, :, 0] = 255
+    return batch
+
+
+class PlainEntryCodePatched(Scene):
+    """A point-sized plain mobject beside a square that moves; then the
+    script takes the plain mobject away, puts its own code in the camera's
+    display of plain mobjects, which every camera shares, and the square
+    moves again: drawn as called, that code never runs. The play before
+    waited, so it is drawn once the next begins, with the entry's code as
+    the engine made it. The script puts the entry's code back as it ends.
+    With ``live`` set, as :class:`CameraCodeMidScript`'s.
+    """
+
+    live = False
+
+    def construct(self):
+        if type(self).live:
+            self.renderer.get_frame()
+        marker = Mobject().set_points(np.array([[0.0, 0.0, 0.0]]))
+        square = Square()
+        self.add(marker, square)
+        self.play(square.animate.shift(LEFT), run_time=0.2)
+        self.remove(marker)
+        plain = self.camera.display_funcs[Mobject]
+        engine = plain.__code__
+        plain.__code__ = _paints_red.__code__
+        try:
+            self.play(square.animate.shift(RIGHT), run_time=0.2)
+        finally:
+            plain.__code__ = engine
 
 
 class DisplayPatchedAndLeft(ZoomedScene):

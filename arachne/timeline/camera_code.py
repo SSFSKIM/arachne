@@ -347,10 +347,11 @@ def _engine_instance(camera: Any, name: str) -> Callable[[], None]:
 
 def _engine_displays(camera: Any) -> Callable[[], None]:
     """Give ``camera`` the table of display functions ``Camera.__init__``
-    makes, in place of the one the scene's code changed; the undoing, which
-    puts that one back, the same object.
+    makes, in place of the one the scene's code changed, its plain entry
+    running the code the engine compiled for it; the undoing, which puts
+    that table back, the same object, and the entry's code as it was.
     """
-    from arachne.camera.camera import _ENGINE_PLAIN_DISPLAY
+    from arachne.camera.camera import _ENGINE_PLAIN_CODE, _ENGINE_PLAIN_DISPLAY
     from arachne.mobject.mobject import Mobject
     from arachne.mobject.types.image_mobject import AbstractImageMobject
     from arachne.mobject.types.point_cloud_mobject import PMobject
@@ -373,8 +374,13 @@ def _engine_displays(camera: Any) -> Callable[[], None]:
     own = vars(camera)
     had, held = "display_funcs" in own, own.get("display_funcs")
     own["display_funcs"] = table
+    # The entry is one function every camera shares, so code the scene put
+    # in it in place is in the table above too: the engine's goes back in.
+    code = _ENGINE_PLAIN_DISPLAY.__code__
+    _ENGINE_PLAIN_DISPLAY.__code__ = _ENGINE_PLAIN_CODE
 
     def undo() -> None:
+        _ENGINE_PLAIN_DISPLAY.__code__ = code
         if had:
             own["display_funcs"] = held
         else:
