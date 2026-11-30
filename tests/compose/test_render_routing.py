@@ -9,6 +9,7 @@ one whose device draws nothing (the drawing on a device is
 from __future__ import annotations
 
 import os
+import pickle
 from fractions import Fraction
 from pathlib import Path
 
@@ -504,7 +505,7 @@ class _Unopened:
 
 
 def test_a_worker_whose_device_will_not_open_refuses_the_render_as_itself(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, unused_device
 ):
     """The render's workers draw the gpu route; a worker's device that will
     not open refuses the render with the refusal itself, not a worker's
@@ -519,6 +520,66 @@ def test_a_worker_whose_device_will_not_open_refuses_the_render_as_itself(
     assert made.renderer.worker_fallback is None
     assert isinstance(refused.value.__cause__, Exception)
     assert type(refused.value.__cause__).__name__ == "WorkerFailed"
+
+
+#: The pin of a device other than the one :data:`PIN` names.
+ELSEWHERE = {**PIN, "adapter": "Another Card"}
+
+
+class _Elsewhere:
+    """A compositor opened on another adapter than the pin's, which draws
+    nothing (it has no ``draw``).
+    """
+
+    pin = ELSEWHERE
+
+    def __init__(self, width: int, height: int) -> None:
+        self.width = width
+        self.height = height
+
+
+class _Moved:
+    """A host whose device opens on another adapter than the one it named:
+    its adapters changed between the two.
+    """
+
+    def pin(self):
+        return dict(PIN)
+
+    def open(self, width, height):
+        return _Elsewhere(width, height)
+
+
+def test_a_moved_pin_is_pickled_and_made_again_whole():
+    moved = device.PinMoved(PIN, ELSEWHERE)
+    again = pickle.loads(pickle.dumps(moved))
+    assert type(again) is device.PinMoved
+    assert (again.pinned, again.opened) == (PIN, ELSEWHERE)
+    assert str(again) == str(moved)
+    assert "A Card" in str(moved)
+    assert "Another Card" in str(moved)
+
+
+@pytest.mark.parametrize("render_workers", [1, 2], ids=["here", "by workers"])
+def test_a_device_opened_elsewhere_than_the_pin_fails_the_render_before_a_frame(
+    tmp_path, monkeypatch, unused_device, render_workers
+):
+    """The device opened to draw is not the pinned one: the render fails
+    with both pins, before a frame is drawn (the compositor has no
+    ``draw``) or a movie written; from a worker, as itself.
+    """
+    monkeypatch.setattr(device, "door", _Moved())
+    monkeypatch.setenv(BLUR_LATER, "1")
+    with config_of(tmp_path, disable_caching=True, render_workers=render_workers):
+        made = BlurredLater()
+        with pytest.raises(device.PinMoved) as moved:
+            made.render()
+    assert (moved.value.pinned, moved.value.opened) == (PIN, ELSEWHERE)
+    writer = made.renderer.file_writer
+    assert not Path(writer.movie_file_path).exists()
+    if render_workers > 1:
+        assert made.renderer.worker_fallback is None
+        assert type(moved.value.__cause__).__name__ == "WorkerFailed"
 
 
 def test_a_camera_chosen_before_any_play_leaves_the_render_waiting(tmp_path, no_gpu):

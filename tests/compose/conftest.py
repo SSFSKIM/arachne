@@ -69,6 +69,15 @@ def no_gpu(monkeypatch):
 
 
 @pytest.fixture
+def unused_device(monkeypatch):
+    """This process as one that has not used its GPU device
+    (:func:`arachne.compose.device.in_use`): a door of a test opens none,
+    whatever an earlier test's door did here.
+    """
+    monkeypatch.setattr(device, "_used", False)
+
+
+@pytest.fixture
 def a_gpu(monkeypatch):
     """This process as one on a host with a GPU, which draws nothing."""
     monkeypatch.setattr(device, "door", _Door(dict(PIN)))

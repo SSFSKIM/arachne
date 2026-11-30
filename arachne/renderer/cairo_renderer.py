@@ -508,7 +508,8 @@ class CairoRenderer:
     ) -> Drawing:
         """The drawing frames of ``record`` are drawn with on the ``gpu``
         route, under ``drawing``: a stack on this process's device (opened
-        at its first frame; a forked worker opens its own).
+        at its first frame; a forked worker opens its own), which must be
+        the device the render was pinned to (else :class:`.PinMoved`).
         """
         from ..compose import device
         from ..compose.stack import Stack
@@ -518,6 +519,9 @@ class CairoRenderer:
         opened = device.compositor(camera.pixel_width, camera.pixel_height)
         if opened is None:
             raise routing.GpuRequired(self._route.capabilities)
+        if self._pin is not None and dict(opened.pin) != self._pin:
+            # Nothing is drawn under keys naming a device that did not draw.
+            raise device.PinMoved(self._pin, opened.pin)
         # A stack's drawing takes no frame from ``reuse`` and keeps none in it.
         return Drawing(
             record,
@@ -925,9 +929,12 @@ class CairoRenderer:
                 # The core refused a frame: the render draws the scene on
                 # Cairo instead, as it would have had it drawn it here.
                 raise Unable(failed.message) from failed
-            if isinstance(failed.error, routing.refusals.Refusal):
+            from ..compose.device import PinMoved
+
+            if isinstance(failed.error, (routing.refusals.Refusal, PinMoved)):
                 # A worker could not draw on the route (its device would not
-                # open): the render's own refusal, as raised there.
+                # open, or opened on another adapter than the pin's): the
+                # render's own failure, as raised there.
                 raise failed.error from failed
             raise
         except BaseException:
@@ -937,16 +944,26 @@ class CairoRenderer:
 
     def _refused_by_workers(self, scene: Scene, ranges: int) -> str | None:
         """Why the scene's frames are drawn in this process once it has run,
-        cut into ``ranges`` ranges, or ``None``: one range to draw, or a
-        camera whose drawing runs code at each frame that can read what no
-        record holds, which a process drawing after the scene ran would
-        read as the scene left it.
+        cut into ``ranges`` ranges, or ``None``: one range to draw; on the
+        ``gpu`` route, a process that has used its device
+        (:func:`.compose.device.in_use`), from which a forked worker can
+        open none; or a camera whose drawing runs code at each frame that
+        can read what no record holds, which a process drawing after the
+        scene ran would read as the scene left it.
         """
         from ..frame_ir.painter import user_camera
         from ..timeline.draw import _paints_its_list
 
         if ranges < 2:
             return "one play to draw"
+        if self._on_gpu():
+            from ..compose import device
+
+            if device.in_use():
+                return (
+                    "this process has used its GPU device, and a worker"
+                    " forked from it can open none"
+                )
         camera = self.camera
         if not _paints_its_list(camera):
             return (
@@ -1258,6 +1275,11 @@ class CairoRenderer:
         if route.name == "gpu":
             from ..compose import device
 
+            if self._by_workers:
+                # The device is named in a child forked from this process,
+                # which keeps no thread beside the render's (the bars'
+                # monitor starts again with the next bar).
+                _stop_progress_monitor()
             pin = device.pin()
             if pin is None:
                 raise routing.GpuRequired(route.capabilities)
