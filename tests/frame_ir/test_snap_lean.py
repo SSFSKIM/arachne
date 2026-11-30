@@ -7,14 +7,28 @@ snaps a shape unmeasured, so it cannot pass on nothing.
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import os
 import subprocess
 import sys
+from typing import Any
 
 import numpy as np
 import pytest
 
-from arachne import DEGREES, RED, TAU, ParametricFunction, Surface, ThreeDScene
+from arachne import (
+    BLUE,
+    DEGREES,
+    RED,
+    TAU,
+    ArrowVectorField,
+    Circle,
+    ParametricFunction,
+    Surface,
+    ThreeDScene,
+    VGroup,
+)
 from arachne.frame_ir import canonical, joins
 from arachne.frame_ir.canonical import Canonical
 from arachne.frame_ir.xf import Delta, PaintTable, Record, Shape
@@ -179,7 +193,12 @@ def _same(a, b) -> bool:
     if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
         return type(a) is type(b) and len(a) == len(b) and all(map(_same, a, b))
     if isinstance(a, Shape) and isinstance(b, Shape):
-        return a.kind == b.kind and a.key == b.key and _same(a.data, b.data)
+        return (
+            a.kind == b.kind
+            and a.key == b.key
+            and a.emitted == b.emitted
+            and _same(a.data, b.data)
+        )
     if isinstance(a, Record) and isinstance(b, Record):
         return a.kind == b.kind and _same(a.fields, b.fields)
     if isinstance(a, PaintTable) and isinstance(b, PaintTable):
@@ -199,19 +218,8 @@ def _handed(measure: bool, stream: list[Delta] | None = None, **kw) -> list[Delt
         return _snapped(measure, stream, **kw)
 
 
-_PARTS = (
-    "t",
-    "seq",
-    "objects",
-    "view",
-    "upload",
-    "upload_paints",
-    "release",
-    "set",
-    "remove",
-    "order",
-    "source",
-)
+#: Every part of a delta.
+_PARTS = tuple(part.name for part in dataclasses.fields(Delta))
 
 
 def test_production_does_not_measure():
@@ -296,36 +304,130 @@ class _ShadedSolids(ThreeDScene):
         self.move_camera(theta=-30 * DEGREES, run_time=2 / 15)
 
 
-def _made(scene_class: type, monkeypatch) -> list[Delta]:
-    """The deltas a core render of ``scene_class`` made, as made."""
+class _InstancedBatch(ThreeDScene):
+    """A field of arrows, which reaches the core as one instanced batch of
+    canonical prototypes (factored, each arrow at its own placement), and a
+    run of circles of one shape, batched as it is, under a camera turning
+    from CE's default orientation.
+    """
+
+    def construct(self):
+        field = ArrowVectorField(
+            lambda p: np.array([np.sin(p[1]) + 0.3, np.cos(p[0]), 0.0]),
+            x_range=[-3, 3, 1],
+            y_range=[-2, 2, 1],
+        )
+        circles = VGroup(
+            *(
+                Circle(radius=0.6, fill_opacity=0.6, color=c).set_stroke(width=5)
+                for c in (RED, BLUE, RED, BLUE)
+            )
+        )
+        self.add(field, circles)
+        self.wait(1 / 15)
+        self.move_camera(theta=-80 * DEGREES, run_time=2 / 15)
+
+
+@dataclasses.dataclass
+class _Made:
+    """One Canonical's stream in a render: its light, and each delta it was
+    handed with the frame's grid it was handed it under.
+    """
+
+    light: Any
+    deltas: list[tuple[float | None, Delta]]
+
+
+#: Each scene the wire comparison renders: what the snap's paths since the
+#: lean snap was first built exercise, and the render's settings.
+_SCENES = {
+    # Planes and normals, decided by the core on the values as made.
+    "shaded": (_ShadedSolids, {}),
+    # The soft light: a face group's corner normals.
+    "soft light": (_ShadedSolids, {"core_light": "soft"}),
+    # Instancing: canonical prototypes held as they are, instances records'
+    # parts and placements.
+    "instanced": (_InstancedBatch, {}),
+}
+
+
+@functools.cache
+def _rendered(name: str) -> tuple[_Made, ...]:
+    """The streams a core render of the scene ``name`` handed each Canonical,
+    as made: one per Canonical, in the order it was first handed a delta.
+    """
+    scene_class, settings = _SCENES[name]
     call = Canonical.__call__
-    made: list[Delta] = []
+    made: dict[int, _Made] = {}
+    # Each Canonical kept alive, so that no other takes its id.
+    snappers: list[Canonical] = []
 
     def keeping(self, delta):
-        made.append(delta)
+        stream = made.get(id(self))
+        if stream is None:
+            snappers.append(self)
+            stream = made[id(self)] = _Made(self.light, [])
+        stream.deltas.append((self.frame_grid, delta))
         return call(self, delta)
 
-    with monkeypatch.context() as patched:
+    with pytest.MonkeyPatch.context() as patched:
         patched.setattr(Canonical, "__call__", keeping)
-        render(scene_class, 15, draw_path="core", pixel_width=192, pixel_height=108)
-    return made
+        render(
+            scene_class,
+            15,
+            draw_path="core",
+            pixel_width=192,
+            pixel_height=108,
+            **settings,
+        )
+    return tuple(made.values())
+
+
+def _replayed(made: tuple[_Made, ...], measure: bool) -> list[Delta]:
+    """``made`` snapped again as the core painter snapped it (its decider on,
+    in its light, each delta under its frame's grid), measured or not.
+    """
+    found = []
+    for stream in made:
+        snapper = Canonical(light=stream.light, measure=measure)
+        for grid, delta in stream.deltas:
+            snapper.frame_grid = grid
+            found.append(snapper(delta))
+    return found
+
+
+def _exercised(name: str, handed: list[Delta]) -> None:
+    """``handed`` reaches what the scene ``name`` is rendered for."""
+    fields = {part for d in handed for _, r in d.set for part in r.fields}
+    kinds = {r.kind for d in handed for _, r in d.set}
+    if name == "shaded":
+        assert {"planes", "normals"} <= fields, fields
+    elif name == "soft light":
+        assert "corner_normals" in fields, fields
+    else:
+        assert "instances" in kinds, kinds
+        assert "parts" in fields, fields
+        assert any(shape.emitted for d in handed for shape in d.upload)
 
 
 @pytest.mark.snaps_unmeasured
-def test_unmeasured_hands_the_core_the_same_bytes(monkeypatch):
-    """With the core's decider on, as the core painter snaps (``planes``):
-    the planes and normals it decides on the values as made are handed on
-    unchanged, field by field and on the wire.
+@pytest.mark.parametrize("name", list(_SCENES))
+def test_unmeasured_hands_the_core_the_same_bytes(name):
+    """With the core's decider on, as the core painter snaps (``planes``), in
+    the render's light: what it decides on the values as made (planes,
+    normals, a face group's corner normals) and what instancing hands it
+    (prototypes held as they are, instances records) are handed on unchanged,
+    field by field and on the wire.
     """
     pytest.importorskip("arachne_core")
-    stream = _made(_ShadedSolids, monkeypatch)
-    measured = _handed(True, stream, planes=True)
-    unmeasured = _handed(False, stream, planes=True)
-    fields = {name for d in measured for _, r in d.set for name in r.fields}
-    assert {"planes", "normals"} <= fields, fields
+    made = _rendered(name)
+    measured = _replayed(made, True)
+    unmeasured = _replayed(made, False)
+    _exercised(name, measured)
+    assert len(measured) == len(unmeasured)
     for k, (a, b) in enumerate(zip(measured, unmeasured, strict=True)):
-        for name in _PARTS:
-            assert _same(getattr(a, name), getattr(b, name)), (k, name)
+        for part in _PARTS:
+            assert _same(getattr(a, part), getattr(b, part)), (k, part)
     sent = [
         (a.to_core().to_bytes(), b.to_core().to_bytes())
         for a, b in zip(measured, unmeasured, strict=True)
@@ -333,6 +435,26 @@ def test_unmeasured_hands_the_core_the_same_bytes(monkeypatch):
     assert all(a for a, _ in sent)
     for k, (a, b) in enumerate(sent):
         assert a == b, k
+
+
+@pytest.mark.snaps_unmeasured
+@pytest.mark.parametrize("name", list(_SCENES))
+def test_the_guard_fails_each_scene_snapped_unmeasured(name):
+    """The shapes each scene's stream snaps are counted: measured, the guard
+    passes; unmeasured, it fails, so it never passes such a stream on
+    nothing.
+    """
+    pytest.importorskip("arachne_core")
+    made = _rendered(name)
+    before = dict(canonical.point_equality_counts)
+    with point_equality_guard():
+        _replayed(made, True)
+    assert canonical.point_equality_counts["measured"] > before["measured"]
+    with (
+        pytest.raises(AssertionError, match="without the point-equality measure"),
+        point_equality_guard(),
+    ):
+        _replayed(made, False)
 
 
 @pytest.mark.snaps_unmeasured
