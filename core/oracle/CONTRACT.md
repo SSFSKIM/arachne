@@ -2714,7 +2714,7 @@ row's (witness W27, §12).
 (overlay entries excluded, §1) holds any of these:
 
 - **Unknown or reserved input:**
-  - a feature bit outside bits 0 and 1;
+  - a feature bit outside bits 0, 1 and 2 (bit 2 is XF 1.7's `members`);
   - an unknown record kind;
   - a reserved kind (volume 64, field 65, emission 66);
   - an `image` record.
@@ -2726,7 +2726,6 @@ row's (witness W27, §12).
   - a path blend of shapes of different lengths;
   - a face group whose points do not divide into its faces.
 - **Unsupported paint:**
-  - a shaded path under a light model other than CE's;
   - a gradient paint without ends on an unshaded path, or on an instances record;
   - a dash whose period is not finite and above 0, whose duty is not in `(0, 1]`, or whose phase is
     not finite.
@@ -2751,10 +2750,30 @@ in these cases (overlay entries excluded):
 - the core refuses the frame (there is nothing to judge);
 - the stream is a delta of a newer XF minor version than 5. It reads deltas of XF major 1 up to
   minor 5 (minor 5's source section, §10), and cannot know the meaning of a newer minor's skipped
-  fields;
-- the view's background is an image smaller than the frame in either dimension (§1).
+  fields (`xf_newer`);
+- the view's background is an image smaller than the frame in either dimension (§1);
+- the frame's order holds a record the core draws by a rule this contract does not state yet
+  (`rule_owed`, Owed below).
 
 Each refusal names the slot, the object, and the kind or bit.
+
+**Owed.** The core draws these, and this contract states no rule for them yet. Until it does, the
+oracle refuses each by name and reads none of it in part:
+
+- **Soft diffuse light on a shaded path or face group** (`XF.md`, Light): the colour each of its
+  fragments takes, a face group's interpolated over each face from its four corners, a path's
+  taken once at its centroid. Refused as `rule_owed` ("a shaded path or face group under soft
+  diffuse light"). A mesh under soft diffuse light is §9's.
+- **XF 1.6's corner normals**, the normals that light gives a face group's corners, carried in a
+  section after the source section. A delta of minor 6 is `xf_newer`; its section is skipped
+  unread.
+- **XF 1.7's members**: an `instances` record's parts (member `i` drawing prototype `i mod k` with
+  that prototype's paint block) and its members' own stroke widths, carried after the corner
+  normals and marked by feature bit 2. A delta of minor 7 is `xf_newer`, and a record carrying the
+  bit is also refused as `unknown_feature`; its section is skipped unread.
+
+When the rules are stated, the reader reads XF up to the minor they cover, one section with its
+rule, never ahead of it.
 
 **Invalid XF is not a frame.** A delta is validated whole before any of it applies, in the two
 places the XF specification's *Where each check is made* lists, in its order:
