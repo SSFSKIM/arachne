@@ -82,7 +82,7 @@ from ._geometry import (
     signed_to_outline,
     within,
 )
-from ._picture import paints_over
+from ._picture import Sampler
 from ._rule import Terms
 from ._units import Measured, measured_units
 
@@ -400,11 +400,12 @@ def _over_a_panel(a: Measured, b: Measured) -> bool:
 
 
 def _painted_over(text: Measured, image: Measured) -> bool:
-    """Whether a bare image lays paint over any of the text's glyphs: its
-    transparent pixels cover nothing (:func:`._picture.paints_over`).
+    """Whether a bare image lays paint over any of the text's glyphs' ink:
+    its transparent pixels, and a letter's counter, cover nothing
+    (:meth:`._picture.Sampler.paints_over`).
     """
-    boxes = [glyph.ink_box for glyph in text.glyphs]
-    return any(paints_over(leaf, boxes) for leaf in image.leaves)
+    sampler = Sampler()
+    return any(sampler.paints_over(leaf, text.glyphs) for leaf in image.leaves)
 
 
 def _covering(a: Measured, b: Measured) -> tuple[Measured, Measured] | None:

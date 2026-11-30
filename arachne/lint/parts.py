@@ -176,9 +176,12 @@ class Leaf:
     #: What an image shows (:class:`~.framed.Picture`); ``None`` for a leaf
     #: that is no image.
     picture: Picture | None = None
-    #: The colour of a path's fill (its first row's RGB, 0 to 1); ``None``
-    #: for a leaf that is no path.
+    #: The colour of a path's fill (RGB, 0 to 1); ``None`` for a leaf that
+    #: is no path, or whose fill is a gradient.
     fill_color: tuple[float, float, float] | None = None
+    #: The colour of a path's background stroke (its halo), as
+    #: :attr:`fill_color`.
+    halo_color: tuple[float, float, float] | None = None
 
     def outline(self, samples: int = 17) -> np.ndarray | None:
         """A path's curves as polylines, ``(curves, samples, 2)``; ``None``
@@ -484,11 +487,20 @@ def _ground(camera: Any) -> tuple[float, float, float]:
     return (r, g, b)
 
 
-def _fill_color(mob: Mobject) -> tuple[float, float, float]:
-    """The RGB (0 to 1) of the first row of ``mob``'s fill."""
-    rgbas = np.asarray(mob.get_fill_rgbas(), dtype=float).reshape(-1, 4)
-    if not len(rgbas):
-        return (0.0, 0.0, 0.0)
+def _fill_color(
+    mob: Mobject, *, background: bool = False
+) -> tuple[float, float, float] | None:
+    """The one RGB (0 to 1) of ``mob``'s fill, or with ``background`` of its
+    background stroke; ``None`` for a gradient, or none set, whose colour
+    behind a point is not read.
+    """
+    if background:
+        rgbas = mob.get_stroke_rgbas(background=True)
+    else:
+        rgbas = mob.get_fill_rgbas()
+    rgbas = np.asarray(rgbas, dtype=float).reshape(-1, 4)
+    if not len(rgbas) or bool(np.ptp(rgbas, axis=0).max() > 1e-9):
+        return None
     r, g, b = (float(c) for c in rgbas[0, :3])
     return (r, g, b)
 
@@ -766,7 +778,12 @@ class _Reader:
         drawn = (
             point_thickness(self.view, mob) if kind == "points" else lays.width * scale
         )
-        unit = self.unit(mob, chain) if kind == "path" else self.panel(mob, chain)
+        if kind == "path":
+            unit = self.unit(mob, chain)
+        elif kind == "image":
+            unit = self.panel(mob, chain)
+        else:
+            unit = None  # a point cloud, which no sweep measures
         return Leaf(
             id=self.record.origin(mob).id,
             type=type(mob).__name__,
@@ -794,6 +811,7 @@ class _Reader:
                 else None
             ),
             fill_color=_fill_color(mob) if kind == "path" else None,
+            halo_color=(_fill_color(mob, background=True) if kind == "path" else None),
         )
 
     def _place(self, mob: Mobject) -> Placed | None:

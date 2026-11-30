@@ -105,9 +105,13 @@ class Measured:
 
     @cached_property
     def outer(self) -> Box:
-        """The box of its anchors; a panel's own box."""
+        """The box of its anchors; a panel's own box; a bare image's every
+        corner (its first and last alone may lie level).
+        """
         if self.panel is not None:
             return self.panel
+        if self.bare:
+            return union([leaf.screen_box for leaf in self.leaves])
         box = anchor_box(self.leaves)
         assert box is not None
         return box
@@ -128,8 +132,8 @@ class Measured:
         leaf's (a text's glyphs, a filled shape's pieces), or its own when
         it has one leaf.
         """
-        if self.panel is not None:
-            return [self.panel]
+        if self.panel is not None or self.bare:
+            return [self.outer]
         if self.text or len(self.leaves) > 1:
             return [leaf.screen_box for leaf in self.leaves]
         return [self.outer]
