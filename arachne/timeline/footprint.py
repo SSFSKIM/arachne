@@ -947,13 +947,19 @@ class ReportUnavailable(Exception):
     - ``quality``: a quality whose pixel size is not the one the session was
       executed at, which the core does not draw the session's frames at;
       refused before the camera or the scene's draw path is touched.
+
+    ``deltas`` holds what a refused draw handed the core before it was
+    refused (``partial_capture``, ``no_report``), in order, as
+    :attr:`ReportedFrame.deltas` does: a stream replayed from them stays
+    whole. It is empty where nothing was handed.
     """
 
-    def __init__(self, reason: str, detail: str) -> None:
+    def __init__(self, reason: str, detail: str, deltas: Sequence[Delta] = ()) -> None:
         assert reason in REFUSALS, reason
         super().__init__(f"{reason}: {detail}")
         self.reason = reason
         self.detail = detail
+        self.deltas = tuple(deltas)
 
 
 @dataclass(frozen=True)
@@ -969,16 +975,19 @@ class ReportedFrame:
     where a leaf of the drawable is reported shown, and examined and empty
     where none is (:func:`reported_frame`). ``overlay`` holds the drawables
     Cairo painted over the core's frame (fixed in the frame, images, fills
-    through a background image). ``delta`` is the last XF delta the draw
-    handed the core, its geometry snapped, and ``seq`` its sequence number
-    in the painter's stream: consecutive from 0 while every frame of the
-    stream is drawn through this call. ``provenance`` says where the answer
+    through a background image). ``deltas`` holds every XF delta the draw
+    handed the core, in order, their geometry snapped: one, or one per
+    capture of a camera drawn from its own captures, all of the one stream
+    the report is read from (there a play's static picture is drawn by the
+    camera's captures too; a frame drawn from the record draws none).
+    ``delta`` is the last
+    of them, and ``seq`` its sequence number in the painter's stream:
+    consecutive from 0 while every frame of the stream is drawn through
+    this call. ``provenance`` says where the answer
     came from: ``painter`` (``"core"``), ``fresh`` (the frame was drawn by
     the call, not taken from kept frames), ``instant``, ``live_whole``
     (whether it was a whole capture of a camera drawn from its own captures),
-    ``deltas`` (how many deltas the draw handed the core: one, or one per
-    capture of such a camera, of which ``delta`` is the last) and
-    ``table_ids_agree``.
+    ``deltas`` (``len(deltas)``) and ``table_ids_agree``.
 
     The map names each drawable by the stable id the session's record gives
     it, as its changed sets and replays do. The deltas' object table names a
@@ -995,6 +1004,7 @@ class ReportedFrame:
     map: ObjectMap = field(repr=False)
     overlay: frozenset[str]
     delta: Delta = field(repr=False)
+    deltas: tuple[Delta, ...] = field(repr=False)
     seq: int
     provenance: Mapping[str, object]
 
@@ -1115,17 +1125,38 @@ def _contained(
 ) -> ReportedFrame:
     """``answer`` with a footprint ``whole`` only where the box of what its
     drawable paints, unclipped, lies inside the frame, as the record says
-    (:func:`_watch`): a drawable the record does not name so (a face of a
-    surface a camera's own capture draws face by face) is not whole.
+    (:func:`_watch`). Where the record's draw and the core's split a
+    drawable differently (a surface drawn face by face on Cairo, or by a
+    camera's own captures), a drawable the record does not note is inside
+    when every drawable noted under it is, and else as the one it is noted
+    under is; one noted nowhere is not whole.
     """
     try:
         inside = _watch(session, t, quality).inside
     except ReplayUnsupported:
         inside = {}
+    parents = _parents(session, (t,))
+    decided: dict[str, bool] = {}
+
+    def noted(name: str) -> bool:
+        if name in inside:
+            return inside[name]
+        under = [
+            value for below, value in inside.items() if name in _lineage(parents, below)
+        ]
+        if under:
+            return all(under)
+        return next(
+            (inside[above] for above in _lineage(parents, name) if above in inside),
+            False,
+        )
+
     objects = {}
     for name, footprint in answer.map.objects.items():
         owner = footprint.parent if footprint.parent is not None else name
-        if footprint.whole and not inside.get(owner, False):
+        if owner not in decided:
+            decided[owner] = noted(owner)
+        if footprint.whole and not decided[owner]:
             footprint = replace(footprint, whole=False)
         objects[name] = footprint
     return replace(
@@ -1145,49 +1176,43 @@ def _draw_reported(
     report before the drawing ends.
     """
     from arachne.frame_ir.core_painter import CorePainter
-    from arachne.frame_ir.live import live_painter
 
     if drawing.draw_path != "core" or drawing.stack is not None:
         return None, ReportUnavailable(
             "not_core", f"the session draws on {drawing.draw_path!r}, not on 'core'"
         )
     resolved = _resolve(drawing.record, t)
-    before = CorePainter.drawn_total
-    framed = drawing.painter.frames if drawing.painter is not None else 0
     # A camera drawn from its own captures draws the play's static picture
     # first, fresh, and the frame's captures over it.
     static = drawing.static if drawing.captured else _no_static
-    pixels = np.array(_draw_answer(drawing, resolved, static))
+    with _kept(drawing) as kept:
+        pixels = np.array(_draw_answer(drawing, resolved, static))
     pixels.setflags(write=False)
+    sent = tuple(kept)
     painter: object = None
-    if drawing.captured:
-        # Each capture of the scene's camera is one frame of the core, but
-        # in a scene that fell back to the camera's own draw.
-        sent = CorePainter.drawn_total - before
-        live = live_painter(drawing.camera)
-        if sent and live is not None and not fell_back(drawing.camera, "core"):
-            painter = live.painter(drawing.camera)
-    else:
-        # A restored frame is drawn by a painter of its own (``restored``):
-        # the drawing's painter has then drawn nothing.
-        sent = drawing.painter.frames - framed if drawing.painter is not None else 0
-        if sent:
-            painter = drawing.painter
+    # Each capture of the scene's camera is one frame of the core, but in a
+    # scene that fell back to the camera's own draw. A restored frame is
+    # drawn by a painter of its own (``restored``): the drawing's painter
+    # has then drawn nothing.
+    if sent and not (drawing.captured and fell_back(drawing.camera, "core")):
+        painter = _stream_painter(drawing)
     if not isinstance(painter, CorePainter) or painter.last is None:
         return pixels, ReportUnavailable(
             "no_report",
             "the frame was not drawn by the core painter whose report is read"
             " (a painter made for one restored frame, or the camera's own draw)",
+            sent,
         )
     if not painter.whole:
         return pixels, ReportUnavailable(
             "partial_capture",
             "the camera's capture was drawn over an earlier picture",
+            sent,
         )
     try:
         found, overlay, agree = _report_map(painter, drawing.record, parts)
     except LiveFrame as error:
-        return pixels, ReportUnavailable("partial_capture", str(error))
+        return pixels, ReportUnavailable("partial_capture", str(error), sent)
     core_pixels = pixels
     if painter.core.overlay_entries():
         view = painter.state.view
@@ -1207,7 +1232,7 @@ def _draw_reported(
         "fresh": True,
         "instant": t,
         "live_whole": bool(drawing.captured),
-        "deltas": sent,
+        "deltas": len(sent),
         "table_ids_agree": agree,
     }
     return pixels, ReportedFrame(
@@ -1216,9 +1241,57 @@ def _draw_reported(
         map=found,
         overlay=overlay,
         delta=delta,
+        deltas=sent,
         seq=delta.seq,
         provenance=MappingProxyType(provenance),
     )
+
+
+def _stream_painter(drawing: Drawing) -> CorePainter | None:
+    """The core painter whose stream a draw with ``drawing`` hands its
+    deltas to, once it exists: the scene camera's live painter where frames
+    are described from the camera's captures, else the drawing's own.
+    """
+    from arachne.frame_ir.core_painter import CorePainter
+    from arachne.frame_ir.live import live_painter
+
+    found: object = drawing.painter
+    if drawing.captured:
+        live = live_painter(drawing.camera)
+        found = None if live is None else live.painter(drawing.camera)
+    return found if isinstance(found, CorePainter) else None
+
+
+@contextlib.contextmanager
+def _kept(drawing: Drawing) -> Iterator[list[Delta]]:
+    """Every delta a draw with ``drawing`` hands its core painter's stream
+    (:func:`_stream_painter`), in order, filled in as the draw ends: the
+    painter keeps them while it runs (``CorePainter.keep``), one the draw
+    makes from its first, and keeps nothing more after unless it did before.
+    """
+    from arachne.frame_ir.core_painter import CorePainter
+
+    found: list[Delta] = []
+    marks: dict[int, tuple[CorePainter, bool, int]] = {}
+    before = _stream_painter(drawing)
+    if before is not None:
+        marks[id(before)] = (before, before.keep, len(before.deltas))
+        before.keep = True
+    made = CorePainter.keep_all
+    CorePainter.keep_all = True
+    try:
+        yield found
+    finally:
+        CorePainter.keep_all = made
+        after = _stream_painter(drawing)
+        if after is not None and id(after) not in marks:
+            marks[id(after)] = (after, made, 0)
+        for painter, keep, start in marks.values():
+            if painter is after:
+                found.extend(painter.deltas[start:])
+            if not keep:
+                del painter.deltas[start:]
+            painter.keep = keep
 
 
 def _slot_ids(painter: CorePainter, record: Record) -> dict[int, str]:
@@ -1333,6 +1406,27 @@ def _report_map(
             whole=name not in hidden and name not in edge,
         )
     return ObjectMap((height, width), footprints, complete=True), overlay, agree
+
+
+def _parents(session: Session, instants: Iterable[Fraction]) -> dict[str, str]:
+    """The id each drawable of ``session``'s tree at ``instants`` is held
+    under, the first instant's where they differ.
+    """
+    parents: dict[str, str] = {}
+    for instant in instants:
+        for node in session.state_at(instant).nodes:
+            for child in node.children:
+                parents.setdefault(child, node.id)
+    return parents
+
+
+def _lineage(parents: Mapping[str, str], name: str) -> list[str]:
+    """The ids ``name`` is held under, nearest first."""
+    above = []
+    while name in parents:
+        name = parents[name]
+        above.append(name)
+    return above
 
 
 class _ReportedFrames:
@@ -1470,24 +1564,14 @@ class ReportedMaps:
                 held.update(drawn.objects)
         if not held or (found.ids | found.undecided) <= held:
             return found
-        parents: dict[str, str] = {}
-        for instant in (a, b):
-            for node in session.state_at(instant).nodes:
-                for child in node.children:
-                    parents.setdefault(child, node.id)
-
-        def lineage(name: str) -> list[str]:
-            above = []
-            while name in parents:
-                name = parents[name]
-                above.append(name)
-            return above
+        parents = _parents(session, (a, b))
 
         def held_for(names: frozenset[str]) -> frozenset[str]:
             out = set(names)
             for name in names - held:
-                out.update(above for above in lineage(name) if above in held)
-                out.update(under for under in held if name in lineage(under))
+                lineage = _lineage(parents, name)
+                out.update(above for above in lineage if above in held)
+                out.update(under for under in held if name in _lineage(parents, under))
             return frozenset(out)
 
         return ChangedSet(held_for(found.ids), held_for(found.undecided), found.camera)
