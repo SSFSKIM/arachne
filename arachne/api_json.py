@@ -87,7 +87,7 @@ if TYPE_CHECKING:
     from .typing import StrPath
 
 #: The version of every form.
-SCHEMA_VERSION = "1.1"
+SCHEMA_VERSION = "1.2"
 
 #: The forms, by the name of their schema.
 FORMS = (
