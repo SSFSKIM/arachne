@@ -177,8 +177,8 @@ fn ordinary(e: &arachne_core::xf::wire::XfError) -> Unread {
     }
 }
 
-/// Reads one delta's bytes: the shared reader's fields, then, for a delta of minor 5 or later,
-/// its source section with the reader's six checks.
+/// Reads one delta's bytes: the shared reader's fields, then, for a delta of minor 5 or later
+/// whose bytes go on past its order, its source section with the reader's six checks.
 pub fn read_delta(bytes: &[u8]) -> WireDelta {
     // The fixed header, read where the rest may not read.
     let mut h = Bytes { b: bytes, at: 0 };
@@ -210,6 +210,11 @@ pub fn read_delta(bytes: &[u8]) -> WireDelta {
             }
         };
         let d = decode(&bytes[..at]).map_err(|e| ordinary(&e))?;
+        // Bytes that end with the order carry no section, as the shared reader reads them: an
+        // empty delta's writer may state a newer minor and write none.
+        if at == bytes.len() {
+            return Ok((d, None));
+        }
         let section = read_section(&bytes[at..], &d)?;
         Ok((d, Some(section)))
     })();
