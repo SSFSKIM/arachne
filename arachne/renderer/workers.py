@@ -19,7 +19,14 @@ waited on, and :class:`WorkerFailed` says which failed and how.
 
 from __future__ import annotations
 
-__all__ = ["WorkerFailed", "WorkerReport", "ranges", "run", "threads_alive"]
+__all__ = [
+    "Overdue",
+    "WorkerFailed",
+    "WorkerReport",
+    "ranges",
+    "run",
+    "threads_alive",
+]
 
 import base64
 import contextlib
@@ -56,6 +63,21 @@ class WorkerReport:
     last: int
     frames: int
     peak_mb: float
+
+
+class Overdue(RuntimeError):
+    """Workers of :func:`run` still running at its deadline: ``seconds``,
+    the deadline; ``indices``, the tasks of those still running. Every
+    worker was killed and waited on before it was raised.
+    """
+
+    def __init__(self, seconds: float, indices: Sequence[int]) -> None:
+        self.seconds = seconds
+        self.indices = list(indices)
+        super().__init__(
+            f"worker {', '.join(map(str, self.indices))} did not finish"
+            f" within {seconds:g} s"
+        )
 
 
 class WorkerFailed(RuntimeError):
@@ -117,14 +139,18 @@ def threads_alive() -> list[str]:
     return [t.name for t in threading.enumerate() if t is not me and t.is_alive()]
 
 
-def run(tasks: Sequence[Callable[[], dict[str, Any]]]) -> list[dict[str, Any]]:
+def run(
+    tasks: Sequence[Callable[[], dict[str, Any]]], *, deadline_s: float | None = None
+) -> list[dict[str, Any]]:
     """Run each of ``tasks`` in a process forked for it, all at once, and
     return what each returned (a JSON form), in order. The objects alive
     when the workers are forked are kept out of the collector's reach
     (:func:`gc.freeze`) until the last is forked, so that a collection in a
     worker writes nothing to the pages it shares with this process. A
     worker that fails raises :class:`WorkerFailed` once every worker is
-    gone; anything that interrupts the wait kills them first.
+    gone; anything that interrupts the wait kills them first. With
+    ``deadline_s``, workers still running that long after the first was
+    forked are killed, and :class:`Overdue` is raised once they are gone.
     """
     alive = threads_alive()
     if alive:
@@ -137,6 +163,7 @@ def run(tasks: Sequence[Callable[[], dict[str, Any]]]) -> list[dict[str, Any]]:
     try:
         _flush()
         gc.freeze()
+        deadline = None if deadline_s is None else time.monotonic() + deadline_s
         try:
             for index, task in enumerate(tasks):
                 pid = os.fork()
@@ -145,7 +172,7 @@ def run(tasks: Sequence[Callable[[], dict[str, Any]]]) -> list[dict[str, Any]]:
                 pids[pid] = index
         finally:
             gc.unfreeze()
-        return _wait(pids, directory, len(tasks))
+        return _wait(pids, directory, len(tasks), deadline, deadline_s)
     finally:
         _end(pids)
         shutil.rmtree(directory, ignore_errors=True)
@@ -184,10 +211,18 @@ def _work(task: Callable[[], dict[str, Any]], out: Path) -> None:
         os._exit(status)
 
 
-def _wait(pids: dict[int, int], directory: Path, count: int) -> list[dict[str, Any]]:
+def _wait(
+    pids: dict[int, int],
+    directory: Path,
+    count: int,
+    deadline: float | None = None,
+    deadline_s: float | None = None,
+) -> list[dict[str, Any]]:
     """Wait on every worker (``pids``: by process, its task's index) and
     return each one's result in order; on the first failure, kill the rest
-    and raise it once they are gone.
+    and raise it once they are gone. Past ``deadline`` (a monotonic time,
+    ``deadline_s`` after the workers were forked), raise :class:`Overdue`
+    for those still running, left in ``pids`` for the caller to end.
     """
     results: dict[int, dict[str, Any]] = {}
     failed: WorkerFailed | None = None
@@ -203,6 +238,10 @@ def _wait(pids: dict[int, int], directory: Path, count: int) -> list[dict[str, A
             elif failed is None:
                 failed = _failure(index, status, found)
                 _kill(pids)
+        overdue = deadline is not None and time.monotonic() >= deadline
+        if pids and failed is None and overdue:
+            assert deadline_s is not None
+            raise Overdue(deadline_s, sorted(pids.values()))
         if pids:
             time.sleep(POLL_S)
     if failed is not None:

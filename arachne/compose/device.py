@@ -20,7 +20,16 @@ imports that module.
 
 from __future__ import annotations
 
-__all__ = ["Door", "PinMoved", "compositor", "door", "in_use", "pin"]
+__all__ = [
+    "PIN_DEADLINE_S",
+    "DeviceUnanswered",
+    "Door",
+    "PinMoved",
+    "compositor",
+    "door",
+    "in_use",
+    "pin",
+]
 
 import os
 from collections.abc import Mapping
@@ -61,6 +70,33 @@ class PinMoved(RuntimeError):
         # Made again from its two pins (a worker's failure crosses to the
         # render's process pickled).
         return (type(self), (self.pinned, self.opened))
+
+
+class DeviceUnanswered(RuntimeError):
+    """The child forked to name the device (:func:`pin`) did not answer
+    within ``seconds``: the GPU's driver hung as it listed or opened its
+    adapters. The child was killed; nothing was drawn, and the render's
+    process names no device itself, since a driver that hung in the child
+    says nothing of its own.
+    """
+
+    def __init__(self, seconds: float) -> None:
+        self.seconds = seconds
+        super().__init__(
+            f"the GPU's driver did not name its device within {seconds:g} s, in"
+            " a process forked to ask it, which was ended; nothing was drawn"
+        )
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (type(self), (self.seconds,))
+
+
+#: How long the child naming the device (:func:`pin`) may take, in seconds.
+#: Listing adapters takes a fraction of a second on a GPU and on a software
+#: adapter alike, and a few seconds cold (the Vulkan loader reading every
+#: driver it has, and the driver starting); a minute is far past any of
+#: that, and bounds what a driver that hangs can cost a render.
+PIN_DEADLINE_S = 60.0
 
 
 class _Ordinary:
@@ -112,7 +148,8 @@ def pin() -> dict[str, str] | None:
     Named in a child forked for it, so that this process does not use
     Vulkan, unless it has already (:func:`in_use`) or has a thread alive
     besides the one asking, beside which no child is forked: it is then
-    named here.
+    named here. A child that does not answer within
+    :data:`PIN_DEADLINE_S` is ended, and :class:`DeviceUnanswered` raised.
     """
     global _used
     if not _used and hasattr(os, "fork"):
@@ -120,7 +157,9 @@ def pin() -> dict[str, str] | None:
 
         if not workers.threads_alive():
             try:
-                (found,) = workers.run([_pin_apart])
+                (found,) = workers.run([_pin_apart], deadline_s=PIN_DEADLINE_S)
+            except workers.Overdue as overdue:
+                raise DeviceUnanswered(overdue.seconds) from overdue
             except workers.WorkerFailed as failed:
                 if failed.kind != _FORKED:
                     # Raised as the door raised it, where it crossed whole.
