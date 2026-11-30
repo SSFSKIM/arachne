@@ -79,7 +79,9 @@ class Sampler:
         if found is None or not len(points):
             none = np.zeros(len(points), dtype=bool)
             return none.astype(int), none.astype(int), none
-        mapped = found @ np.column_stack([points, np.ones(len(points))]).T
+        matrix, origin = found
+        local = points - origin
+        mapped = matrix @ np.column_stack([local, np.ones(len(local))]).T
         w = mapped[2]
         with np.errstate(divide="ignore", invalid="ignore"):
             s, t = mapped[0] / w, mapped[1] / w
@@ -107,6 +109,22 @@ class Sampler:
                 )
             self._edges[id(leaf)] = found
         return found
+
+    def _along(self, leaf: Leaf) -> np.ndarray:
+        """Points along ``leaf``'s outline, no further apart than the cells
+        of the grid :meth:`paints_over` lays across its ink box.
+        """
+        found = self._outline(leaf)
+        if found is None or not len(found[0]):
+            return np.empty((0, 2))
+        starts, ends = found
+        x0, y0, x1, y1 = leaf.ink_box
+        step = max(min(x1 - x0, y1 - y0) / INK_SAMPLES, 1e-9)
+        lengths = np.hypot(*(ends - starts).T)
+        pieces = np.maximum(np.ceil(lengths / step).astype(int), 1)
+        at = np.concatenate([np.arange(n) / n for n in pieces])
+        index = np.repeat(np.arange(len(starts)), pieces)
+        return starts[index] + at[:, None] * (ends - starts)[index]
 
     def near(self, leaf: Leaf, points: np.ndarray, reach: float) -> np.ndarray:
         """Which of ``points`` lie within ``reach`` of ``leaf``'s outline."""
@@ -207,9 +225,14 @@ class Sampler:
             inked = np.zeros(len(points), dtype=bool)
             if glyph.fill_opacity > 0:
                 inked |= self.holds(glyph, points)
-            if glyph.stroke_opacity > 0 and glyph.line_width > 0:
+            stroked = glyph.stroke_opacity > 0 and glyph.line_width > 0
+            if stroked:
                 inked |= self.near(glyph, points, glyph.line_width / 2)
             points = points[inked]
+            if stroked:
+                # A stroke narrower than the grid's cells can lie between all
+                # its points: its centre line is read as well.
+                points = np.concatenate([points, self._along(glyph)])
             if not len(points):
                 continue
             rows, cols, at = self.pixel_at(picture, raster.shape, points)
@@ -220,21 +243,28 @@ class Sampler:
         return False
 
 
-def _map(corners: np.ndarray) -> np.ndarray | None:
-    """The homography that takes a screen point to where it lies across and
-    down a picture with ``corners`` (top-left, top-right, bottom-left,
-    bottom-right), as the camera's perspective draw maps them; ``None`` for
-    a picture drawn flat to a line.
+def _map(corners: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
+    """The homography that takes a screen point, less the returned origin,
+    to where it lies across and down a picture with ``corners`` (top-left,
+    top-right, bottom-left, bottom-right), as the camera's perspective draw
+    maps them; ``None`` for a picture drawn flat to a line.
+
+    The map is solved about the corners' mean, a point of the picture, as
+    the camera solves it in the picture's own coordinates: its last row then
+    reads 1 there and keeps one sign across the whole picture, so a point
+    the picture covers is one it maps into the unit square with that row
+    above 0, wherever on the screen the picture lies.
     """
     if len(corners) < 4:
         return None
+    origin = corners[:4, :2].mean(axis=0)
     unit = ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0))
     rows = []
-    for (x, y), (u, v) in zip(corners[:4, :2], unit, strict=True):
+    for (x, y), (u, v) in zip(corners[:4, :2] - origin, unit, strict=True):
         rows.append([x, y, 1, 0, 0, 0, -u * x, -u * y])
         rows.append([0, 0, 0, x, y, 1, -v * x, -v * y])
     try:
         h = np.linalg.solve(np.array(rows, dtype=float), np.array(unit).ravel())
     except np.linalg.LinAlgError:
         return None
-    return np.append(h, 1.0).reshape(3, 3)
+    return np.append(h, 1.0).reshape(3, 3), origin

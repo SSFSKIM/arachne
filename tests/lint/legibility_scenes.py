@@ -632,3 +632,50 @@ class FixedLabelOverAProjectedPicture(ThreeDScene):
         self.add_fixed_in_frame_mobjects(aside, words())
         self.wait(0.25)
         sweep()
+
+
+class StrokedHUnderAStill(Scene):
+    """An opaque picture drawn over the whole of a large H that is only
+    outlined, by a stroke so narrow that no point of a grid across the
+    letter's box falls on it.
+    """
+
+    def construct(self):
+        letter = Text("H", font_size=380)
+        letter.set_fill(opacity=0).set_stroke(WHITE, width=2)
+        self.add(letter, picture(field(128), height=4.0).move_to(letter))
+        self.wait(0.25)
+        sweep()
+
+
+#: An off-centre trapezoid narrowing to the left, its sides meeting
+#: between it and the scene's origin (CE's image order).
+OFF_CENTRE = np.array(
+    [[3.0, 1.0, 0.0], [6.5, 3.0, 0.0], [3.0, -1.0, 0.0], [6.5, -3.0, 0.0]]
+)
+
+
+class LabelInsideAnOffCentreTrapezoid(Scene):
+    """An opaque off-centre trapezoid drawn over a label inside it."""
+
+    def construct(self):
+        label = words("ab", 24).move_to(RIGHT * 5)
+        image = picture(field(120))
+        image.points = OFF_CENTRE.copy()
+        self.add(label, image)
+        self.wait(0.25)
+        sweep()
+
+
+class WhiteOverAnOffCentreBlackTrapezoid(Scene):
+    """A white label over a black off-centre trapezoid, itself over a white
+    picture: what lies behind the label is the trapezoid's black.
+    """
+
+    def construct(self):
+        ground = picture(field(255), height=7.0).move_to(RIGHT * 4.5)
+        black = picture(field(0))
+        black.points = OFF_CENTRE.copy()
+        self.add(ground, black, words("ab", 48).move_to(RIGHT * 5))
+        self.wait(0.25)
+        sweep()
