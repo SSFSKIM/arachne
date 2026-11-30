@@ -7,7 +7,8 @@ move from process to process can't show that the head moved none.
 
 A change declared in the reviewed allowlist (:data:`ALLOWLIST`) admits one kind of difference, and
 only while its entry is in force: while the commit it names is in the head and not in the base,
-that is, in the pull request that brings it. The one kind, ``movie-bytes``, admits a movie's bytes
+that is, in the pull request that brings it. A shallow checkout fetches its whole history of
+commits first, and a history that can't answer fails the gate. The one kind, ``movie-bytes``, admits a movie's bytes
 (a published or partial movie) that differ where its scene's raw frames with their repeat counts,
 session frames, partial-movie keys and ordered cache look-ups are all equal in that pass: the same
 pictures, handed to the writer in the same runs, encoded otherwise. Every other comparison stays
@@ -64,11 +65,52 @@ def read_allowlist(path: Path) -> list[dict]:
     return entries
 
 
-def contains(commit: str, ref: str) -> bool:
-    """Whether ``ref``'s history, as this clone holds it, holds ``commit``."""
-    found = subprocess.run(
-        ["git", "merge-base", "--is-ancestor", commit, ref], capture_output=True
+class Undecided(RuntimeError):
+    """The history can't say whether an entry is in force: the gate fails."""
+
+
+def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True
     )
+
+
+def complete_history(repo: Path, base: str, head: str) -> None:
+    """Fetch the rest of a shallow clone's commits (commits alone, no trees or
+    files): a shallow history can reach a commit from the head through a short
+    path while the base's path to it is cut off, and would call it new.
+    """
+    shallow = git(repo, "rev-parse", "--is-shallow-repository")
+    if shallow.returncode == 0 and shallow.stdout.strip() == "false":
+        return
+    if shallow.returncode == 0:
+        fetched = git(
+            repo,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--unshallow",
+            "--filter=tree:0",
+            "origin",
+            head,
+            base,
+        )
+        if fetched.returncode:
+            raise Undecided(
+                f"could not fetch the whole history: {fetched.stderr.strip()}"
+            )
+        shallow = git(repo, "rev-parse", "--is-shallow-repository")
+    if shallow.returncode or shallow.stdout.strip() != "false":
+        raise Undecided(f"the history is still incomplete: {shallow.stderr.strip()}")
+
+
+def contains(repo: Path, commit: str, ref: str) -> bool:
+    """Whether ``ref``'s history holds ``commit``, in a complete history."""
+    found = git(repo, "merge-base", "--is-ancestor", commit, ref)
+    if found.returncode not in (0, 1):
+        raise Undecided(
+            f"could not say whether {ref[:12]} holds {commit[:12]}: {found.stderr.strip()}"
+        )
     return found.returncode == 0
 
 
@@ -76,7 +118,7 @@ def in_force(
     entries: list[dict],
     base: str,
     head: str,
-    contains: Callable[[str, str], bool] = contains,
+    contains: Callable[[str, str], bool],
 ) -> list[dict]:
     """The entries whose commit the head holds and the base does not."""
     return [
@@ -84,6 +126,18 @@ def in_force(
         for entry in entries
         if contains(entry["commit"], head) and not contains(entry["commit"], base)
     ]
+
+
+def resolve(entries: list[dict], base: str, head: str, repo: Path) -> list[dict]:
+    """The entries in force between ``base`` and ``head`` in the clone at
+    ``repo``, from its whole history; :class:`Undecided` when it can't say.
+    """
+    if not entries:
+        return []
+    complete_history(repo, base, head)
+    return in_force(
+        entries, base, head, lambda commit, ref: contains(repo, commit, ref)
+    )
 
 
 def scene_of(name: str) -> str | None:
@@ -140,35 +194,13 @@ def moving(work: Path, arm: str) -> set[str]:
     return {name for name in cold if cold[name] != warm.get(name)}
 
 
-def deepen(base: str, head: str) -> None:
-    """Fetch enough of a shallow clone's history to say which entries are in force: an entry
-    whose commit stays out of reach is not, and admits nothing.
-    """
-    shallow = subprocess.run(
-        ["git", "rev-parse", "--is-shallow-repository"], capture_output=True, text=True
-    )
-    if shallow.stdout.strip() == "true":
-        subprocess.run(
-            [
-                "git",
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--deepen=256",
-                "origin",
-                head,
-                base,
-            ],
-            check=False,
-        )
-
-
 def main() -> None:
     work, base, head = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
     entries = read_allowlist(ALLOWLIST)
-    if entries:
-        deepen(base, head)
-    forced = in_force(entries, base, head)
+    try:
+        forced = resolve(entries, base, head, Path.cwd())
+    except Undecided as error:
+        sys.exit(f"FAIL: the allowlist's entries are undecided: {error}")
     for entry in entries:
         state = "in force" if entry in forced else "not in force"
         print(
