@@ -564,22 +564,33 @@ pub fn items_of<'a>(
             }
             (RecordKind::Instances, Body::Instances(body)) => match prototype {
                 Some(ShapeData::Path { points }) => {
-                    let one = |p: &Paint| matches!(p, Paint::One(_));
                     let (Some(fill), Some(stroke)) =
                         (tables.get(&body.fill), tables.get(&body.stroke))
                     else {
                         continue;
                     };
+                    // The prototype's paints read through the tables as a path record's are (the
+                    // core's `instance::path_members`): a member's own row where its prototype
+                    // paints, nothing where the prototype's table has no stop.
+                    let fills = rows(&rec.paint.fill, tables);
+                    let strokes = rows(&rec.paint.stroke, tables);
+                    let background = rows(&rec.paint.background_stroke, tables);
+                    let own = |paint: &Option<Vec<[f64; 4]>>, table: &Stops, i: usize| {
+                        paint.as_ref().map(|r| {
+                            if r.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![table.rows()[i]]
+                            }
+                        })
+                    };
                     for (i, member) in body.placements.iter().enumerate() {
                         let m = compose(member, &rec.geometry.place_a);
                         let world: Vec<[f64; 3]> = points.iter().map(|p| place(&m, *p)).collect();
                         let paint = DrawnPaint {
-                            fill: one(&rec.paint.fill).then(|| vec![fill.rows()[i]]),
-                            stroke: one(&rec.paint.stroke).then(|| vec![stroke.rows()[i]]),
-                            background_stroke: match rec.paint.background_stroke {
-                                Paint::One(c) => Some(vec![c]),
-                                _ => None,
-                            },
+                            fill: own(&fills, fill, i),
+                            stroke: own(&strokes, stroke, i),
+                            background_stroke: background.clone(),
                             stroke_width: rec.paint.stroke_width,
                             background_stroke_width: rec.paint.background_stroke_width,
                         };
@@ -610,7 +621,9 @@ pub fn items_of<'a>(
                     normals,
                     ..
                 }) => {
-                    if !matches!(rec.paint.fill, Paint::One(_)) {
+                    // Filled where the prototype's fill is one colour, inline or a table of one
+                    // stop (the core's `instance::one`).
+                    if !matches!(rows(&rec.paint.fill, tables).as_deref(), Some([_])) {
                         continue;
                     }
                     let Some(fill) = tables.get(&body.fill) else {
