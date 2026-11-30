@@ -335,8 +335,8 @@ def test_a_drawable_with_a_piece_outside_the_frame_is_not_whole(session_of):
 
 def test_a_surface_hidden_in_part_by_another_object_is_not_whole(session_of):
     """A sphere's back faces hidden by its own front faces leave it whole;
-    hidden by a plane through its centre, though its front faces show at
-    every pixel it covers, it is not.
+    its bottom cap hidden by a plane below its centre, though its top shows
+    at every pixel it covers, it is not.
     """
     t = Fraction(0)
     alone = session_of("Globe", SCENES, **CORE)

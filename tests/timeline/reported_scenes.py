@@ -149,9 +149,9 @@ class Stray(ThreeDScene):
 
 
 class Globe(ThreeDScene):
-    """A sphere, whose back faces only its own front faces hide; ``cut``
-    adds an opaque plane through its centre, which hides its back faces
-    behind its front ones.
+    """A sphere seen from above, whose back faces only its own front faces
+    hide; ``cut`` adds an opaque plane below its centre, which hides its
+    bottom cap behind its top, still shown at every pixel the sphere covers.
     """
 
     cut = False
@@ -159,7 +159,8 @@ class Globe(ThreeDScene):
     def construct(self):
         self.add(Sphere(radius=1, resolution=(12, 12)))
         if self.cut:
-            self.add(Square(side_length=4, color=BLUE, fill_opacity=1, stroke_width=0))
+            plane = Square(side_length=4, color=BLUE, fill_opacity=1, stroke_width=0)
+            self.add(plane.shift(0.5 * IN))
         self.wait(0.2)
 
 
