@@ -3,7 +3,8 @@
 //! eye's plane; a line lying on a mesh, and the same line a tenth of a unit off it; two faces 2
 //! and 200 steps of the plane grid apart; a cycle of three; three sheets crossing in one pixel; a
 //! stroke over its own fill seen nearly edge-on; two meshes sharing a face; a surface's inner
-//! edges over a bright background; a see-through triangle fanned past the guard band. In each, the frame lies within one level of the core's and
+//! edges over a bright background; two strokes crossing on no identity, which `lines` ties; a
+//! see-through triangle fanned past the guard band. In each, the frame lies within one level of the core's and
 //! takes its resolves outside the pixels the drawer flags, and those are fewer than 0.02% of the
 //! frame; at named pixels (where the core decided a pair by majority, by depth, the deepest pixel,
 //! one resolved sample by sample) and the pixels around them, each fragment's depths and bound
@@ -145,6 +146,10 @@ fn scenes() -> Vec<(String, u32, u32, Stream)> {
     out.push(("inner-edges-over-white".into(), W, H, stream_of(white, &[(ball, rec)])));
     let (w, h, s) = grazing();
     out.push(("stroke-over-own-fill-edge-on".into(), w, h, s));
+    // Two strokes crossing at a point on no identity, each rising along itself by its own fraction
+    // of the input grid, seen from straight above (the core's `crossing_lines`, one frame): their
+    // keys part only by what the snap does to them, and `lines` ties them within their shares.
+    out.push(("lines-crossing-on-no-identity".into(), W, H, crossing_lines(3)));
     // A see-through triangle from the frame's centre reaching far past the guard band: the core
     // clips it there and fans the rest from its first corner, so the rows of the fan, sharing one
     // `(order, sub)`, meet along lines from the centre across the frame.
@@ -157,6 +162,35 @@ fn scenes() -> Vec<(String, u32, u32, Stream)> {
     let flat = flat_view(W, H, [0.0, 0.0, 0.0, 1.0]);
     out.push(("fan-past-the-guard-band".into(), W, H, stream_of(flat, &[(fan, rec)])));
     out
+}
+
+/// The core's `crossing_lines` at `frame`: two curve strokes through `(0, 0, lift)`, B square to
+/// A, each rising along itself (A by 0.71 grid steps a unit, B falling by 0.53), on the input grid
+/// of 2^-14, coded on no plane, drawn A then B.
+fn crossing_lines(frame: u32) -> Stream {
+    const GRID: f64 = 1.0 / 16384.0;
+    let mut view = probes::view(W, H, 0.0, -90f64.to_radians());
+    view.input_grid = GRID;
+    let turn = 0.3 + 0.07 * f64::from(frame);
+    let lift = 0.3 + 0.37 * GRID * f64::from(frame);
+    let (c, sn) = (libm::cos(turn), libm::sin(turn));
+    let line = |dir: [f64; 2], rise: f64| -> Vec<[f64; 3]> {
+        let at = |t: f64| [t * dir[0], t * dir[1], lift + rise * GRID * t];
+        [at(-2.0), at(-2.0 / 3.0), at(2.0 / 3.0), at(2.0)]
+            .iter()
+            .map(|p| p.map(|v| (v / GRID).round() * GRID + 0.0))
+            .collect()
+    };
+    let items: Vec<(Shape, Record)> = [(line([c, sn], 0.71), 1u32, RED), (line([-sn, c], -0.53), 2, BLUE)]
+        .into_iter()
+        .map(|(points, slot, rgba)| {
+            let shape = Shape::new(ShapeData::Path { points });
+            let mut r = probes::stroke_record(slot, &shape, [rgba[0], rgba[1], rgba[2], 1.0], 20.0);
+            r.planes = Some(vec![arachne_core::depth::Planarity::Curve.code()]);
+            (shape, r)
+        })
+        .collect();
+    stream_of(view, &items)
 }
 
 /// A face of a regular octahedron seen two degrees from edge-on, filled and stroked at CE's width
