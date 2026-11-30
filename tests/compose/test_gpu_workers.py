@@ -32,10 +32,22 @@ def rendered(tmp_path: Path, name: str, runs: list[dict]) -> list[dict]:
     return renders(where, SCENE, runs, file=SCENES)
 
 
-def drew(found: dict) -> None:
+def drew(found: dict, line: str) -> None:
+    """``found`` drew its movie and said how, in ``line``, logged once at
+    INFO.
+    """
     assert found["error"] is None, (found["error_type"], found["error"])
     assert found["movie_exists"]
     assert found["movie"]["off_grid"] == 0
+    assert found["frames_drawn"] == line
+    assert found["logged"] == [["INFO", line]]
+
+
+def drawn_here(reason: str) -> str:
+    """The line of a render that asked for two workers and drew its frames
+    in its own process for ``reason``.
+    """
+    return f'frames drawn: route=gpu workers=0 asked=2 fallback="{reason}"'
 
 
 def test_workers_forked_from_a_render_on_the_device_each_open_their_own(tmp_path):
@@ -44,11 +56,9 @@ def test_workers_forked_from_a_render_on_the_device_each_open_their_own(tmp_path
     """
     (alone,) = rendered(tmp_path, "alone", [on_the_device(1)])
     (split,) = rendered(tmp_path, "split", [on_the_device(2)])
-    drew(alone)
-    drew(split)
+    drew(alone, "frames drawn: route=gpu workers=0 asked=1")
+    drew(split, "frames drawn: route=gpu workers=2 asked=2")
     assert alone["workers"] == []
-    assert alone["frames_drawn"] == "frames drawn: route=gpu workers=0 asked=1"
-    assert split["frames_drawn"] == "frames drawn: route=gpu workers=2 asked=2"
     assert split["fallback"] is None
     assert len(split["workers"]) == 2
     assert split["drawn"] == []
@@ -61,12 +71,9 @@ def test_a_process_that_drew_on_its_device_draws_a_worker_render_itself(tmp_path
     forked to draw them.
     """
     first, again = rendered(tmp_path, "again", [on_the_device(1), on_the_device(2)])
-    drew(first)
-    drew(again)
+    drew(first, "frames drawn: route=gpu workers=0 asked=1")
+    drew(again, drawn_here(USED))
     assert again["fallback"] == USED
-    assert again["frames_drawn"] == (
-        f'frames drawn: route=gpu workers=0 asked=2 fallback="{USED}"'
-    )
     assert again["workers"] == []
     assert again["movie"]["frames"] == first["movie"]["frames"] == again["drawn"]
 
@@ -80,10 +87,24 @@ def test_a_process_whose_own_code_opened_a_device_draws_a_worker_render_itself(
     """
     (alone,) = rendered(tmp_path, "alone", [on_the_device(1)])
     (used,) = rendered(tmp_path, "used", [on_the_device(2, gpu_used=True)])
-    drew(used)
+    drew(used, drawn_here(USED))
     assert used["fallback"] == USED
-    assert used["frames_drawn"] == (
-        f'frames drawn: route=gpu workers=0 asked=2 fallback="{USED}"'
-    )
     assert used["workers"] == []
     assert used["movie"]["frames"] == alone["movie"]["frames"] == used["drawn"]
+
+
+def test_a_process_with_a_thread_alive_draws_a_worker_render_itself(tmp_path):
+    """A thread alive beside the render's: no child is forked to name the
+    device, nor any worker to draw, and the render's own process draws
+    what one process draws.
+    """
+    (alone,) = rendered(tmp_path, "alone", [on_the_device(1)])
+    (held,) = rendered(tmp_path, "held", [on_the_device(2, thread=True)])
+    reason = held["fallback"]
+    assert reason is not None
+    assert "thread" in reason
+    assert "held" in reason
+    drew(held, drawn_here(reason))
+    assert held["workers"] == []
+    assert held["forks"] == 0
+    assert held["movie"]["frames"] == alone["movie"]["frames"] == held["drawn"]

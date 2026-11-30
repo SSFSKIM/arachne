@@ -12,7 +12,8 @@ the render did and wrote:
   counted while it ran);
 - ``fallback``, ``workers``: why it drew its frames in this process, and the
   workers that drew them (the renderer's ``worker_fallback`` and
-  ``drawn_by``); ``frames_drawn``, the line it logged saying so;
+  ``drawn_by``); ``frames_drawn``, the line it kept saying so, and
+  ``logged``, each ``frames drawn`` record logged, by level and message;
 - ``drawn``: the frames handed to the writer in this process, repeats
   expanded, by digest;
 - ``movie``: the movie decoded and expanded on the frame grid by its frames'
@@ -35,7 +36,8 @@ keys read while the plays that waited for the workers were drawn: ``here``,
 in this process, and ``workers``, one list per worker. With ``drawings``,
 ``drawings`` reports likewise what each play was asked to be drawn under
 (:func:`record_drawings`), painted on ``paint_on`` when the run names one.
-With ``door`` in the run, the scene's frames on the ``gpu`` route are drawn
+With ``fail_finish`` in the run, the movie fails to be finished once every
+frame is drawn. With ``door`` in the run, the scene's frames on the ``gpu`` route are drawn
 on the run's device (:class:`tests.helpers.gpu_door.LaunchDoor`); with
 ``gpu_used`` as well, this process opens a compositor of its own through the
 GPU build before the render, as a scene's own code could.
@@ -46,6 +48,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -261,6 +264,25 @@ def record_drawings(found: dict, paint_on: str | None = None):
     return undo
 
 
+def fail_finish() -> Callable[[], None]:
+    """Make the movie fail to be finished, once every frame is drawn; the
+    undoing.
+    """
+    from arachne.scene.scene_file_writer import SceneFileWriter
+
+    finish = SceneFileWriter.finish
+
+    def failing(self) -> None:
+        raise RuntimeError("the movie could not be finished")
+
+    SceneFileWriter.finish = failing
+
+    def undo() -> None:
+        SceneFileWriter.finish = finish
+
+    return undo
+
+
 def launch_door(*, gpu_used: bool) -> Callable[[], None]:
     """Draw the ``gpu`` route on the run's device, having opened a
     compositor in this process first when ``gpu_used`` is set; the undoing.
@@ -294,6 +316,22 @@ def children() -> set[int]:
         )
         if parent == me and int(pid) != ps.pid
     }
+
+
+class Kept(logging.Handler):
+    """Keeps each record of the engine's logger whose message begins with
+    ``prefix``, by level and message.
+    """
+
+    def __init__(self, prefix: str) -> None:
+        super().__init__(logging.DEBUG)
+        self.prefix = prefix
+        self.records: list[list[str]] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        message = record.getMessage()
+        if message.startswith(self.prefix):
+            self.records.append([record.levelname, message])
 
 
 def render(scene_class: type, settings: dict, run: dict) -> dict:
@@ -332,6 +370,9 @@ def render(scene_class: type, settings: dict, run: dict) -> dict:
         manager._renew_scene = renewed
         collect()
         before = children()
+        kept = Kept("frames drawn")
+        engine_logger = logging.getLogger("arachne")
+        engine_logger.addHandler(kept)
         FORKS[0] = 0
         COUNTING[0] = True
         try:
@@ -344,6 +385,8 @@ def render(scene_class: type, settings: dict, run: dict) -> dict:
             out["error_line"] = getattr(error, "line", None)
         finally:
             COUNTING[0] = False
+            engine_logger.removeHandler(kept)
+        out["logged"] = kept.records
         renderer = scene.renderer
         writer = renderer.file_writer
         fps = exact(renderer.camera.frame_rate)
@@ -421,6 +464,8 @@ def main() -> int:
         drawings: dict = {}
         if run.get("drawings"):
             undo.append(record_drawings(drawings, run.get("paint_on")))
+        if run.get("fail_finish"):
+            undo.append(fail_finish())
         if run.get("door"):
             undo.append(launch_door(gpu_used=bool(run.get("gpu_used"))))
         held = threading.Event()

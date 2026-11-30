@@ -585,6 +585,8 @@ def test_a_device_opened_elsewhere_than_the_pin_fails_the_render_before_a_frame(
             made.render()
     assert (moved.value.pinned, moved.value.opened) == (PIN, ELSEWHERE)
     assert not Path(made.renderer.file_writer.movie_file_path).exists()
+    # A render that raised says nothing of how its frames were drawn.
+    assert made.renderer.frames_drawn is None
 
 
 def test_a_worker_whose_device_opens_elsewhere_fails_the_render_as_itself(tmp_path):
@@ -613,6 +615,7 @@ with tempconfig({{**SMALL, "media_dir": media, "disable_caching": True,
         found = {{"pinned": moved.pinned, "opened": moved.opened,
                   "cause": type(moved.__cause__).__name__}}
     found["fallback"] = made.renderer.worker_fallback
+    found["frames_drawn"] = made.renderer.frames_drawn
     found["movie"] = Path(made.renderer.file_writer.movie_file_path).exists()
 print(json.dumps(found))
 """
@@ -623,6 +626,7 @@ print(json.dumps(found))
         "opened": ELSEWHERE,
         "cause": "WorkerFailed",
         "fallback": None,
+        "frames_drawn": None,
         "movie": False,
     }
 
