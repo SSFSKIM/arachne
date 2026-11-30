@@ -547,3 +547,88 @@ class PointCloudOverText(Scene):
         self.add(word, PointCloudDot(radius=1.0, density=20).move_to(word))
         self.wait(0.25)
         sweep()
+
+
+# -- occlusion reads paint on paint ----------------------------------------------------
+
+
+class _IUnderASpeck(Scene):
+    """A clear picture whose small speck lies wholly inside the stem of a
+    large I, away from its edges, drawn over it.
+    """
+
+    filled = True
+
+    def construct(self):
+        letter = Text("I", font_size=200)
+        if not self.filled:
+            letter.set_fill(opacity=0).set_stroke(WHITE, width=2)
+        self.add(letter, picture(speck(dot=12), height=1.0).move_to(letter))
+        self.wait(0.25)
+        sweep()
+
+
+class FilledIUnderASpeck(_IUnderASpeck):
+    pass
+
+
+class StrokedIUnderASpeck(_IUnderASpeck):
+    """The I drawn as an outline only: the speck lies on no paint of it."""
+
+    filled = False
+
+
+class LabelBesideATrapezoid(Scene):
+    """An opaque picture whose corners make a trapezoid (its right side
+    slants in), and a label beside that side, where a parallelogram through
+    three of its corners would reach.
+    """
+
+    def construct(self):
+        label = words("ab", 24).move_to(RIGHT * 1.2 + DOWN * 1.4)
+        image = picture(field(120))
+        image.points = np.array(
+            [[-2.0, 2.0, 0.0], [2.0, 2.0, 0.0], [-2.0, -2.0, 0.0], [0.0, -2.0, 0.0]]
+        )
+        self.add(label, image)
+        self.wait(0.25)
+        sweep()
+
+
+class LabelInsideATrapezoid(Scene):
+    def construct(self):
+        label = words("ab", 24).move_to(LEFT * 0.5 + DOWN * 1.4)
+        image = picture(field(120))
+        image.points = np.array(
+            [[-2.0, 2.0, 0.0], [2.0, 2.0, 0.0], [-2.0, -2.0, 0.0], [0.0, -2.0, 0.0]]
+        )
+        self.add(label, image)
+        self.wait(0.25)
+        sweep()
+
+
+class WhiteOverAGradientClearAtFirst(Scene):
+    """A panel whose gradient is clear at its first stop and opaque black at
+    its last, between a white picture and a white label: not read.
+    """
+
+    def construct(self):
+        panel = Rectangle(width=5, height=1.5).set_stroke(width=0)
+        panel.set_fill([WHITE, BLACK], [0.0, 1.0])
+        self.add(Group(picture(field(255)), panel, words()))
+        self.wait(0.25)
+        sweep()
+
+
+class FixedLabelOverAProjectedPicture(ThreeDScene):
+    """A white label fixed in the frame over a white picture the camera
+    projects, and an unrelated picture fixed in the frame elsewhere: the
+    projected picture is not asked.
+    """
+
+    def construct(self):
+        self.add(picture(field(255)))
+        aside = picture(field(255), height=1.0).move_to(RIGHT * 5 + UP * 3)
+        self.add_fixed_in_frame_mobjects(aside, words())
+        self.wait(0.25)
+        sweep()

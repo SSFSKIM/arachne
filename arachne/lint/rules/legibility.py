@@ -65,6 +65,8 @@ def legibility(
     """:func:`legibility_findings`, each keyed by its text and its picture,
     for the texts of the units ``among`` names when given.
     """
+    # The pictures asked: under a ThreeDCamera only those fixed in the frame.
+    # A projected one still lays paint behind a glyph.
     images = [
         leaf
         for part in parts.parts
@@ -73,6 +75,7 @@ def legibility(
     ]
     if not images:
         return []
+    asked_pictures = {id(leaf) for leaf in images}
     by_id = {u.id: u for u in measured_units(parts)}
     asked = None if among is None else {u.id for u in among}
     ground = next(
@@ -86,8 +89,7 @@ def legibility(
             leaf
             for part in parts.parts
             for leaf in part.leaves
-            if leaf.draw == "image"
-            or (leaf.draw == "path" and leaf.first_fill_opacity > 0)
+            if leaf.draw == "image" or (leaf.draw == "path" and leaf.fill_opacity > 0)
         ),
         key=lambda leaf: leaf.order,
     )
@@ -112,6 +114,8 @@ def legibility(
             height = (glyph.ink_box[3] - glyph.ink_box[1]) * rows
             if height < MIN_HEIGHT_PX or glyph.fill_color is None:
                 continue
+            if glyph.fill_opacity <= 0:
+                continue  # an outlined glyph: its fill lays nothing to read
             if halo and glyph.halo_color is None:
                 continue
             under = [
@@ -121,9 +125,9 @@ def legibility(
                 and id(leaf) not in own
                 and _meets(leaf.screen_box, glyph.ink_box)
             ]
-            if not any(leaf.draw == "image" for leaf in under):
+            if not any(id(leaf) in asked_pictures for leaf in under):
                 continue
-            read = _contrast(sampler, glyph, under, ground, halo)
+            read = _contrast(sampler, glyph, under, ground, halo, asked_pictures)
             if read is None:
                 continue
             contrast, picture = read
@@ -152,6 +156,7 @@ def _contrast(
     under: list[Leaf],
     ground: tuple[float, float, float],
     halo: bool,
+    asked: set[int],
 ) -> tuple[float, Leaf] | None:
     """The median contrast of ``glyph`` against what ``under`` lays behind
     it where a picture shows and what lies there is known, and the picture
@@ -159,7 +164,7 @@ def _contrast(
     """
     assert glyph.fill_color is not None
     points = grid(glyph.ink_box)
-    behind = sampler.behind(points, under, ground)
+    behind = sampler.behind(points, under, ground, asked)
     keep = behind.pictured & behind.known
     if not keep.any():
         return None
