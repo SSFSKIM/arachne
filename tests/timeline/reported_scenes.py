@@ -20,6 +20,7 @@ from arachne import (
     UP,
     Dot,
     Line,
+    PMobject,
     Rectangle,
     Sphere,
     Square,
@@ -145,6 +146,18 @@ class Stray(ThreeDScene):
         far = Rectangle(width=0.5, height=0.5).move_to(RIGHT * 10)
         stray.append_vectorized_mobject(far)
         self.add(square.move_to(LEFT * 2), stray.move_to(RIGHT * 2, aligned_edge=LEFT))
+        self.wait(0.2)
+
+
+class StrayCloud(ThreeDScene):
+    """A point cloud of two points: one near the frame's centre, the other
+    far outside the frame.
+    """
+
+    def construct(self):
+        cloud = PMobject(stroke_width=4)
+        cloud.add_points(np.array([[0.0, 1.0, 0.0], [0.0, 30.0, 0.0]]), color=YELLOW)
+        self.add(cloud)
         self.wait(0.2)
 
 

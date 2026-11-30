@@ -345,6 +345,13 @@ def test_a_drawable_with_a_piece_outside_the_frame_is_not_whole(session_of):
     assert stray.mask.any()
     assert stray.whole is False
     assert found.objects[_id(session, t, "Square")].whole is True
+    # A cloud's box of what it paints is of its points on the frame only.
+    clouded = session_of("StrayCloud", SCENES, **CORE)
+    cloud = footprint.reported_frame(clouded, t).map.objects[
+        _id(clouded, t, "PMobject")
+    ]
+    assert cloud.mask.any()
+    assert cloud.whole is False
 
 
 def test_a_surface_hidden_in_part_by_another_object_is_not_whole(session_of):
@@ -360,6 +367,40 @@ def test_a_surface_hidden_in_part_by_another_object_is_not_whole(session_of):
     found = footprint.reported_frame(cut, t).map.objects[_id(cut, t, "Sphere")]
     assert found.mask.any()
     assert found.whole is False
+
+
+def test_a_changed_set_draws_nothing(session_of):
+    """Asked for frames no longer kept, the changed set reconciles its ids
+    with the maps already reported and draws no frame again.
+    """
+    from arachne.frame_ir.core_painter import CorePainter
+
+    session = session_of("Sliding", SCENES, **CORE)
+    maps = footprint.ReportedMaps(session, session)
+    for frame in range(footprint.ReportedMaps.keep + 2):
+        assert maps.map("candidate", frame, None) is not None
+    drawn = CorePainter.drawn_total
+    maps.changed(0, 1)
+    assert CorePainter.drawn_total == drawn
+
+
+def test_a_named_error_raised_mid_draw_stays_an_error(session_of, monkeypatch):
+    """Raised after the draw handed the core a delta, a named error is not
+    taken for a refusal before drawing, whose frame would lose that delta.
+    """
+    from arachne.frame_ir.core_painter import CorePainter
+    from arachne.lint.raised import RaisedFinding
+
+    session = session_of("Sliding", SCENES, **CORE)
+    draw = CorePainter.draw
+
+    def interrupted(self, delta, **given):
+        draw(self, delta, **given)
+        raise RaisedFinding("annotation.anchor_unknown", "raised mid-draw")
+
+    monkeypatch.setattr(CorePainter, "draw", interrupted)
+    with pytest.raises(RaisedFinding):
+        footprint.reported_frame(session, Fraction(0))
 
 
 def test_a_single_session_s_map_names_slots_as_its_deltas_do(session_of):
