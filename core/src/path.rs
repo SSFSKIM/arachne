@@ -2515,13 +2515,12 @@ impl Paths {
                         f.snap = layer.snap;
                         f.record = record.map(FlatRecord);
                         f.wide = layer.wide;
-                        f.own = self.own_at(layer, x, y);
+                        // Its layer's share, which has the pixel's sign: the pixel's is made
+                        // where it is read ([`Producer::own_share`]).
+                        f.own = layer.own;
                         #[cfg(test)]
-                        if matches!(
-                            crate::composite::OWN_FILL.get(),
-                            crate::composite::OwnFill::Missed(_)
-                        ) {
-                            f.own = layer.own;
+                        if crate::composite::OWN_FILL.get() == crate::composite::OwnFill::Raster {
+                            f.own = self.own_at(layer, x, y);
                         }
                         add(x, y, f);
                     }
@@ -2861,6 +2860,10 @@ impl Producer for Paths {
             *d = plane.at(px, py);
         }
         Some(plane.err + plane.read_error(x as f64 + 1.0, y as f64 + 1.0))
+    }
+
+    fn own_share(&self, id: u32, x: u32, y: u32) -> Option<f64> {
+        Some(self.own_at(&self.layers[id as usize], x, y))
     }
 }
 
