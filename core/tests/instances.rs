@@ -906,6 +906,49 @@ fn a_gradient_stroke_is_refused_where_a_member_s_own_width_strokes_it() {
     }
 }
 
+/// A mesh prototype's stroke is not drawn yet, so it is refused wherever a member strokes it: at
+/// the member's own width where the record carries widths (XF 1.7), whatever its block's. Where
+/// every member strokes at width 0 it paints nothing, and draws as the prototype unstroked.
+#[test]
+fn a_mesh_stroke_is_refused_where_a_member_s_own_width_strokes_it() {
+    let ball = common::meshes::sphere([0.0, 0.0, 0.0], 1.0, 6, 10);
+    let placements = [placed(0.0, 0.8, -1.0, 0.0), placed(0.0, 0.8, 1.2, 0.3)];
+    let rows = [colour(0, 0.3), colour(1, 0.3)];
+    let draw = |stroke: Paint, width: f64, widths: &[f64]| {
+        let block = PaintBlock {
+            fill: Paint::One([1.0; 4]),
+            stroke,
+            stroke_width: width,
+            ..PaintBlock::default()
+        };
+        let prototype = [(ball.clone(), block)];
+        let (shape, mut record, paints) = batch(2, &prototype, &placements, &rows, widths, 300);
+        record.depth.shade_in_3d = true;
+        let mut d = arachne_core::probes::first_delta(looking_down(), &[(shape, record)], &[2]);
+        d.upload_paints = paints;
+        let mut s = Stream::new();
+        s.apply(&d).expect("the delta applies");
+        s.draw(W, H, 2)
+    };
+    let white = Paint::One([1.0; 4]);
+    for (width, widths) in [(0.0, [0.0, 2.0]), (2.0, [2.0, 0.0])] {
+        match draw(white.clone(), width, &widths) {
+            Err(DrawError::Unsupported(u)) => {
+                assert_eq!(u.reason, "a instances's stroke is not drawn yet")
+            }
+            other => panic!("at {width}, {widths:?}: {:?}", other.map(|f| f.len())),
+        }
+    }
+    let plain = draw(Paint::None, 0.0, &[]).unwrap();
+    let n = drawn_pixels(&plain);
+    assert!(n > 300, "{n} pixels");
+    let none: [(f64, &[f64]); 3] = [(0.0, &[]), (0.0, &[0.0, 0.0]), (2.0, &[0.0, 0.0])];
+    for (width, widths) in none {
+        let frame = draw(white.clone(), width, widths).unwrap();
+        assert!(frame == plain, "at {width}, {widths:?}: drawn otherwise");
+    }
+}
+
 /// A thousand coincident points of one cloud, each a 64-pixel block: the frame its last point
 /// draws alone. (The opaque pass keeps one block's fragment per pixel: `composite.rs`.)
 #[test]
