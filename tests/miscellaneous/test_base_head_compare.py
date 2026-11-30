@@ -248,6 +248,8 @@ def test_an_entry_the_base_holds_beyond_the_cut_is_not_in_force(compare, history
     clone, ids = history
     entry = dict(ENTRY, commit=ids["P"])
     assert compare.resolve([entry], ids["B"], ids["H"], clone) == []
+    # The checkout is left as it was: the whole history is fetched apart.
+    assert git(clone, "rev-parse", "--is-shallow-repository") == "true"
 
 
 def test_an_entry_the_head_brings_is_in_force(compare, history):

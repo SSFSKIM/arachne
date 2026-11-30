@@ -7,8 +7,8 @@ move from process to process can't show that the head moved none.
 
 A change declared in the reviewed allowlist (:data:`ALLOWLIST`) admits one kind of difference, and
 only while its entry is in force: while the commit it names is in the head and not in the base,
-that is, in the pull request that brings it. A shallow checkout fetches its whole history of
-commits first, and a history that can't answer fails the gate. The one kind, ``movie-bytes``, admits a movie's bytes
+that is, in the pull request that brings it. A shallow checkout's whole history of commits is
+fetched apart first, and a history that can't answer fails the gate. The one kind, ``movie-bytes``, admits a movie's bytes
 (a published or partial movie) that differ where its scene's raw frames with their repeat counts,
 session frames, partial-movie keys and ordered cache look-ups are all equal in that pass: the same
 pictures, handed to the writer in the same runs, encoded otherwise. Every other comparison stays
@@ -23,6 +23,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
@@ -75,33 +76,37 @@ def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
-def complete_history(repo: Path, base: str, head: str) -> None:
-    """Fetch the rest of a shallow clone's commits (commits alone, no trees or
-    files): a shallow history can reach a commit from the head through a short
-    path while the base's path to it is cut off, and would call it new.
+def commit_graph(repo: Path, scratch: Path, base: str, head: str) -> Path:
+    """A repository holding the whole history of ``base`` and ``head``: the
+    clone at ``repo`` itself when it is complete, else ``scratch``, given the
+    commits alone (no trees or files) from the clone's origin. A shallow clone
+    can reach a commit from the head through a short path while the base's
+    path to it is cut off, and would call it new. The clone is left as it is:
+    a filtered fetch into a clone that holds whole objects can fail in git's
+    repack.
     """
     shallow = git(repo, "rev-parse", "--is-shallow-repository")
-    if shallow.returncode == 0 and shallow.stdout.strip() == "false":
-        return
-    if shallow.returncode == 0:
-        fetched = git(
-            repo,
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            "--unshallow",
-            "--filter=tree:0",
-            "origin",
-            head,
-            base,
-        )
-        if fetched.returncode:
+    if shallow.returncode:
+        raise Undecided(f"not a git checkout: {shallow.stderr.strip()}")
+    if shallow.stdout.strip() == "false":
+        return repo
+    origin = git(repo, "remote", "get-url", "origin")
+    steps = [
+        ("init", "--quiet", "--bare"),
+        ("remote", "add", "origin", origin.stdout.strip()),
+        ("fetch", "--quiet", "--no-tags", "--filter=tree:0", "origin", head, base),
+    ]
+    for step in steps:
+        done = git(scratch, *step)
+        if origin.returncode or done.returncode:
             raise Undecided(
-                f"could not fetch the whole history: {fetched.stderr.strip()}"
+                f"could not fetch the whole history: {origin.stderr.strip()}"
+                f" {done.stderr.strip()}".strip()
             )
-        shallow = git(repo, "rev-parse", "--is-shallow-repository")
-    if shallow.returncode or shallow.stdout.strip() != "false":
-        raise Undecided(f"the history is still incomplete: {shallow.stderr.strip()}")
+    complete = git(scratch, "rev-parse", "--is-shallow-repository")
+    if complete.returncode or complete.stdout.strip() != "false":
+        raise Undecided(f"the history is still incomplete: {complete.stderr.strip()}")
+    return scratch
 
 
 def contains(repo: Path, commit: str, ref: str) -> bool:
@@ -134,10 +139,11 @@ def resolve(entries: list[dict], base: str, head: str, repo: Path) -> list[dict]
     """
     if not entries:
         return []
-    complete_history(repo, base, head)
-    return in_force(
-        entries, base, head, lambda commit, ref: contains(repo, commit, ref)
-    )
+    with tempfile.TemporaryDirectory() as scratch:
+        history = commit_graph(repo, Path(scratch), base, head)
+        return in_force(
+            entries, base, head, lambda commit, ref: contains(history, commit, ref)
+        )
 
 
 def scene_of(name: str) -> str | None:
