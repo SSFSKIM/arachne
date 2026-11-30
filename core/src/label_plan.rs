@@ -356,6 +356,18 @@ fn holds(edges: &[Edge], flats: &[[f64; 3]], p: [f64; 2]) -> bool {
     winding != 0
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test builds only: the plan reads its tiles through `visit_pixels`, the reference for the
+    /// label-only visit, on this thread.
+    pub(crate) static BY_VISIT_PIXELS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The label-only visit held to `visit_pixels`: the core's unit tests, kept with its tests.
+#[cfg(test)]
+#[path = "../tests/unit/label_visit.rs"]
+mod label_visit;
+
 /// The plan for the frame `view` draws at `width x height` from the drawn order entries
 /// (`entries`, by order index, each with its record), whose producers are `producers` (`paths`
 /// among them): `None` where no label is drawn, and the frame takes the order it always did.
