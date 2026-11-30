@@ -1,6 +1,14 @@
 #!/usr/bin/env python
 from __future__ import annotations
 
+# isort: off
+
+# First, before anything loads NumPy: importing it sets the numeric policy,
+# which NumPy and OpenBLAS read from the environment as they load.
+from . import numeric_policy as _numeric_policy
+
+# isort: on
+
 from importlib.metadata import PackageNotFoundError, version
 
 # Use installed distribution version if available; otherwise fall back to a
