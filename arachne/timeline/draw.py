@@ -1376,13 +1376,13 @@ class Drawing:
         frame, so none of it is kept in the record's stream, and the frames
         drawn after are described as though it had not been drawn.
         """
+        from arachne.frame_ir.extract import FrameStream
         from arachne.frame_ir.painter import IrCairoPainter
 
         assert self.painter is not None
         targets = list(capture.moving) or capture.draw_list()
-        return self._paint(
-            play, capture, targets, prepare, instant, painter=IrCairoPainter()
-        )
+        painter = IrCairoPainter(stream=FrameStream(origins=self.record.origin))
+        return self._paint(play, capture, targets, prepare, instant, painter=painter)
 
     def _paint(
         self,

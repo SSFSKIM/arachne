@@ -875,8 +875,25 @@ def painter_for(record: Any, draw_path: str, role: str = "frames") -> Any:
         owned(record, _let_go)
     found = painters[2].get(role)
     if found is None:
-        found = painters[2][role] = painter_class(draw_path)()
+        stream = FrameStream(origins=_origins_of(record))
+        found = painters[2][role] = painter_class(draw_path)(stream=stream)
     return found
+
+
+def _origins_of(record: Any) -> Callable[[Any], Any]:
+    """``record``'s origins (``record.origin``), which name its painters'
+    objects as its own execution tagged them, though another execution in
+    the process has tagged since. They hold the record weakly: its painters
+    are kept by it (:data:`_PAINTERS`).
+    """
+    held = weakref.ref(record)
+
+    def origin(mob: Any) -> Any:
+        live = held()
+        assert live is not None, "a record's painters go with it"
+        return live.origin(mob)
+
+    return origin
 
 
 def _let_go(record: Any) -> None:
