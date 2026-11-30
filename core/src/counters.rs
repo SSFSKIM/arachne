@@ -92,8 +92,13 @@ pub static JOINS_DROPPED: AtomicU64 = AtomicU64::new(0);
 pub static JOINS_INSERTED: AtomicU64 = AtomicU64::new(0);
 pub static JOINS_PARALLEL: AtomicU64 = AtomicU64::new(0);
 pub static JOINS_UNMATCHED: AtomicU64 = AtomicU64::new(0);
+/// Fragments the passes were handed of strokes of paths with no plane of their own, each with its
+/// layer's own share (`composite::Fragment::own`); and of their shares, the ones a pass made the
+/// pixel's (`composite::Producer::own_share`), where the order or a report reads them.
+pub static OWN_SHARES_MADE: AtomicU64 = AtomicU64::new(0);
+pub static OWN_SHARES_FILLED: AtomicU64 = AtomicU64::new(0);
 
-const ALL: [(&str, &AtomicU64); 38] = [
+const ALL: [(&str, &AtomicU64); 40] = [
     ("near", &NEAR),
     ("bounds_tested", &BOUNDS_TESTED),
     ("key_under", &KEY_UNDER),
@@ -132,6 +137,8 @@ const ALL: [(&str, &AtomicU64); 38] = [
     ("joins_inserted", &JOINS_INSERTED),
     ("joins_parallel", &JOINS_PARALLEL),
     ("joins_unmatched", &JOINS_UNMATCHED),
+    ("own_shares_made", &OWN_SHARES_MADE),
+    ("own_shares_filled", &OWN_SHARES_FILLED),
 ];
 
 /// Adds `n` to `counter`.

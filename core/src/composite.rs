@@ -317,6 +317,13 @@ pub struct Fragment<'f> {
     /// on screen (`depth::Centreline::slides_among`, over the least of the reads). Two such strokes
     /// sharing no identity tie within it ([`crate::order::lines`]). Negative (minus infinity) for
     /// any other.
+    ///
+    /// A producer adds such a stroke with its layer's share, which has the sign of the pixel's
+    /// (all that every reader but the tie of two lines and the share report reads), and gives the
+    /// pixel's on demand ([`Producer::own_share`]). The pass makes it there before it is read:
+    /// before either resolve orders a pixel, for each such stroke paired there with another on no
+    /// plane in common, and before the report visitor hands a pixel on, for every one
+    /// ([`Boundary`]).
     pub own: f64,
     /// The producer that added it (set by the pass).
     source: u16,
@@ -988,6 +995,7 @@ impl<'a> OpaquePass<'a> {
     /// standing for the other, only the later in paint order is kept.
     pub fn add(&mut self, x: u32, y: u32, mut fragment: Fragment<'a>) {
         fragment.source = self.source;
+        count!(OWN_SHARES_MADE, usize::from(fragment.own >= 0.0));
         let i = self.rect.index(x, y);
         if plain(&fragment) {
             if self.last.is_empty() {
@@ -1105,6 +1113,7 @@ impl<'a> TransparentPass<'a> {
     /// transparent pass.
     pub fn add(&mut self, x: u32, y: u32, mut fragment: Fragment<'a>) {
         fragment.source = self.source;
+        count!(OWN_SHARES_MADE, usize::from(fragment.own >= 0.0));
         let i = self.rect.index(x, y) as u32;
         self.fragments.push((i, fragment));
     }
@@ -1137,7 +1146,8 @@ impl<'a> TransparentPass<'a> {
     /// them), each one's 8-bit coverage at every sub-sample, as the sample resolve composites
     /// it, and its depths as the passes give them (the resolve orders by them once a stroke takes
     /// its own fill's depth: [`strokes_on_own_fills`]): the contributor report's read of the passes
-    /// (`contributors.rs`). Nothing is resolved.
+    /// (`contributors.rs`). Nothing is resolved. Every stroke's own share is the pixel's
+    /// ([`Boundary::Visit`]).
     pub(crate) fn visit_pixels(
         mut self,
         keep: Rect,
@@ -1160,6 +1170,9 @@ impl<'a> TransparentPass<'a> {
             if fragments.is_empty() {
                 continue;
             }
+            if fills(Boundary::Visit) {
+                fill_every_share(self.producers, &mut fragments, x, y);
+            }
             coverage.clear();
             coverage.extend(fragments.iter().map(|f| self.sample_coverage(f, x, y)));
             depths.clear();
@@ -1173,7 +1186,8 @@ impl<'a> TransparentPass<'a> {
     }
 
     /// Resolves every pixel of the rectangle over its background (the rectangle's bytes, row by
-    /// row), then tone-maps the emitted light onto it.
+    /// row), then tone-maps the emitted light onto it. The shares the order reads are the pixel's
+    /// ([`Boundary::Resolve`]).
     pub(crate) fn resolve(mut self, background: &[u8]) -> Rendered {
         let pixels = self.rect.pixels();
         assert_eq!(background.len(), pixels * 4);
@@ -1190,6 +1204,9 @@ impl<'a> TransparentPass<'a> {
             scratch.fragments.clear();
             scratch.fragments.extend_from_slice(self.opaque.at(i));
             scratch.fragments.extend_from_slice(transparent.at(i));
+            if fills(Boundary::Resolve) {
+                fill_paired_shares(self.producers, &mut scratch.fragments, x, y);
+            }
             let bg: [u8; 4] = background[i * 4..i * 4 + 4].try_into().unwrap();
             let (class, mut pixel) = if scratch.fragments.is_empty() {
                 (Resolve::Background, bg)
@@ -1221,7 +1238,8 @@ impl<'a> TransparentPass<'a> {
     /// what the resolve composited ([`ResolveTrace`]), with `reads` each fragment's depths as the
     /// passes give them (before a stroke takes its own fill's depth: [`strokes_on_own_fills`];
     /// empty without), its background, and the emitted light added after it, if any: the
-    /// diagnostic report's read (`diagnostics.rs`). Nothing is drawn.
+    /// diagnostic report's read (`diagnostics.rs`). Nothing is drawn. The shares the order reads
+    /// are the pixel's, as [`Self::resolve`] makes them ([`Boundary::Trace`]).
     #[allow(clippy::type_complexity)]
     pub(crate) fn trace_pixels(
         mut self,
@@ -1245,6 +1263,9 @@ impl<'a> TransparentPass<'a> {
             scratch.fragments.clear();
             scratch.fragments.extend_from_slice(self.opaque.at(i));
             scratch.fragments.extend_from_slice(transparent.at(i));
+            if fills(Boundary::Trace) {
+                fill_paired_shares(self.producers, &mut scratch.fragments, x, y);
+            }
             let bg: [u8; 4] = background[i * 4..i * 4 + 4].try_into().unwrap();
             if reads {
                 depths.clear();
@@ -1655,23 +1676,81 @@ pub(crate) enum OwnFill {
     Missed(Boundary),
 }
 
-/// Test builds only: a place where the passes read a stroke's own share ([`OwnFill::Missed`]).
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Boundary {
-    /// [`TransparentPass::resolve`], before it orders a pixel.
-    Resolve,
-    /// [`TransparentPass::trace_pixels`], before it orders a pixel.
-    Trace,
-    /// [`TransparentPass::visit_pixels`], before it hands a pixel to its callback.
-    Visit,
-}
-
 #[cfg(test)]
 thread_local! {
     /// The fill a draw on this thread takes: a draw on one thread runs on the calling one.
     pub(crate) static OWN_FILL: std::cell::Cell<OwnFill> =
         const { std::cell::Cell::new(OwnFill::Lazy) };
+    /// The shares the passes on this thread made the pixel's ([`fill_share`]).
+    pub(crate) static OWN_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Where a pass makes a stroke's own share the pixel's ([`Fragment::own`]): each place it is read.
+/// A share missed at one is not caught there: the layer's share it holds is a plausible one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Boundary {
+    /// [`TransparentPass::resolve`], before it orders a pixel: the shares of strokes the tie of
+    /// two lines may read ([`fill_paired_shares`]).
+    Resolve,
+    /// [`TransparentPass::trace_pixels`], before it orders a pixel, as the resolve.
+    Trace,
+    /// [`TransparentPass::visit_pixels`], before it hands a pixel to its callback: every share
+    /// ([`fill_every_share`]), which the reports read (`Stream::own_shares`, the contributor
+    /// reports).
+    Visit,
+}
+
+/// Whether the pass makes shares the pixel's at `at`: always, in a build that is not a test's.
+#[cfg(not(test))]
+fn fills(_at: Boundary) -> bool {
+    true
+}
+
+/// Whether the pass makes shares the pixel's at `at`, under this thread's [`OwnFill`].
+#[cfg(test)]
+fn fills(at: Boundary) -> bool {
+    match OWN_FILL.get() {
+        OwnFill::Lazy => true,
+        OwnFill::Raster => false,
+        OwnFill::Missed(missed) => missed != at,
+    }
+}
+
+/// Makes the own share fragment `f` holds at pixel `(x, y)` the pixel's, where its producer gives
+/// one ([`Producer::own_share`]).
+fn fill_share(producers: &[&dyn Producer], f: &mut Fragment, x: u32, y: u32) {
+    if let Coverage::Area { id, .. } = f.coverage
+        && let Some(own) = producers[f.source as usize].own_share(id, x, y)
+    {
+        f.own = own;
+        count!(OWN_SHARES_FILLED);
+        #[cfg(test)]
+        OWN_FILLS.set(OWN_FILLS.get() + 1);
+    }
+}
+
+/// Makes the own share of every stroke among `frags`, at pixel `(x, y)`, the pixel's: what the
+/// reports read of each.
+fn fill_every_share(producers: &[&dyn Producer], frags: &mut [Fragment], x: u32, y: u32) {
+    for f in frags.iter_mut().filter(|f| f.own >= 0.0) {
+        fill_share(producers, f, x, y);
+    }
+}
+
+/// Makes the own share the pixel's, at pixel `(x, y)`, of each stroke among `frags` that another
+/// there meets on no plane in common ([`crate::order::lines`]): the pairs whose tie reads both
+/// shares. A stroke alone on the pixel, or on one plane with every other, keeps its layer's, which
+/// nothing there reads but by its sign.
+// `a` indexes the stroke read against every other, then the one filled.
+#[allow(clippy::needless_range_loop)]
+fn fill_paired_shares(producers: &[&dyn Producer], frags: &mut [Fragment], x: u32, y: u32) {
+    for a in 0..frags.len() {
+        let paired = frags[a].own >= 0.0
+            && (0..frags.len()).any(|b| b != a && crate::order::lines(&frags[a], &frags[b]));
+        if paired {
+            fill_share(producers, &mut frags[a], x, y);
+        }
+    }
 }
 
 /// The lazy fill held to the fill at the raster: the core's unit tests, kept with its tests.
