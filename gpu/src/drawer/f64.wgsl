@@ -460,6 +460,97 @@ fn d_to_f32(a: vec2<u32>) -> f32 {
     return bitcast<f32>(mag | (a.y & D64_SIGN));
 }
 
+// Rust's `f64::floor` and `f64::ceil`.
+fn d_floor(a: vec2<u32>) -> vec2<u32> {
+    return d64_round_toward(a, false);
+}
+
+fn d_ceil(a: vec2<u32>) -> vec2<u32> {
+    return d64_round_toward(a, true);
+}
+
+fn d64_round_toward(a: vec2<u32>, up: bool) -> vec2<u32> {
+    let e = i32(d64_exp(a)) - 1023;
+    if (e >= 52 || d64_is_zero(a)) {
+        return a;
+    }
+    let negative = (a.y & D64_SIGN) != 0u;
+    if (e < 0) {
+        // |a| < 1: 0 toward its sign's zero, or one away.
+        if (negative != up) {
+            return select(D64_ONE, d_neg(D64_ONE), negative);
+        }
+        return vec2<u32>(0u, a.y & D64_SIGN);
+    }
+    let bits = u32(52 - e);
+    let mask = d64_sub(d64_shl(vec2<u32>(1u, 0u), bits), vec2<u32>(1u, 0u));
+    if (((a.x & mask.x) | (a.y & mask.y)) == 0u) {
+        return a;
+    }
+    let t = vec2<u32>(a.x & ~mask.x, a.y & ~mask.y);
+    if (negative != up) {
+        return select(d_add(t, D64_ONE), d_sub(t, D64_ONE), negative);
+    }
+    return t;
+}
+
+// The exact binary64 value of a non-NaN f32 (Rust `x as f64`).
+fn d_from_f32(f: f32) -> vec2<u32> {
+    let b = bitcast<u32>(f);
+    let sign = b & 0x80000000u;
+    let e = (b >> 23u) & 255u;
+    let m = b & 0x7fffffu;
+    if (e == 0u) {
+        let s = d_mul(d_from_u32(m), vec2<u32>(0u, 0x36a00000u));
+        return vec2<u32>(s.x, s.y | sign);
+    }
+    if (e == 255u) {
+        return vec2<u32>(m << 29u, sign | 0x7ff00000u | (m >> 3u));
+    }
+    return vec2<u32>(m << 29u, sign | ((e + 896u) << 20u) | (m >> 3u));
+}
+
+// 64-bit unsigned a < b.
+fn d64_ult(a: vec2<u32>, b: vec2<u32>) -> bool {
+    return a.y < b.y || (a.y == b.y && a.x < b.x);
+}
+
+// The f32 nearest a (ties to even, subnormals and overflow to infinity), as Rust's `a as f32`,
+// as its bits; NaN gives 0x7FC00000.
+fn d_to_f32_rne(a: vec2<u32>) -> u32 {
+    if (d_is_nan(a)) {
+        return 0x7fc00000u;
+    }
+    let sign = a.y & D64_SIGN;
+    if (d64_is_zero(a)) {
+        return sign;
+    }
+    if (d64_exp(a) == 0x7ffu) {
+        return sign | 0x7f800000u;
+    }
+    let n = d64_norm(a);
+    let fe = bitcast<i32>(n.z) - 896;
+    let sig = n.xy;
+    var s = 29u;
+    if (fe < 1) {
+        s = u32(30 - fe);
+    }
+    if (s >= 54u) {
+        return sign;
+    }
+    var kept = d64_shr(sig, s).x;
+    let rem = d64_sub(sig, d64_shl(vec2<u32>(kept, 0u), s));
+    let half = d64_shl(vec2<u32>(1u, 0u), s - 1u);
+    if (d64_ult(half, rem) || (all(rem == half) && (kept & 1u) == 1u)) {
+        kept += 1u;
+    }
+    var bits = kept;
+    if (fe >= 1) {
+        bits = (u32(fe - 1) << 23u) + kept;
+    }
+    return sign | min(bits, 0x7f800000u);
+}
+
 // libm 0.2.16 hypot's sq(): (hi, lo) with hi + lo = x * x, operation by operation.
 fn d64_sq_hi(x: vec2<u32>) -> vec2<u32> {
     return d_mul(x, x);

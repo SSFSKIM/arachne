@@ -55,11 +55,10 @@ const KIND_BLOCK: u32 = 2u;
 const SPLIT: u32 = 0x80000000u;
 const AREA: u32 = 0x10000u;
 const FULL: u32 = 0x20000u;
-// A layer's record whose area is whole, or empty, though an edge reaches into the pixel
-// (`Covered::near`). An empty one is listed only to tell the resolve that the core's area there
-// may not be empty; the resolve draws nothing of it.
-const NEAR_FULL: u32 = 0x40000u;
-const NEAR_EMPTY: u32 = 0x80000u;
+// A layer's record whose coverage may not be the core's (`cells.wgsl`): an area within its margin
+// of a decision the core takes on it (listed, whole, its 8-bit coverage), or a pixel past the
+// 64-bit port's bounds, read in 32 bits. The resolve flags its pixel `COVERAGE`.
+const UNSURE: u32 = 0x40000u;
 const LAYER_WORDS: u32 = 12u;
 const BLOCK_WORDS: u32 = 8u;
 const ERROR_EDGES: u32 = 2u;
@@ -162,7 +161,7 @@ fn emit(kind: u32, row: u32, x: u32, y: u32, sub: u32, colour: u32, flags: u32, 
         for (var w = 0u; w < 4u; w++) {
             var bytes = 0u;
             for (var b = 0u; b < 4u; b++) {
-                let a = u32(clamp(covered.cells[4u * w + b], 0.0, 1.0) * 255.0 + 0.5);
+                let a = coverage_byte(bitcast<u32>(covered.cells[4u * w + b]));
                 bytes |= a << (8u * b);
             }
             pool[at + 8u + w] = bytes;
@@ -269,21 +268,49 @@ fn fs_layer(in: LayerOut) -> @location(0) vec4<u32> {
     var covered: Covered;
     var flags = 0u;
     if (EXACT) {
-        covered = cover(h, at.y, origin);
-        if (covered.over != 0u) {
-            report(ERROR_EDGES, at.x, at.y, covered.over, P.chunk_base + in.local);
-            discard;
+        // The core covers its tile's row of the layer's box (`path`'s `Producer::fragments`):
+        // from `lo`, its left side less one, to `hi`, its right side plus one.
+        let band = band_of(h, at.y);
+        let left = max(at.x / 64u * 64u, b.x);
+        let reach = f32(min(at.x / 64u * 64u + 64u, b.z) + 1u - at.x);
+        let seen = classify(h, band, origin, reach);
+        let rounding = sum_rounding(seen.rows, seen.pairs, at.x + 2u - left);
+        if (seen.certain && rounding < 0x1p-30f) {
+            // No edge reaches into the pixel: the core's sum there rounds within 2^-30 of the
+            // winding's 0 or 1, and its snap (1e-9) takes it there.
+            if (seen.winding == 0) {
+                discard;
+            }
+            covered.area = 1.0;
+            for (var s = 0u; s < 16u; s++) {
+                covered.cells[s] = 1.0;
+            }
+            flags = 0xffffu | AREA | FULL;
+        } else if (exact_cells(h, band, at.x, at.y)) {
+            let area = decide_area(rounding);
+            if (!area.listed) {
+                discard;
+            }
+            covered.area = bitcast<f32>(area.bits);
+            for (var s = 0u; s < 16u; s++) {
+                covered.cells[s] = bitcast<f32>(d_to_f32_rne(cells64[s]));
+            }
+            // The record's mask is the 32-bit winding, which no decision reads: the resolve
+            // takes an area's order points from its cells, and the fringe's from 64-bit edges.
+            flags = layer_mask(h, band, origin) | AREA | select(0u, FULL, covered.area >= 1.0)
+                | select(UNSURE, 0u, area.sure);
+        } else {
+            covered = cover(h, at.y, origin);
+            if (covered.over != 0u) {
+                report(ERROR_EDGES, at.x, at.y, covered.over, P.chunk_base + in.local);
+                discard;
+            }
+            if (covered.bands != 0u) {
+                report(ERROR_BANDS, at.x, at.y, covered.bands, P.chunk_base + in.local);
+                discard;
+            }
+            flags = covered.mask | AREA | select(0u, FULL, covered.area >= 1.0) | UNSURE;
         }
-        if (covered.bands != 0u) {
-            report(ERROR_BANDS, at.x, at.y, covered.bands, P.chunk_base + in.local);
-            discard;
-        }
-        if (covered.area <= 0.0 && !covered.near) {
-            discard;
-        }
-        flags = covered.mask | AREA | select(0u, FULL, covered.area >= 1.0)
-            | select(0u, NEAR_FULL, covered.near && covered.area >= 1.0)
-            | select(0u, NEAR_EMPTY, covered.area <= 0.0);
     } else {
         let mask = layer_mask(h, band_of(h, at.y), origin);
         if (mask == 0u) {

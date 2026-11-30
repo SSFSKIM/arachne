@@ -1,8 +1,10 @@
 //! Path layers, paints and point blocks drawn by the drawer against the core, both from the same
 //! prepared frame in this run. For a stream of one layer over a clear background the frame's
-//! alpha is the layer's coverage: the exact arm's lies within one level of the core's at every
-//! pixel, on outlines made to break a port, each again after the view has turned. The approximate
-//! arm (masks only) is drawn on the same outlines and its numbers printed, not asserted.
+//! alpha is the layer's coverage: the exact arm's is the core's at every pixel it does not flag
+//! `COVERAGE`, on outlines made to break a port, each again after the view has turned, and each
+//! listed record's cells and area are the core's; a flagged record's area lies at one of the
+//! core's thresholds, or its pixel past the exact port's bounds. The approximate arm (masks only)
+//! is drawn on the same outlines and its numbers printed, not asserted.
 
 mod drawer_support;
 
@@ -10,10 +12,10 @@ use arachne_core::composite::{SAMPLES, area_coverage, sample_point};
 use arachne_core::scanline::{self, Edge};
 use arachne_core::stream::Stream;
 use arachne_core::xf::*;
-use arachne_gpu::drawer::{Arm, UNDECIDED};
+use arachne_gpu::drawer::{Arm, COVERAGE, UNDECIDED};
 use drawer_support::core_common::streams::every_state;
 use drawer_support::core_common::{flat_view, three_d_view};
-use drawer_support::{core_frame, drawer, gap};
+use drawer_support::{core_frame, drawer, gap, unsure_is_meant};
 
 const W: u32 = 240;
 const H: u32 = 135;
@@ -140,7 +142,7 @@ fn stream_of(view: View, shape: Shape, record: Record) -> Stream {
 }
 
 #[test]
-fn one_layer_s_coverage_lies_within_one_level_of_the_core_s_on_outlines_made_to_break_a_port() {
+fn one_layer_s_coverage_is_the_core_s_on_outlines_made_to_break_a_port() {
     for turned in [false, true] {
         for (name, shape, mut record) in outlines() {
             let view = if turned {
@@ -167,18 +169,20 @@ fn one_layer_s_coverage_lies_within_one_level_of_the_core_s_on_outlines_made_to_
                 let drawn = d
                     .draw_data(&core.data)
                     .unwrap_or_else(|e| panic!("{name} {arm:?}: {e}"));
-                let g = gap(&core, &drawn, W, 0);
+                let g = gap(&core, &drawn, W, COVERAGE);
                 println!(
                     "{name} {arm:?}: partial pixels {partial}, widest {} past-one {} resolves-differ {} \
-                     fragments {} record {} B",
+                     flagged {} fragments {} record {} B",
                     g.widest,
                     g.past_one,
                     g.resolve,
+                    g.flagged,
                     drawn.stats.fragments,
                     drawn.stats.record_bytes
                 );
                 if arm == Arm::Exact {
-                    assert_eq!(g.past_one, 0, "{name}: {g:?}");
+                    assert_eq!((g.widest, g.resolve), (0, 0), "{name}: {g:?}");
+                    assert_eq!(drawn.stats.coverage, g.flagged, "{name}: the flags counted");
                 }
             }
             if !name.starts_with("collapsed") {
@@ -221,7 +225,7 @@ fn a_lit_face_s_colour_lies_within_one_level_of_the_core_s() {
     // (the fast resolve); the others are the resolve's, whose ordering step is the core's own only
     // in part, and flagged where the 32-bit reading could not decide.
     let fast = core.resolves.iter().filter(|r| **r == 1).count();
-    let g = gap(&core, &drawn, w, UNDECIDED);
+    let g = gap(&core, &drawn, w, UNDECIDED | COVERAGE);
     println!(
         "soft sphere: {fast} pixels of one face in front; widest {} past-one {} resolves-differ {} flagged {}",
         g.widest, g.past_one, g.resolve, g.flagged
@@ -268,7 +272,7 @@ fn point_blocks_lie_within_one_level_of_the_core_and_coincident_points_draw_as_t
         core.data.blocks.len()
     );
     let drawn = drawer(W, H).draw_data(&core.data).unwrap();
-    let g = gap(&core, &drawn, W, UNDECIDED);
+    let g = gap(&core, &drawn, W, UNDECIDED | COVERAGE);
     println!(
         "points: widest {} past-one {} resolves-differ {} undecided {}",
         g.widest, g.past_one, g.resolve, g.flagged
@@ -279,7 +283,10 @@ fn point_blocks_lie_within_one_level_of_the_core_and_coincident_points_draw_as_t
 
 /// A long sliver whose two long edges lean apart (its pixels covered on one side of each cell
 /// row more than the other), and a horizontal stroke thinner than the rows of order points,
-/// between two of them: coverage at every pixel it crosses and no order point inside.
+/// between two of them: coverage at every pixel it crosses and no order point inside. Strips 1e-6,
+/// 1e-9 and 3e-10 of a pixel high across the frame, a quarter of the way into a pixel row: no edge
+/// reaches into the pixels along them, their sides end inside the row, and their areas lie above,
+/// at and below the core's snap (1e-9) to empty.
 fn cell_outlines() -> Vec<(&'static str, Shape, Record)> {
     let mut out = outlines();
     let (s, r) = record(
@@ -293,6 +300,17 @@ fn cell_outlines() -> Vec<(&'static str, Shape, Record)> {
     let y = 4.0 - 60.125 * 8.0 / f64::from(H);
     let (s, r) = record(1, lines(&[[-3.0, y, 0.0], [3.0, y, 0.0]]), Some(0.178));
     out.push(("between-order-points", s, r));
+    let unit = 8.0 / f64::from(H);
+    for (name, high) in [("strip-1e-6", 1e-6), ("strip-1e-9", 1e-9), ("strip-3e-10", 3e-10)] {
+        let top = 4.0 - 40.25 * unit;
+        let bottom = top - high * unit;
+        let (s, r) = record(
+            1,
+            ring(&[[-5.0, top, 0.0], [5.0, top, 0.0], [5.0, bottom, 0.0], [-5.0, bottom, 0.0]]),
+            None,
+        );
+        out.push((name, s, r));
+    }
     out
 }
 
@@ -306,14 +324,14 @@ fn on_an_edge(edges: &[Edge], x: u32, y: u32, s: usize, near: f64) -> bool {
 }
 
 #[test]
-fn a_path_s_traced_cells_area_and_mask_lie_within_one_level_of_the_core_s_diagnostics() {
+fn a_path_s_traced_cells_and_area_are_the_core_s_and_its_flags_mean_what_they_say() {
     for (name, shape, record) in cell_outlines() {
         let stream = stream_of(flat_view(W, H, CLEAR), shape, record);
         let core = core_frame(&stream, W, H).unwrap_or_else(|| panic!("{name}: refused"));
         let trace = stream
             .resolve_trace(0, 0, W, H, false)
             .unwrap_or_else(|e| panic!("{name}: the core's trace: {e:?}"));
-        let (_, lists) = drawer(W, H)
+        let (drawn, lists) = drawer(W, H)
             .draw_traced(&core.data, [0, 0, W, H])
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let edges: Vec<Edge> = core
@@ -329,8 +347,7 @@ fn a_path_s_traced_cells_area_and_mask_lie_within_one_level_of_the_core_s_diagno
             })
             .collect();
         let every: Vec<u32> = (0..edges.len() as u32).collect();
-        let (mut both, mut core_only, mut gpu_only, mut no_point) = (0, 0, 0, 0);
-        let (mut widest_cell, mut widest_area, mut masks_off_edge) = (0u8, 0u8, 0);
+        let (mut both, mut unsure, mut no_point, mut masks_off_edge) = (0, 0, 0, 0);
         let pixels: std::collections::BTreeSet<(u32, u32)> =
             trace.keys().chain(lists.keys()).copied().collect();
         for (x, y) in pixels {
@@ -338,25 +355,28 @@ fn a_path_s_traced_cells_area_and_mask_lie_within_one_level_of_the_core_s_diagno
                 .get(&(x, y))
                 .and_then(|p| Some((p.entries.first()?, p.reads.as_ref()?.coverage8[0])));
             let g = lists.get(&(x, y)).and_then(|l| l.first());
+            let flagged = drawn.flags[(y * W + x) as usize] & COVERAGE != 0;
+            if let Some(g) = g {
+                assert_eq!(g.unsure, flagged, "{name} ({x}, {y}): the record's flag and the pixel's");
+                if g.unsure {
+                    unsure += 1;
+                    assert!(
+                        unsure_is_meant(g, &edges, x, y),
+                        "{name} ({x}, {y}): flagged at area {:?}, far from every threshold",
+                        g.area
+                    );
+                    continue;
+                }
+            }
             match (c, g) {
                 (Some((entry, area8)), Some(g)) => {
                     both += 1;
                     let cells = g.cells.expect("the exact arm's cells");
-                    for s in 0..SAMPLES {
-                        let gap = cells[s].abs_diff(entry.coverage[s]);
-                        widest_cell = widest_cell.max(gap);
-                        assert!(
-                            gap <= 1,
-                            "{name} ({x}, {y}) cell {s}: drawer {:?}, core {:?}",
-                            cells,
-                            entry.coverage
-                        );
-                    }
-                    let a8 = area_coverage(g.area.expect("the exact arm's area"));
-                    widest_area = widest_area.max(a8.abs_diff(area8));
-                    assert!(
-                        a8.abs_diff(area8) <= 1,
-                        "{name} ({x}, {y}): area drawer {a8}, core {area8}"
+                    assert_eq!(cells, entry.coverage, "{name} ({x}, {y}): the cells");
+                    assert_eq!(
+                        area_coverage(g.area.expect("the exact arm's area")),
+                        area8,
+                        "{name} ({x}, {y}): the area's coverage"
                     );
                     let mask = scanline::mask(&edges, &every, x, y);
                     if mask == 0 && area8 > 0 {
@@ -373,34 +393,25 @@ fn a_path_s_traced_cells_area_and_mask_lie_within_one_level_of_the_core_s_diagno
                         }
                     }
                 }
-                // A pixel only one side holds: its coverage at most one level on the other.
-                (Some((entry, area8)), None) => {
-                    core_only += 1;
-                    assert!(
-                        area8 <= 1 && entry.coverage.iter().all(|&b| b <= 1),
-                        "{name} ({x}, {y}): the core covers it ({area8}, {:?}), the drawer not",
-                        entry.coverage
-                    );
-                }
-                (None, Some(g)) => {
-                    gpu_only += 1;
-                    let a8 = area_coverage(g.area.unwrap_or(0.0));
-                    assert!(
-                        a8 <= 1 && g.cells.is_some_and(|c| c.iter().all(|&b| b <= 1)),
-                        "{name} ({x}, {y}): the drawer covers it ({a8}, {:?}), the core not",
-                        g.cells
-                    );
-                }
+                (Some((entry, area8)), None) => panic!(
+                    "{name} ({x}, {y}): the core lists it ({area8}, {:?}), the drawer not",
+                    entry.coverage
+                ),
+                (None, Some(g)) => panic!(
+                    "{name} ({x}, {y}): the drawer lists it unflagged ({:?}, {:?}), the core not",
+                    g.area, g.cells
+                ),
                 (None, None) => {}
             }
         }
         println!(
-            "{name}: {both} pixels both, {core_only} core only, {gpu_only} drawer only; widest cell \
-             {widest_cell}, widest area {widest_area}; {no_point} covered with no order point; \
+            "{name}: {both} pixels both, {unsure} flagged; {no_point} covered with no order point; \
              {masks_off_edge} mask bits apart on an edge"
         );
+        assert_eq!(drawn.stats.coverage, unsure as u64, "{name}: the flags counted");
+        assert_eq!(drawn.stats.undecided, 0, "{name}: an order undecided");
         // The collapsed stroke covers nothing on either side (the existing test's own case).
-        if name != "collapsed" {
+        if name != "collapsed" && name != "strip-3e-10" {
             assert!(both > 20, "{name}: {both} pixels");
         }
         if name == "between-order-points" {
@@ -408,6 +419,9 @@ fn a_path_s_traced_cells_area_and_mask_lie_within_one_level_of_the_core_s_diagno
                 no_point > 50,
                 "{name}: {no_point} pixels with no order point"
             );
+        }
+        if name == "strip-1e-6" {
+            assert!(both > 150 && unsure == 0, "{name}: {both} pixels listed, {unsure} flagged");
         }
     }
 }

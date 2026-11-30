@@ -8,7 +8,7 @@ mod drawer_support;
 use arachne_core::stream::Stream;
 use arachne_core::xf::*;
 use arachne_gpu::DrawError;
-use arachne_gpu::drawer::{Arm, Drawn, LOOP_BOUND, Tuning, UNDECIDED};
+use arachne_gpu::drawer::{Arm, COVERAGE, Drawn, LOOP_BOUND, Tuning, UNDECIDED};
 use drawer_support::core_common::flat_view;
 use drawer_support::core_common::streams::every_state;
 use drawer_support::{core_frame, drawer, gap};
@@ -130,7 +130,7 @@ fn overdraw_in_one_tile_splits_it_to_pixels_and_a_pixel_past_the_pool_or_the_loo
     let core = core_frame(&stream, 160, 90).unwrap();
     let mut d = drawer(160, 90);
     let whole = d.draw_data(&core.data).unwrap();
-    let g = gap(&core, &whole, 160, UNDECIDED);
+    let g = gap(&core, &whole, 160, UNDECIDED | COVERAGE);
     assert_eq!(g.past_one, 0, "{g:?}");
     assert_eq!(whole.stats.deepest, depth);
     assert_eq!(whole.stats.split_tiles, 0);
@@ -176,7 +176,7 @@ fn overdraw_in_one_tile_splits_it_to_pixels_and_a_pixel_past_the_pool_or_the_loo
     let at = core_frame(&stacked(LOOP_BOUND), 160, 90).unwrap();
     let drawn = drawer(160, 90).draw_data(&at.data).unwrap();
     assert_eq!(drawn.stats.deepest, LOOP_BOUND);
-    let g = gap(&at, &drawn, 160, UNDECIDED);
+    let g = gap(&at, &drawn, 160, UNDECIDED | COVERAGE);
     assert_eq!(g.past_one, 0, "{g:?}");
     let past = stacked(LOOP_BOUND + 1).prepared(160, 90).unwrap().export();
     let why = refusal(drawer(160, 90).draw_data(&past));

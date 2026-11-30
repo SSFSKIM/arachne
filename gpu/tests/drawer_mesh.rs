@@ -8,7 +8,7 @@ mod drawer_support;
 
 use std::collections::BTreeMap;
 
-use arachne_gpu::drawer::{Arm, UNDECIDED};
+use arachne_gpu::drawer::{Arm, COVERAGE, UNDECIDED};
 use drawer_support::core_common::streams::every_state;
 use drawer_support::{core_frame, drawer, gap};
 
@@ -35,7 +35,7 @@ fn every_mesh_only_state_lies_within_one_level_of_the_core_with_its_masks_exact(
             let (drawn, lists) = d
                 .draw_traced(data, [0, 0, w, h])
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
-            let g = gap(&core, &drawn, w, UNDECIDED);
+            let g = gap(&core, &drawn, w, UNDECIDED | COVERAGE);
             println!(
                 "{name} {arm:?}: widest {} past-one {} resolves-differ {} undecided {} deepest {} batches {}",
                 g.widest,

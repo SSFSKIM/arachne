@@ -1,8 +1,9 @@
-// A path layer's coverage of one pixel, from the layer's own outline (its edges, as the core's
-// `scanline` reads them): the exact nonzero area inside each of the 16 cells of the pixel's 4 x 4
-// grid and in the pixel (`scanline::cover`, `scanline::cell_areas`), and the winding at each order
-// point (`scanline::mask`). Arithmetic is 32-bit floating point in the pixel's own coordinates, so
-// an area lands near the core's, not on it.
+// A path layer's coverage of one pixel in 32-bit floating point, from the layer's own outline (its
+// edges, as the core's `scanline` reads them): the nonzero area inside each of the 16 cells of the
+// pixel's 4 x 4 grid and in the pixel (`scanline::cover`, `scanline::cell_areas`), and the winding
+// at each order point (`scanline::mask`), near the core's, not on it. The exact arm reads a pixel
+// in 32 bits only to know that no edge can reach into it (`classify`), and where the 64-bit port
+// (`cells.wgsl`) meets one of its bounds; the approximate arm reads the winding only.
 //
 // The pixel's row is cut into bands at every quarter row (the cells' rows), at every end of an
 // edge inside it, and at every crossing of two edges that reach into the pixel's column. Within a
@@ -40,9 +41,6 @@ struct Covered {
     // The bands' budget ran out before the row was covered: the budget; 0 otherwise. No area is
     // returned then.
     bands: u32,
-    // Whole or empty (`area` 1 or 0) by a snap, though an edge reaches into the pixel: the core's
-    // 64-bit area, snapped within 1e-9 rather than SNAP32, may be neither there.
-    near: bool,
 }
 
 // An edge row: x0, y0, x1, y1 in the layer's coordinates (its box's corner at 0), dir.
@@ -114,7 +112,74 @@ fn band_of(h: u32, y: u32) -> vec2<u32> {
 }
 
 fn candidate(h: u32, list: u32) -> u32 {
-    return chunk[h + 9u] + 5u * chunk[list];
+    return chunk[h + 9u] + EDGE_WORDS * chunk[list];
+}
+
+// What a pixel's 32-bit reading of its layer's edges settles. `certain`: no edge can reach into
+// the pixel, nor end inside its row, for any rounding of the edge's 32-bit coordinates (each
+// edge's margin bounds the rounding of its coordinates, twice, and of its x in the row); the
+// pixel's area is then whole where `winding`, the edges certainly left of it across the row, is
+// not 0, and empty where it is. `rows`: the edges the core's tile row may read (its `cover`'s
+// active edges, up to `reach`, its `hi` past the pixel's corner), counted where they may; `pairs`:
+// the pairs of them whose x ranges across the row overlap within their margins (those whose order
+// may differ between the top and the bottom of one of the row's intervals: what may cut a band).
+struct Class {
+    certain: bool,
+    winding: i32,
+    rows: u32,
+    pairs: u32,
+}
+
+// The most row edges whose ranges are kept to count `pairs`; past it every pair counts.
+const RANGES: u32 = 32u;
+var<private> range_lo: array<f32, RANGES>;
+var<private> range_hi: array<f32, RANGES>;
+
+fn classify(h: u32, band: vec2<u32>, origin: vec2<f32>, reach: f32) -> Class {
+    var out = Class(true, 0, 0u, 0u);
+    for (var i = 0u; i < band.y; i++) {
+        let at = candidate(h, band.x + i);
+        let e = edge_at(at, origin);
+        let layer = max(max(abs(f32_at(at)), abs(f32_at(at + 1u))), max(abs(f32_at(at + 2u)), abs(f32_at(at + 3u))));
+        let here = max(max(abs(e.x0), abs(e.y0)), max(abs(e.x1), abs(e.y1)));
+        let slope = abs(e.x1 - e.x0) / max(e.y1 - e.y0, 1e-30);
+        let m = 0x1p-20f * ((layer + here) * (1.0 + slope) + abs(e.x0) + abs(e.x1) + 1.0);
+        if (e.y1 > -m && e.y0 < 1.0 + m && min(e.x0, e.x1) < reach + m) {
+            if (out.rows < RANGES) {
+                let xa = x_at(e, max(e.y0, 0.0));
+                let xb = x_at(e, min(e.y1, 1.0));
+                range_lo[out.rows] = min(xa, xb) - m;
+                range_hi[out.rows] = max(xa, xb) + m;
+            }
+            out.rows += 1u;
+        }
+        if (e.y1 < -m || e.y0 > 1.0 + m || min(e.x0, e.x1) > 1.0 + m) {
+            continue;
+        }
+        if (!(e.y0 < -m && e.y1 > 1.0 + m)) {
+            out.certain = false;
+            continue;
+        }
+        let xa = x_at(e, 0.0);
+        let xb = x_at(e, 1.0);
+        if (max(xa, xb) < -m) {
+            out.winding += e.dir;
+        } else if (!(min(xa, xb) > 1.0 + m)) {
+            out.certain = false;
+        }
+    }
+    if (out.rows > RANGES) {
+        out.pairs = out.rows * (out.rows - 1u) / 2u;
+        return out;
+    }
+    for (var i = 0u; i < out.rows; i++) {
+        for (var j = 0u; j < i; j++) {
+            if (!(range_hi[i] < range_lo[j] || range_hi[j] < range_lo[i])) {
+                out.pairs += 1u;
+            }
+        }
+    }
+    return out;
 }
 
 // Whether an edge reaches the pixel's row and does not lie wholly right of its column.
@@ -288,16 +353,10 @@ fn cover(h: u32, y: u32, origin: vec2<f32>) -> Covered {
         return out;
     }
     var sum = 0.0;
-    // Whether a snap moved a cell or the area: what the core, snapping within 1e-9, may not do.
-    var moved = false;
     for (var s = 0u; s < 16u; s++) {
-        let raw = out.cells[s] * 16.0;
-        out.cells[s] = snapped(raw);
-        moved = moved || out.cells[s] != raw;
+        out.cells[s] = snapped(out.cells[s] * 16.0);
         sum += out.cells[s];
     }
     out.area = snapped(sum / 16.0);
-    moved = moved || out.area != sum / 16.0;
-    out.near = n > 0u && moved && (out.area >= 1.0 || out.area <= 0.0);
     return out;
 }

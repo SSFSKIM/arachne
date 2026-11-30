@@ -27,7 +27,9 @@ pub(crate) const JOINT_WORDS: usize = 8;
 pub(crate) const CUBIC_WORDS: usize = 28;
 /// Per registry record: its own plane's unrounded normal, its tolerance along it, its points.
 pub(crate) const REG_WORDS: usize = 10;
-const EDGE_WORDS: usize = 5;
+/// Per edge of a layer's outline in its chunk: its ends in 32 bits from its box's corner, its
+/// winding, and its ends as the core's 64-bit floats (`cells.wgsl`'s `EDGE_WORDS`).
+pub(crate) const EDGE_WORDS: usize = 13;
 const LIT_WORDS: usize = 30;
 /// Per composite run of a gradient's layer: its start, the parameter there (64 bits), its step
 /// ([`step_words`]).
@@ -178,6 +180,10 @@ fn layer(data: &PreparedData, l: &LayerRow, out: &mut Vec<u32>, h: usize) {
             f(e.y1 - oy),
             e.dir as u32,
         ]);
+        for v in [e.x0, e.y0, e.x1, e.y1] {
+            let bits = v.to_bits();
+            out.extend([bits as u32, (bits >> 32) as u32]);
+        }
     }
     head[6] = l.band0;
     head[7] = l.bands[1] - l.bands[0];

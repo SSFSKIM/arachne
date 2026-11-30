@@ -3,8 +3,10 @@
 //!
 //! **What it draws.** Every item of the prepared frame as a box of whole pixels: a mesh triangle
 //! with its exact integer mask at the 16 order points (`mesh.wgsl`), one quad per tile row of a
-//! path layer's box with its exact coverage of each pixel and of each of the pixel's 16 cells
-//! (`coverage.wgsl`; [`Arm::Approximate`] keeps only the mask), a point's block. Each fragment is
+//! path layer's box with the core's coverage of each of the pixel's 16 cells, computed as the core
+//! computes it in soft binary64, and what the core decides on its area (`cells.wgsl`, where no
+//! edge can reach into the pixel `coverage.wgsl`; [`Arm::Approximate`] keeps only the mask), a
+//! point's block. Each fragment is
 //! published into its pixel's list (`lists.wgsl`), and a full-frame pass resolves each pixel's
 //! list as the core's `resolve_pixel_traced` does, compositing with Cairo's 8-bit "over"
 //! (`resolve.wgsl`). The resolve's **ordering step** (each fragment's depth at the order points,
@@ -45,10 +47,13 @@ use tiles::{Grid, Membership, Region};
 use upload::{Chunk, Kind, Tables};
 
 const LISTS: &str = concat!(
+    include_str!("f64.wgsl"),
     include_str!("wide.wgsl"),
     include_str!("paint.wgsl"),
     include_str!("mesh.wgsl"),
     include_str!("coverage.wgsl"),
+    include_str!("cells.wgsl"),
+    include_str!("byte.wgsl"),
     include_str!("lists.wgsl"),
 );
 const RESOLVE: &str = concat!(
@@ -56,6 +61,7 @@ const RESOLVE: &str = concat!(
     include_str!("table.wgsl"),
     include_str!("curve.wgsl"),
     include_str!("outline.wgsl"),
+    include_str!("byte.wgsl"),
     include_str!("resolve.wgsl"),
 );
 
@@ -90,14 +96,18 @@ pub const MOST_TRACED: u32 = 64;
 /// The most edges of one path layer reaching into one pixel that the exact arm sorts
 /// (`coverage.wgsl`'s `MOST_EDGES`).
 pub const MOST_EDGES: u32 = 128;
-/// A pixel the resolve could not decide as the core's would. The ordering step evaluates every
-/// decision in the core's own arithmetic, so it sets none for the order. The exact arm's list pass
-/// reads a layer's area in 32 bits, snapped within 1e-5 of 0 and 1 (the core's 64-bit area within
-/// 1e-9). Where it takes a layer as covering the pixel whole, or not at all, while an edge reaches
-/// into the pixel, and a snap moved it there, the core's area may be neither: the pixel is resolved
-/// both ways and flagged where the two differ in resolve or colour, or where such an empty layer
-/// covers an order point (a leaf the core would list); the colour stays the drawer's.
+/// A pixel whose order the resolve could not decide as the core's would. The ordering step
+/// evaluates every decision in the core's own arithmetic, so no pixel carries it; it is kept apart
+/// from [`COVERAGE`] for the counts that read both ([`DrawStats::undecided`]).
 pub const UNDECIDED: u8 = 1;
+/// A pixel holding a fragment whose coverage the exact arm could not decide as the core's: a path
+/// layer's cells are the core's own (`scanline::cell_areas` in soft binary64), but its area is the
+/// core's sum along its tile row, read as the cells' mean within a margin (at least 2^-29, with the
+/// two sums' rounding bound); where the margin holds two readings of a decision the core takes on
+/// the area (listed or not, whole or not, its 8-bit coverage), or the pixel is past the port's
+/// bounds (24 edges, 32 crossings in an interval, 96 entries in a row) and read in 32 bits, the
+/// pixel is flagged. Its colour is the drawer's.
+pub const COVERAGE: u8 = 2;
 
 const PARAM_BYTES: u64 = 64;
 const MODE_COUNT_TILES: u32 = 0;
@@ -390,8 +400,9 @@ pub struct DrawStats {
     pub split_tiles: u32,
     /// The most fragments one pixel held.
     pub deepest: u32,
-    /// Pixels flagged [`UNDECIDED`].
+    /// Pixels flagged [`UNDECIDED`], and [`COVERAGE`].
     pub undecided: u64,
+    pub coverage: u64,
     pub pool_records: u64,
     pub record_bytes: u32,
     /// Storage buffers the producers' rows took.
@@ -405,7 +416,7 @@ pub struct DrawStats {
 }
 
 /// A drawn frame: CE's pixel bytes (premultiplied RGBA, rows top first), each pixel's resolve as
-/// the core codes it (`composite::Resolve`), each pixel's flags ([`UNDECIDED`]).
+/// the core codes it (`composite::Resolve`), each pixel's flags ([`UNDECIDED`], [`COVERAGE`]).
 #[derive(Clone, Debug)]
 pub struct Drawn {
     pub rgba: Vec<u8>,
@@ -479,9 +490,11 @@ pub struct Listed {
     pub sub: u32,
     pub colour: [u8; 4],
     pub mask: u16,
-    /// A path layer's exact area and its cells' 8-bit areas, in order-point order (the exact arm).
+    /// A path layer's area and its cells' 8-bit areas, in order-point order (the exact arm), and
+    /// whether they may not be the core's (the pixel is flagged [`COVERAGE`]).
     pub area: Option<f32>,
     pub cells: Option<[u8; 16]>,
+    pub unsure: bool,
 }
 
 /// Whether a batch's attempts on the pool's 32-bit allocation counter stay below 2^32 under the
@@ -1483,6 +1496,7 @@ impl Drawer {
             self.refusal(&read[1], data)?;
             stats.deepest = stats.deepest.max(read[1][8]);
             stats.undecided = u64::from(read[1][6]);
+            stats.coverage = u64::from(read[1][7]);
             if let Some(out) = &leaves_out {
                 let count = u64::from(read[1][9]);
                 let words = &self.read(self.encoder(), &[(out, 0, count * u64::from(LEAF_WORDS) * 4)])?[0];
@@ -1708,11 +1722,6 @@ impl Drawer {
                         _ => (data.blocks[row as usize].order, r[2]),
                     };
                     let area = r[4] & 0x10000 != 0;
-                    // A near-empty layer's record is no fragment (`lists.wgsl`'s NEAR_EMPTY).
-                    if r[4] & 0x80000 != 0 {
-                        next = r[0];
-                        continue;
-                    }
                     list.push(Listed {
                         kind,
                         row,
@@ -1728,6 +1737,7 @@ impl Drawer {
                             }
                             c
                         }),
+                        unsure: r[4] & 0x40000 != 0,
                     });
                     next = r[0];
                 }
@@ -1835,6 +1845,7 @@ mod tests {
         assert_eq!(constant(&resolve, "H_END") as usize + 1, upload::HEAD_WORDS);
         let lists = naga::front::wgsl::parse_str(LISTS).expect("the lists parse");
         assert_eq!(constant(&lists, "MOST_EDGES"), MOST_EDGES);
+        assert_eq!(constant(&lists, "EDGE_WORDS") as usize, upload::EDGE_WORDS);
         assert_eq!(constant(&lists, "ERROR_EDGES"), ERROR_EDGES);
         assert_eq!(constant(&lists, "ERROR_BANDS"), ERROR_BANDS);
         assert_eq!(constant(&resolve, "ERROR_BOUND"), ERROR_BOUND);

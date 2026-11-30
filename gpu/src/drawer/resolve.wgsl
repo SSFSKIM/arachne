@@ -111,14 +111,12 @@ const FULL: u32 = 0x20000u;
 const OPAQUE: u32 = 0x40000u;
 const CURVE: u32 = 0x80000u;
 const PASS_TRANSPARENT: u32 = 0x100000u;
-// Whole by the list pass's 32-bit area though an edge reaches into the pixel (the record's
-// `MF_NEAR_FULL`): whether the core's 64-bit area is whole there is not known.
-const NEAR_FULL: u32 = 0x200000u;
-const MF_NEAR_FULL: u32 = 0x40000u;
-// A record listed only to say that a layer's 32-bit area here is empty though an edge reaches
-// into the pixel (the list pass's NEAR_EMPTY): the core's may not be, so the pixel is flagged; the
-// resolve draws nothing of it.
-const MF_NEAR_EMPTY: u32 = 0x80000u;
+// A record whose coverage may not be the core's (the list pass's `UNSURE`): its pixel is flagged
+// COVERAGE_FLAG.
+const MF_UNSURE: u32 = 0x40000u;
+// A pixel's flag (`drawer::COVERAGE`, << 8): a fragment whose coverage it could not decide as the
+// core's. Every order it decides in the core's own arithmetic: none carries `drawer::UNDECIDED`.
+const COVERAGE_FLAG: u32 = 0x200u;
 const KIND_TRI: u32 = 0u;
 const KIND_LAYER: u32 = 1u;
 const KIND_BLOCK: u32 = 2u;
@@ -148,7 +146,6 @@ var<private> n: u32;
 var<private> pxu: u32;
 var<private> pyu: u32;
 var<private> flat: bool;
-var<private> undecided: bool;
 // Seven lanes of N bytes: the pixel's order (`ORD`, `no` long); the fragments the sub-samples are
 // ranked among, once ranked (`RSET`, `nr` long); a rank's output, what is left to rank, and its
 // input; each unit's first and end place in the order (`nu` units). The leaves reuse them once
@@ -261,8 +258,7 @@ fn coverage8(i: u32) -> u32 {
     if (!is_area(i)) {
         return (countOneBits(F[i].cov & 0xffffu) * 255u + 8u) / 16u;
     }
-    let area = bitcast<f32>(pool[F[i].rec * STRIDE + 7u]);
-    return u32(clamp(area, 0.0, 1.0) * 255.0 + 0.5);
+    return coverage_byte(pool[F[i].rec * STRIDE + 7u]);
 }
 
 fn mask_of(i: u32) -> u32 {
@@ -1698,8 +1694,7 @@ fn load(i: u32, rec: u32) {
     f.colour = pool[at + 3u];
     let mf = pool[at + 4u];
     f.flags = (kind << 24u) | (mf & (AREA | FULL)) | select(0u, OPAQUE, (f.colour >> 24u) == 255u)
-        | select(0u, CURVE, (tflags & T_CURVE) != 0u) | select(PASS_TRANSPARENT, 0u, (tflags & T_OPAQUE) != 0u)
-        | select(0u, NEAR_FULL, (mf & MF_NEAR_FULL) != 0u);
+        | select(0u, CURVE, (tflags & T_CURVE) != 0u) | select(PASS_TRANSPARENT, 0u, (tflags & T_OPAQUE) != 0u);
     if ((mf & AREA) != 0u) {
         if ((mf & FULL) != 0u) {
             f.cov = 0xffffu;
@@ -1789,104 +1784,58 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
         report(ERROR_BOUND, p, count);
         discard;
     }
-    // Where the list pass rounded a layer's area to whole or to empty (NEAR_FULL, NEAR_EMPTY), the
-    // core's 64-bit area may be neither. The pixel is then resolved twice: first as the core would
-    // if every such layer were not whole and every such empty layer were held (with no coverage),
-    // then as the drawer reads them; it is flagged where the two differ, or where an empty layer
-    // covers an order point (a leaf the core would list). The drawer's own reading is resolved
-    // last, so what the leaves and the trace read is its.
-    var near = false;
-    var near_flag = false;
-    var next = pix[2u * p];
-    for (var i = 0u; i < count && next != 0u; i++) {
-        let mf = pool[(next - 1u) * STRIDE + 4u];
-        near = near || (mf & (MF_NEAR_FULL | MF_NEAR_EMPTY)) != 0u;
-        near_flag = near_flag || ((mf & MF_NEAR_EMPTY) != 0u && (mf & 0xffffu) != 0u);
-        next = pool[(next - 1u) * STRIDE];
-    }
     pxu = x;
     pyu = y;
     let tracing = P.mode == MODE_TRACE && x >= P.wx0 && x < P.wx1 && y >= P.wy0 && y < P.wy1;
     let bg = unpack(table[th(H_BACKGROUND) + p]);
-    var r = Resolved(0u, bg);
-    var other = Resolved(0u, bg);
-    for (var reading = select(1u, 0u, near); reading < 2u; reading++) {
-        // reading 0: the core's other reading of the rounded layers; 1: the drawer's.
-        // The list, in the core's input sequence.
-        next = pix[2u * p];
-        n = 0u;
-        for (var i = 0u; i < count && next != 0u; i++) {
-            let rec = next - 1u;
-            next = pool[rec * STRIDE];
-            if (reading == 1u && (pool[rec * STRIDE + 4u] & MF_NEAR_EMPTY) != 0u) {
+    // The list, in the core's input sequence.
+    var unsure = false;
+    var next = pix[2u * p];
+    n = 0u;
+    for (var i = 0u; i < count && next != 0u; i++) {
+        let rec = next - 1u;
+        next = pool[rec * STRIDE];
+        unsure = unsure || (pool[rec * STRIDE + 4u] & MF_UNSURE) != 0u;
+        load(n, rec);
+        var at = n;
+        let f = F[n];
+        let key = sequence_key(f);
+        while (at > 0u && sequence_key(F[at - 1u]) > key) {
+            F[at] = F[at - 1u];
+            at -= 1u;
+        }
+        F[at] = f;
+        n += 1u;
+    }
+    // The opaque pass keeps the later of two plain fragments one stands for the other of
+    // (`composite::OpaquePass::add`, `plain`, `repeats`), in the place of the first.
+    var kept = 0u;
+    var last = NONE;
+    for (var i = 0u; i < n; i++) {
+        let f = F[i];
+        if (plain(f)) {
+            if (last != NONE && repeats(F[last], f)) {
+                if (f.order > F[last].order || (f.order == F[last].order && f.sub > F[last].sub)) {
+                    F[last] = f;
+                }
                 continue;
             }
-            load(n, rec);
-            if (reading == 0u) {
-                F[n].flags &= ~(select(0u, FULL, (F[n].flags & NEAR_FULL) != 0u));
-            }
-            var at = n;
-            let f = F[n];
-            let key = sequence_key(f);
-            while (at > 0u && sequence_key(F[at - 1u]) > key) {
-                F[at] = F[at - 1u];
-                at -= 1u;
-            }
-            F[at] = f;
-            n += 1u;
+            last = kept;
         }
-        // The opaque pass keeps the later of two plain fragments one stands for the other of
-        // (`composite::OpaquePass::add`, `plain`, `repeats`), in the place of the first.
-        var kept = 0u;
-        var last = NONE;
-        for (var i = 0u; i < n; i++) {
-            let f = F[i];
-            if (plain(f)) {
-                if (last != NONE && repeats(F[last], f)) {
-                    if (f.order > F[last].order || (f.order == F[last].order && f.sub > F[last].sub)) {
-                        F[last] = f;
-                    }
-                    continue;
-                }
-                last = kept;
-            }
-            F[kept] = f;
-            kept += 1u;
-        }
-        n = kept;
-        undecided = false;
-        flat = false;
-        if (n == 0u) {
-            // Nothing the drawer draws: the background.
-            r = Resolved(0u, bg);
-            continue;
-        }
-        if (n > 1u || (tracing && reading == 1u)) {
-            setup();
-            orders(tracing && reading == 1u);
-        }
-        r = resolve(bg);
-        if (reading == 0u) {
-            other = r;
-        }
+        F[kept] = f;
+        kept += 1u;
     }
-    if (near && (other.code != r.code || any(other.colour != r.colour))) {
-        near_flag = true;
+    n = kept;
+    flat = false;
+    if (n > 1u || tracing) {
+        setup();
+        orders(tracing);
     }
-    if (n == 0u) {
-        // Only near-empty layers: nothing drawn, the pixel flagged where the core's other
-        // reading differs.
-        if (near_flag) {
-            pix[2u * P.width * P.height + p] = 0x100u;
-            atomicAdd(&control[6], 1u);
-        }
-        discard;
-    }
-    undecided = undecided || near_flag;
+    let r = resolve(bg);
     var code = r.code;
-    if (undecided) {
-        code |= 0x100u;
-        atomicAdd(&control[6], 1u);
+    if (unsure) {
+        code |= COVERAGE_FLAG;
+        atomicAdd(&control[7], 1u);
     }
     pix[2u * P.width * P.height + p] = code;
     if (P.mode == MODE_LEAVES) {
