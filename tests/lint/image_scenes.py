@@ -1,0 +1,526 @@
+"""Scenes for the image section of the lint: a framed image, held to the
+layout checks as an opaque panel with its caption and credit as texts, and
+its credit held on screen; and a retrieved image shown outside a frame.
+
+``Framed`` is the test's own framed image: a group that declares itself one
+by the attribute contract the lint reads (``framed_image``, ``image``,
+``caption``, ``credit``, ``plate``, ``sidecar``, ``margin``,
+``built_image_height``, and ``image.path``), laid out as a framed image is:
+the caption one margin under the image, the credit half a margin under the
+caption (or the image), a plate one margin round them all. Each scene sweeps
+at its end (:func:`~arachne.lint.bridge.sweep`); the hold scenes arm the
+temporal rules first (:func:`~arachne.lint.bridge.arm`).
+"""
+
+from __future__ import annotations
+
+import os
+
+import numpy as np
+
+from arachne import (
+    DOWN,
+    LEFT,
+    ORIGIN,
+    RIGHT,
+    UP,
+    FadeIn,
+    FadeOut,
+    Group,
+    ImageMobject,
+    MovingCameraScene,
+    RoundedRectangle,
+    Scene,
+    Square,
+    Text,
+    ThreeDScene,
+)
+from arachne.lint.bridge import arm, sweep
+
+CREDIT = "A. Painter / Example Archive"
+
+
+def photo(width: int = 1200, height: int = 800) -> np.ndarray:
+    """A two-tone picture of ``width`` by ``height`` pixels."""
+    pixels = np.full((height, width, 3), 90, dtype=np.uint8)
+    pixels[:, : width // 2, 2] = 200
+    return pixels
+
+
+def _line(words, size, colour, above, gap, left):
+    """One line of light text, ``size`` points tall, ``gap`` under ``above``
+    and flush with ``left``'s left edge.
+    """
+    line = Text(words, font_size=size).set_color(colour)
+    line.next_to(above, DOWN, buff=gap)
+    return line.align_to(left, LEFT)
+
+
+class Framed(Group):
+    """A framed image: plate, image, caption and credit, built at the origin."""
+
+    def __init__(
+        self,
+        pixels=None,
+        *,
+        caption=None,
+        credit=CREDIT,
+        plate=True,
+        margin=0.15,
+        height=None,
+        crop=None,
+        path="photo.png",
+    ):
+        pixels = photo() if pixels is None else pixels
+        if crop is not None:
+            h, w = pixels.shape[:2]
+            left, top, right, bottom = crop
+            pixels = pixels[
+                round(top * h) : round(bottom * h), round(left * w) : round(right * w)
+            ]
+        image = ImageMobject(np.ascontiguousarray(pixels))
+        image.path = path
+        image.height = 4.0 if height is None else height
+        self.margin = margin
+        self.built_image_height = float(image.height)
+        self.sidecar = {
+            "source_url": "https://example.org/picture",
+            "author": "A. Painter",
+            "license": "PD",
+            "credit_line": credit,
+            "retrieved_at": "2026-11-03T10:00:00Z",
+            "pixel_size": [int(pixels.shape[1]), int(pixels.shape[0])],
+        }
+        image.sidecar = self.sidecar
+        self.framed_image = True
+        self.image = image
+        above = image
+        self.caption = None
+        if caption:
+            self.caption = _line(caption, 24, "#E8E8E8", image, margin, image)
+            above = self.caption
+        self.credit = _line(credit, 16, "#A0A4AA", above, margin / 2, image)
+        content = Group(image, *([self.caption] if self.caption else []), self.credit)
+        self.plate = None
+        if plate:
+            self.plate = RoundedRectangle(
+                corner_radius=0.12,
+                width=content.width + 2 * margin,
+                height=content.height + 2 * margin,
+                fill_color="#16181D",
+                fill_opacity=1.0,
+                stroke_width=0,
+            ).move_to(content)
+        members = [m for m in (self.plate, image, self.caption, self.credit) if m]
+        super().__init__(*members)
+        self.move_to(ORIGIN)
+
+
+# -- the parts a framed image opens into ----------------------------------------
+
+
+class FramedWithCaption(Scene):
+    def construct(self):
+        f = Framed(caption="A portrait, about 1840")  # @framed
+        self.add(f)
+        self.wait(0.25)
+        sweep(text_gap=0.3)
+
+
+class FramedWithoutPlate(Scene):
+    def construct(self):
+        f = Framed(plate=False)  # @unplated
+        self.add(f)
+        self.wait(0.25)
+        sweep()
+
+
+class FramedInAGroup(Scene):
+    def construct(self):
+        f = Framed(height=3.0)
+        self.add(Group(f, Text("beside", font_size=30).to_edge(LEFT)))
+        self.wait(0.25)
+        sweep()
+
+
+# -- the closing sweep: layout ----------------------------------------------------
+
+
+class FramedAtTheTopEdge(Scene):
+    exempted = False
+
+    def construct(self):
+        f = Framed(height=3.0).shift(UP * 2.6)
+        self.add(f)
+        self.wait(0.25)
+        sweep(exempt=[f] if self.exempted else [])
+
+
+class FramedAtTheTopEdgeExempted(FramedAtTheTopEdge):
+    exempted = True
+
+
+class FramedOverText(Scene):
+    def construct(self):
+        label = Text("underneath", font_size=36)
+        f = Framed(height=3.0)
+        self.add(label, f)
+        self.wait(0.25)
+        sweep()
+
+
+class LabelOverTheImage(Scene):
+    def construct(self):
+        f = Framed(height=3.0)
+        label = Text("the engine", font_size=30).move_to(f.image)
+        self.add(f, label)
+        self.wait(0.25)
+        sweep()
+
+
+class LabelOverTheImageUnderTheCredit(Scene):
+    """A label over the image by z_index, the credit higher still."""
+
+    under = False
+
+    def construct(self):
+        f = Framed(height=3.0)
+        f.credit.set_z_index(2)
+        label = Text("the engine", font_size=30).move_to(f.image)
+        label.set_z_index(-1 if self.under else 1)
+        self.add(f, label)
+        self.wait(0.25)
+        sweep()
+
+
+class LabelUnderTheImage(LabelOverTheImageUnderTheCredit):
+    under = True
+
+
+class TextOnTheCredit(Scene):
+    def construct(self):
+        f = Framed(height=3.0)
+        label = Text("on the credit", font_size=24).move_to(f.credit)
+        self.add(f, label)
+        self.wait(0.25)
+        sweep()
+
+
+class FramedTouchingASquare(Scene):
+    def construct(self):
+        f = Framed(height=3.0)
+        square = Square(side_length=1.0, fill_opacity=1.0)
+        square.move_to(f.plate.get_corner(UP + RIGHT))
+        self.add(f, square)
+        self.wait(0.25)
+        sweep()
+
+
+class FramedClearOfASquare(Scene):
+    def construct(self):
+        f = Framed(height=3.0).shift(LEFT * 2.5)
+        square = Square(side_length=1.0, fill_opacity=1.0).shift(RIGHT * 5)
+        self.add(f, square)
+        self.wait(0.25)
+        sweep()
+
+
+# -- the closing sweep: image.credit and image.upscaled ----------------------------
+
+
+class CreditTooSmall(Scene):
+    exempted = False
+
+    def construct(self):
+        f = Framed().scale(0.5)
+        self.add(f)
+        self.wait(0.25)
+        sweep(exempt=[f] if self.exempted else [])
+
+
+class CreditTooSmallExempted(CreditTooSmall):
+    exempted = True
+
+
+class CreditAtTheHouseSize(Scene):
+    def construct(self):
+        self.add(Framed(height=2.0))
+        self.wait(0.25)
+        sweep()
+
+
+class CreditInvisible(Scene):
+    def construct(self):
+        f = Framed()
+        f.credit.set_opacity(0)
+        self.add(f)
+        self.wait(0.25)
+        sweep()
+
+
+class CreditTakenOutOfItsFrame(Scene):
+    def construct(self):
+        f = Framed()
+        f.remove(f.credit)
+        self.add(f)
+        self.wait(0.25)
+        sweep()
+
+
+class CreditRemovedFromTheScene(Scene):
+    def construct(self):
+        f = Framed()
+        self.add(f)
+        self.remove(f.credit)
+        self.wait(0.25)
+        sweep()
+
+
+class CreditMovedDown(Scene):
+    move = DOWN * 1.5
+
+    def construct(self):
+        f = Framed(height=3.0)
+        f.credit.shift(self.move)
+        self.add(f)
+        self.wait(0.25)
+        sweep()
+
+
+class CreditMovedAside(CreditMovedDown):
+    move = RIGHT * 4
+
+
+class CreditMovedUp(CreditMovedDown):
+    move = UP * 1.0
+
+
+class CreditInTheImageBottomBand(Scene):
+    def construct(self):
+        f = Framed(height=3.0)
+        f.credit.shift(UP * (f.image.get_bottom()[1] + 0.25 - f.credit.get_top()[1]))
+        self.add(f)
+        self.wait(0.25)
+        sweep()
+
+
+class BareImageWithASidecar(Scene):
+    def construct(self):
+        image = ImageMobject(photo(300, 200))
+        image.path = "loose.png"
+        image.sidecar = {"credit_line": CREDIT, "pixel_size": [300, 200]}
+        self.add(image)
+        self.wait(0.25)
+        sweep()
+
+
+class BareImageWithASidecarFile(Scene):
+    """An image loaded from a file with its sidecar beside it, in the
+    directory ``IMAGE_SCENES_DIR`` names.
+    """
+
+    def construct(self):
+        image = ImageMobject(os.path.join(os.environ["IMAGE_SCENES_DIR"], "photo.png"))
+        image.height = 3.0
+        self.add(image)
+        self.wait(0.25)
+        sweep()
+
+
+class BareImageWithoutASidecar(Scene):
+    def construct(self):
+        image = ImageMobject(photo(300, 200))
+        image.height = 3.0
+        self.add(image, Text("over it", font_size=30))
+        self.wait(0.25)
+        sweep()
+
+
+class FramedOffScreen(Scene):
+    def construct(self):
+        f = Framed().scale(0.5).shift(RIGHT * 20)
+        self.add(f)
+        self.wait(0.25)
+        sweep(exempt=[f])
+
+
+class Upscaled(Scene):
+    """A 300 by 200 image shown at ``ratio`` times its rows at 1080."""
+
+    ratio = 1.6
+
+    def construct(self):
+        self.add(Framed(photo(300, 200), height=self.ratio * 200 * 8.0 / 1080))
+        self.wait(0.25)
+        sweep()
+
+
+class NotQuiteUpscaled(Upscaled):
+    ratio = 1.4
+
+
+class UpscaledAfterTheCrop(Scene):
+    def construct(self):
+        self.add(Framed(height=6.0, crop=(0.0, 0.0, 0.5, 0.5)))
+        self.wait(0.25)
+        sweep()
+
+
+class LooseIn3D(ThreeDScene):
+    """A framed image the camera projects: no image check asks it."""
+
+    def construct(self):
+        self.add(Framed().scale(0.5).shift(RIGHT * 6))
+        self.wait(0.25)
+        sweep()
+
+
+class FixedIn3D(ThreeDScene):
+    def construct(self):
+        loose = Framed().scale(0.5).shift(RIGHT * 6)
+        fixed = Framed().scale(0.5)  # @fixed
+        self.add(loose)
+        self.add_fixed_in_frame_mobjects(fixed)
+        self.wait(0.25)
+        sweep()
+
+
+# -- the hold watch -----------------------------------------------------------------
+
+
+class HoldCreditShrunk(Scene):
+    def construct(self):
+        arm()
+        f = Framed()
+        self.play(FadeIn(f), run_time=0.5)
+        self.play(f.animate.scale(0.5), run_time=0.5)
+        self.wait(2.0)
+        self.play(f.animate.scale(2.0), run_time=0.5)
+        self.wait(0.5)
+        sweep()
+
+
+class HoldCreditFaded(Scene):
+    def construct(self):
+        arm()
+        f = Framed()
+        self.play(FadeIn(f), run_time=0.5)
+        self.wait(1.0)
+        self.play(FadeOut(f.credit), run_time=0.5)
+        self.wait(2.0)
+        self.remove(*self.mobjects)
+
+
+class HoldCreditMovedAndBack(Scene):
+    def construct(self):
+        arm()
+        f = Framed(height=3.0)
+        self.play(FadeIn(f), run_time=0.5)
+        self.play(f.credit.animate.shift(DOWN * 1.5), run_time=0.5)
+        self.wait(2.0)
+        self.play(f.credit.animate.shift(UP * 1.5), run_time=0.5)
+        self.wait(0.5)
+        sweep()
+
+
+class HoldBareImageShown(Scene):
+    def construct(self):
+        arm()
+        image = ImageMobject(photo(300, 200))
+        image.sidecar = {"credit_line": CREDIT, "pixel_size": [300, 200]}
+        self.add(image)
+        self.wait(2.0)
+        self.remove(image)
+
+
+class HoldUpscaled(Scene):
+    def construct(self):
+        arm()
+        f = Framed(photo(300, 200), height=2.0)
+        self.add(f)
+        self.wait(0.5)
+        self.play(f.animate.scale(1.5), run_time=0.5)
+        self.wait(2.0)
+        self.play(f.animate.scale(1 / 1.5), run_time=0.5)
+        self.wait(0.5)
+
+
+class HoldHalfOffTheFrame(Scene):
+    def construct(self):
+        arm()
+        f = Framed(height=3.0).shift(RIGHT * 5.5)
+        self.add(f)
+        self.wait(2.0)
+        self.play(f.animate.move_to(ORIGIN), run_time=0.5)
+        self.wait(0.5)
+
+
+class HoldFadedOutWhole(Scene):
+    def construct(self):
+        arm()
+        f = Framed(caption="A portrait, about 1840")
+        label = Text("Ada", font_size=30).move_to(f.image)
+        self.play(FadeIn(f), run_time=1.0)
+        self.play(FadeIn(label), run_time=0.5)
+        self.wait(2.0)
+        self.play(FadeOut(label), FadeOut(f), run_time=1.0)
+        self.wait(0.5)
+        sweep(text_gap=0.3)
+
+
+class HoldPanCrops(MovingCameraScene):
+    def construct(self):
+        arm()
+        f = Framed(height=3.0)
+        self.add(f)
+        self.wait(0.5)
+        self.play(self.camera.frame.animate.shift(RIGHT * 5.5), run_time=0.5)
+        self.wait(2.0)
+        self.play(self.camera.frame.animate.shift(LEFT * 5.5), run_time=0.5)
+        self.wait(0.5)
+        sweep()
+
+
+class PushInCropsTheCredit(MovingCameraScene):
+    scale = 0.6
+    toward_top = True
+
+    def construct(self):
+        arm()
+        f = Framed(height=3.0)
+        self.add(f)
+        self.wait(0.5)
+        self.camera.frame.save_state()
+        target = f.image.get_top() if self.toward_top else f
+        self.play(
+            self.camera.frame.animate.scale(self.scale).move_to(target), run_time=0.5
+        )
+        self.wait(2.0)
+        self.play(self.camera.frame.animate.restore(), run_time=0.5)
+        self.wait(0.5)
+        sweep()
+
+
+class ShallowPushIn(PushInCropsTheCredit):
+    scale = 0.85
+    toward_top = False
+
+
+class CreditCutAtHome(Scene):
+    def construct(self):
+        arm()
+        f = Framed(height=3.0).to_edge(DOWN, buff=0).shift(DOWN * 0.3)
+        self.add(f)
+        self.wait(2.0)
+        sweep(exempt=[f])
+
+
+class FadedOutWholeIsSilent(Scene):
+    def construct(self):
+        arm()
+        f = Framed(caption="A portrait, about 1840")
+        self.play(FadeIn(f), run_time=0.5)
+        self.wait(2.0)
+        self.play(FadeOut(f), run_time=1.0)
+        self.wait(1.5)
+        sweep()

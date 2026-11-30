@@ -11,7 +11,8 @@ pixels tall (:data:`THRESHOLD_HEIGHT`).
 ``render.unsupported`` and ``render.fallback`` are the drawing's codes,
 here with the strings, severities and meanings the drawing gave them; the
 Frame IR's own table re-exports them from here once both live in one tree.
-The ``image.`` codes are reserved for the image checks.
+The ``image.`` prefix is the image checks': codes under it that the
+table does not hold are reserved for them.
 
 A clearance finding of the temporal rules (:mod:`.watch`, :mod:`.departures`)
 may carry ``clock_margin``: seconds past the duration that decided it (held
@@ -29,6 +30,7 @@ __all__ = [
     "RESERVED",
     "SEVERITIES",
     "THRESHOLD_HEIGHT",
+    "UNEXEMPTED",
     "Code",
     "code",
 ]
@@ -204,8 +206,43 @@ _TABLE = (
     ),
 )
 
+#: The image checks' codes: a framed image (a group whose ``framed_image``
+#: is True) held to its credit and its pixels, and a retrieved image (one
+#: with a sidecar) shown outside a frame. Pixel sizes are at
+#: :data:`THRESHOLD_HEIGHT`.
+_IMAGE_TABLE = (
+    Code(
+        "image.credit",
+        "error",
+        _CLEARANCE,
+        "a retrieved image is on screen without its credit line readable"
+        " under it: the credit is removed, invisible, no longer under its"
+        " image, cut by the frame or the camera's view, or under 14 pixels"
+        " tall; or the image carries a sidecar and is shown outside a framed"
+        " image. No exemption silences it",
+        "Keep the credit where the framed image put it, at its size and in"
+        " view, for as long as the image is on screen: move, scale or fade the"
+        " framed image as a whole. Show a retrieved image in a framed image.",
+        ("aspect", "height_px", "clock_margin"),
+    ),
+    Code(
+        "image.upscaled",
+        "error",
+        _CLEARANCE,
+        "an image is shown at more than 1.5 times its own pixels (those kept"
+        " after any crop), so it reads soft",
+        "Show it smaller, crop less, or use a larger rendition of the picture.",
+        ("ratio", "clock_margin"),
+    ),
+)
+
+#: Codes no exemption silences, a scene's or the caller's.
+UNEXEMPTED = frozenset({"image.credit"})
+
 #: Every code, by its string, in the order they were added.
-CODES: Mapping[str, Code] = MappingProxyType({entry.code: entry for entry in _TABLE})
+CODES: Mapping[str, Code] = MappingProxyType(
+    {entry.code: entry for entry in (*_TABLE, *_IMAGE_TABLE)}
+)
 
 
 def code(name: str) -> Code:
