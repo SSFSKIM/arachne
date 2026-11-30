@@ -25,8 +25,9 @@ from typing import Any
 import numpy as np
 
 #: How near two points of a grid are to be one point, in units of roundoff
-#: at the grid's largest coordinate: a seam or a pole computed as the same
-#: point differs by roundoff only, and anything farther apart is geometry.
+#: at the grid's largest coordinate on each axis: a seam or a pole computed
+#: as the same point differs by roundoff only, and anything farther apart
+#: is geometry.
 _WELD = 64 * float(np.finfo(np.float64).eps)
 
 
@@ -108,7 +109,8 @@ def grid_mesh(
         )
     nu, nv = grid.shape[:2]
     flat = grid.reshape(-1, 3)
-    near = _WELD * float(np.abs(flat).max())
+    # Per axis: a large coordinate on one axis is no roundoff on another.
+    near = _WELD * np.abs(flat).max(axis=0)
     index = np.arange(nu * nv).reshape(nu, nv)
     pairs: list[tuple[np.ndarray, np.ndarray]] = []
     for axis, wraps in enumerate(closed):
@@ -121,7 +123,7 @@ def grid_mesh(
                 f" {grid.shape[axis]}: fewer close on nothing"
             )
         first, last = np.take(grid, 0, axis=axis), np.take(grid, -1, axis=axis)
-        if np.abs(first - last).max() > near:
+        if (np.abs(first - last) > near).any():
             raise ValueError(
                 f"points are closed in {'uv'[axis]}, but their last row in"
                 f" {'uv'[axis]} is not their first"
@@ -130,8 +132,8 @@ def grid_mesh(
     for axis in (0, 1):
         # A row along the other direction: its points at one index of this.
         rows = np.moveaxis(grid, axis, 0)
-        spread = np.abs(rows - rows[:, :1]).max(axis=(1, 2))
-        for row in np.flatnonzero(spread <= near):
+        spread = np.abs(rows - rows[:, :1]).max(axis=1)
+        for row in np.flatnonzero((spread <= near).all(axis=1)):
             members = np.take(index, row, axis=axis)
             pairs.append((members[1:], np.full(len(members) - 1, members[0])))
     labels = _labels(nu * nv, pairs).reshape(nu, nv)

@@ -102,6 +102,12 @@ def display_plain_mobjects(
     return batch
 
 
+#: :func:`display_plain_mobjects` as this module defined it, frozen at import:
+#: what the camera-code detector and a segment's key recognise as the engine's
+#: entry, whatever the module's name is bound to later.
+_ENGINE_PLAIN_DISPLAY = display_plain_mobjects
+
+
 class Camera:
     """Base camera class.
 

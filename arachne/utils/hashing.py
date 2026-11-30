@@ -267,9 +267,13 @@ _PLAIN_DISPLAY_CODE = "            Mobject: lambda batch, pa: batch,  # Do nothi
 
 
 def _plain_display() -> Callable[..., Any]:
-    from arachne.camera.camera import display_plain_mobjects
+    """The engine's display of plain mobjects as its module defined it,
+    frozen at import: a function scene code binds to its name in its place
+    is keyed by its own source.
+    """
+    from arachne.camera.camera import _ENGINE_PLAIN_DISPLAY
 
-    return display_plain_mobjects
+    return _ENGINE_PLAIN_DISPLAY
 
 
 class _CustomEncoder(json.JSONEncoder):

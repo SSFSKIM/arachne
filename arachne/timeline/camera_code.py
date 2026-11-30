@@ -181,16 +181,17 @@ _DISPLAY_METHODS = {
 
 def _is_display_plain(func: Any) -> bool:
     """Whether ``func`` is the engine's display of plain mobjects
-    (:func:`arachne.camera.camera.display_plain_mobjects`), by identity, and
-    of the engine's own code: a scene that rebinds the module's name binds
-    a function of its own.
+    (:func:`arachne.camera.camera.display_plain_mobjects`), by identity with
+    the function as its module defined it, frozen at import, and of the
+    engine's own code: a camera made after scene code rebinds the module's
+    name holds a function of its own, which is not it.
     """
     from arachne.camera import camera
     from arachne.timeline.frozen import engine_code
 
     return (
         type(func) is types.FunctionType
-        and func is camera.display_plain_mobjects
+        and func is camera._ENGINE_PLAIN_DISPLAY
         and engine_code(func)
     )
 

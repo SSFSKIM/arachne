@@ -232,6 +232,34 @@ def test_the_display_entry_keys_a_play_s_segment_as_the_do_nothing_entry_did(
     }
 
 
+def test_a_camera_made_after_the_entry_is_rebound_keys_and_reads_as_rewired(
+    monkeypatch,
+):
+    """Scene code that rebinds the module's name before a camera is made
+    gives that camera a function of its own: keyed by its own source and
+    told from the engine's, never as the do-nothing entry.
+    """
+    import arachne.camera.camera as camera_module
+
+    with tempconfig(SMALL):
+        stock = Camera()
+
+    def own(batch, pixel_array):
+        return batch[:1]
+
+    monkeypatch.setattr(camera_module, "display_plain_mobjects", own)
+    with tempconfig(SMALL):
+        rebound = Camera()
+    assert rebound.display_funcs[Mobject] is own
+    stock_key = json.loads(get_json(stock.display_funcs[Mobject]))
+    rebound_key = json.loads(get_json(rebound.display_funcs[Mobject]))
+    assert "lambda batch, pa: batch" in stock_key["code"]
+    assert "return batch[:1]" in rebound_key["code"]
+    assert rebound_key != stock_key
+    assert not display_funcs_rewired(stock)
+    assert display_funcs_rewired(rebound)
+
+
 def test_two_cameras_key_the_shared_display_entry_each_in_full():
     """Each camera held a lambda of its own; one function shared by two
     cameras in one key is read in full in each, not as a repeat.

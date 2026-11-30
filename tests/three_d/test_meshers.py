@@ -132,9 +132,12 @@ def test_a_closed_direction_of_too_few_rows_is_refused_by_name():
         grid_mesh(points, closed=(True, False))
 
 
-def test_only_roundoff_is_welded_so_a_thin_patch_keeps_its_triangles():
+@pytest.mark.parametrize("height", [0.0, 1e6], ids=["at-origin", "far-up-z"])
+def test_only_roundoff_is_welded_so_a_thin_patch_keeps_its_triangles(height):
+    # Far along z alone, the patch is as thin on y as it was: roundoff is
+    # judged on each axis by that axis's own coordinates.
     u, v = np.meshgrid([0.0, 2.0], [0.0, 2e-10], indexing="ij")
-    points = np.stack([u, v, np.zeros_like(u)], axis=-1)
+    points = np.stack([u, v, np.full_like(u, height)], axis=-1)
     vertices, triangles = grid_mesh(points)
     assert len(vertices) == 4
     assert len(triangles) == 2
