@@ -1655,12 +1655,14 @@ fn check_shape(shape: &Shape) -> Result<(), StreamError> {
 /// instances of a path) a gradient paint without its ends (but where a camera that shades,
 /// `shading`, lights it between its corners) or on an instance, and dashes it cannot read. A
 /// pre-projected record is judged by its tail's paints and ends, and refused with a blend, reveal
-/// or paint blend.
+/// or paint blend. An instance's gradient stroke is judged at `members`, the widest its members
+/// stroke at where they carry widths of their own (XF 1.7, [`member_width`]).
 fn field_refusal(
     rec: &Record,
     paints: &HashMap<Key, Stops>,
     mesh: bool,
     shading: bool,
+    members: Option<f64>,
 ) -> Option<String> {
     let kind = rec.kind.name();
     // A pre-projected record's paints are the colours its camera painted with, lit already, and
@@ -1691,6 +1693,11 @@ fn field_refusal(
     let gradient = |paint: &Rows| paint.as_ref().is_some_and(|r| r.len() > 1);
     let strokes = [
         (&p.stroke, p.stroke_width),
+        (&p.background_stroke, p.background_stroke_width),
+    ];
+    // The widths a gradient stroke is drawn at: a member's own in place of its block's.
+    let graded = [
+        (&p.stroke, members.unwrap_or(p.stroke_width)),
         (&p.background_stroke, p.background_stroke_width),
     ];
     let not_yet = |what: &str| Some(format!("a {kind}'s {what} is not drawn yet"));
@@ -1724,7 +1731,7 @@ fn field_refusal(
             None
         }
     } else if (gradient(&p.fill)
-        || strokes
+        || graded
             .iter()
             .any(|(paint, w)| drawn(paint, Some(*w)) && gradient(paint)))
         && (rec.kind == RecordKind::Instances || (!shaded && ends.is_none()))
@@ -1747,13 +1754,25 @@ fn field_refusal(
     }
 }
 
+/// The widest stroke the members of prototype `j` of an `instances` record draw at, where the
+/// record carries widths (XF 1.7): member `i` draws prototype `i mod k` at `widths[i]` in place
+/// of its block's width. `None` where it carries none, every member at its block's.
+fn member_width(rec: &Record, j: usize) -> Option<f64> {
+    let Body::Instances(body) = &rec.body else {
+        return None;
+    };
+    let widths = body.widths.iter().skip(j).step_by(body.period()).copied();
+    (!body.widths.is_empty()).then(|| widths.fold(0.0, f64::max))
+}
+
 /// Why this build refuses an `instances` record's parts (XF 1.7), if it does: each part's paint
-/// block judged as the record's own is ([`field_refusal`]), with the record's other fields.
+/// block judged as the record's own is ([`field_refusal`]), with the record's other fields and
+/// its members' widths.
 fn part_refusal(rec: &Record, paints: &HashMap<Key, Stops>, shading: bool) -> Option<String> {
     let Body::Instances(body) = &rec.body else {
         return None;
     };
-    body.parts.iter().find_map(|part| {
+    body.parts.iter().enumerate().find_map(|(j, part)| {
         let mut probe = Record::new(rec.kind, rec.slot, rec.object);
         probe.geometry.shape_a = Some(part.shape);
         probe.geometry.place_a = rec.geometry.place_a;
@@ -1762,7 +1781,7 @@ fn part_refusal(rec: &Record, paints: &HashMap<Key, Stops>, shading: bool) -> Op
         probe.depth = rec.depth.clone();
         probe.clip = rec.clip;
         probe.opacity = rec.opacity;
-        field_refusal(&probe, paints, false, shading)
+        field_refusal(&probe, paints, false, shading, member_width(rec, j + 1))
     })
 }
 
@@ -1839,7 +1858,7 @@ fn refusal(
             | RecordKind::Instances
     ) {
         let mesh = matches!(prototype, Some(ShapeData::Mesh { .. }));
-        if let Some(reason) = field_refusal(rec, paints, mesh, shading) {
+        if let Some(reason) = field_refusal(rec, paints, mesh, shading, member_width(rec, 0)) {
             reason
         } else if let Some(reason) = part_refusal(rec, paints, shading) {
             reason
