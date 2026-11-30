@@ -908,8 +908,8 @@ fn a_gradient_stroke_is_refused_where_a_member_s_own_width_strokes_it() {
 
 /// A mesh prototype's stroke is not drawn yet, so it is refused wherever a member strokes it: at
 /// the member's own width where the record carries widths (XF 1.7), whatever its block's. Where
-/// every member strokes at width 0, or its stroke is a table of no stops, it paints nothing, and
-/// draws as the prototype unstroked.
+/// every member strokes at width 0, or its stroke is a table of no stops (at any width, a record's
+/// own included), it paints nothing, and draws as the prototype unstroked.
 #[test]
 fn a_mesh_stroke_is_refused_where_a_member_s_own_width_strokes_it() {
     let ball = common::meshes::sphere([0.0, 0.0, 0.0], 1.0, 6, 10);
@@ -950,8 +950,8 @@ fn a_mesh_stroke_is_refused_where_a_member_s_own_width_strokes_it() {
         let frame = draw(white.clone(), width, widths).unwrap();
         assert!(frame == plain, "at {width}, {widths:?}: drawn otherwise");
     }
-    // A table of no stops paints nothing, at a member's own width too.
-    let blanks: [(f64, &[f64]); 2] = [(0.0, &[0.0, 2.0]), (2.0, &[2.0, 0.0])];
+    // A table of no stops paints nothing, at a member's own width and a block's alike.
+    let blanks: [(f64, &[f64]); 3] = [(0.0, &[0.0, 2.0]), (2.0, &[2.0, 0.0]), (2.0, &[])];
     for (width, widths) in blanks {
         let frame = draw(Paint::Table(empty.key()), width, widths).unwrap();
         assert!(frame == plain, "empty at {width}, {widths:?}");
