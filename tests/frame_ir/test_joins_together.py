@@ -158,14 +158,19 @@ def _drawn(frames, *, alone: bool, instancing: bool = True):
 
 
 def _same(a, b):
-    """Two drawings of one scene: their frames byte for byte, the deltas the
-    core was handed field for field.
+    """Two drawings of one scene: their frames, and the bytes the core was
+    handed for each (``CorePainter.draw``'s), byte for byte. Where the bytes
+    differ, the deltas' fields say where first.
     """
     (frames_a, deltas_a, _), (frames_b, deltas_b, _) = a, b
     assert len(frames_a) == len(frames_b)
     for x, y in zip(frames_a, frames_b, strict=True):
         assert np.array_equal(x, y)
-    assert [_digest(d) for d in deltas_a] == [_digest(d) for d in deltas_b]
+    assert len(deltas_a) == len(deltas_b)
+    for x, y in zip(deltas_a, deltas_b, strict=True):
+        if x.to_core().to_bytes() != y.to_core().to_bytes():
+            assert _digest(x) == _digest(y)
+        assert x.to_core().to_bytes() == y.to_core().to_bytes()
 
 
 @pytest.mark.parametrize("instancing_on", [True, False], ids=["batched", "unbatched"])
@@ -243,12 +248,12 @@ def test_a_view_only_frame_that_brings_a_join_back_sets_it_again_either_way():
 # The bound itself.
 
 
-def _view(*, phi=0.0, theta=-np.pi / 2, gamma=0.0, **more):
-    """A 3D view of a camera at ``phi``, ``theta``, ``gamma`` (``more``: the
-    camera's other arguments).
+def _view(**more):
+    """A 3D view of a camera made with ``more`` (``phi``, ``theta`` and the
+    rest; CE's defaults elsewhere, its turn at none).
     """
     with tempconfig(SMALL):
-        camera = ThreeDCamera(phi=phi, theta=theta, gamma=gamma, **more)
+        camera = ThreeDCamera(**more)
         values = view_values(camera, "three_d")
     return {
         **values,
@@ -346,3 +351,89 @@ def test_the_bound_places_every_path_s_ends_in_one_call(monkeypatch):
         assert len(joinless(np.zeros((0, 2, 3)), _FLAT)) == 0
     assert sizes == [100]
     assert calls == []
+
+
+def _agree(paths: np.ndarray, view) -> np.ndarray:
+    """The bound on ``paths`` through ``view``, checked against
+    :func:`path_joins` on each: no path it clears is decided some joins.
+    """
+    from arachne.frame_ir.canonical import joinless
+
+    together = joinless(paths[:, [0, 3]], view)
+    with np.errstate(all="ignore"):
+        alone = [path_joins(_FIELDS, points, view) for points in paths]
+    assert not any(t and a is not None for t, a in zip(together, alone, strict=True))
+    return together
+
+
+def test_the_bound_asks_alone_what_it_cannot_place_or_round_apart():
+    """Ends not finite, a cubic whose points are one, ends at a fixed-point
+    tie and a unit apart, and an end on the camera's plane or past it: none
+    is cleared, each is left to :func:`path_joins`.
+    """
+    nan, inf = float("nan"), float("inf")
+    loop = np.array([[0.0, 0, 0], [1.0, 0.05, 0], [1.0, -0.05, 0], [0.0, 0, 0]])
+    # On the flat view a scene unit is 3456 fixed units, the centre at 24576.
+    unit = 1 / 3456
+    flat = np.stack(
+        [
+            np.where(np.arange(4)[:, None] == 3, [nan, 0, 0], loop),
+            np.where(np.arange(4)[:, None] == 0, [inf, 0, 0], loop),
+            np.zeros((4, 3)) + [0.5, 0.5, 0.0],
+            # 24576.5 and 24576: one fixed point (the tie goes to even).
+            loop + np.where(np.arange(4)[:, None] == 0, [0.5 * unit, 0, 0], 0),
+            # A unit apart, and two.
+            loop + np.where(np.arange(4)[:, None] == 3, [unit, 0, 0], 0),
+            loop + np.where(np.arange(4)[:, None] == 3, [2 * unit, 0, 0], 0),
+        ]
+    )
+    assert not _agree(flat, _FLAT).any()
+    # Seen from above, focal distance 20: one end on the camera's plane, one
+    # past it, the other end apart by a unit.
+    view = _view()
+    plane = loop + [0.0, 0.0, 0.0]
+    plane[3] = [1.0, 1.0, 20.0]
+    past = loop.copy()
+    past[3] = [1.0, 1.0, 25.0]
+    assert not _agree(np.stack([plane, past]), view).any()
+
+
+def test_a_projection_scale_rounded_to_the_least_float_is_asked_alone(monkeypatch):
+    """CE rounds the projection's scale, factor times zoom, before it scales
+    a point: at a zoom of the least float that scale is 1 or 2 of it, and a
+    depth one unit in the last place off moves an end at the factor 1.5 from
+    one to the other. The bound places the ends in another array, which may
+    carry that drift (modelled here): an end-on loop CE closes, at a sharp
+    join, then reads apart. Such a scale is not cleared.
+    """
+    real = ThreeDCamera.project_points
+
+    def drifted(self, points):
+        # The ends placed together, their depth one unit in its last place
+        # lower.
+        if len(points) != 4:
+            points = np.array(points)
+            depth = self.get_focal_distance() - points[:, 2]
+            points[:, 2] -= np.spacing(depth)
+        return real(self, points)
+
+    monkeypatch.setattr(ThreeDCamera, "project_points", drifted)
+    # Seen from above, the rotation is the identity; the frame is sized so
+    # that a scaled point lands pixels from the centre.
+    view = _view(focal_distance=3 * 2.0**1021, zoom=5e-324)
+    width = 192 * 2.0**-60
+    view.update(frame_width=width, frame_height=width * 108 / 192)
+    a = 2.0**1020
+    path = np.array(
+        [
+            [a, 0.0, 0.0],
+            [a + 2.0**1018, 2.0**1015, 0.0],
+            [a + 2.0**1018, -(2.0**1015), 0.0],
+            # At depth 2^1021 the factor is 1.5: the scale rounds to twice the
+            # least float, which places this end on the first.
+            [a / 2, 0.0, 2.0**1021],
+        ]
+    )
+    with np.errstate(all="ignore"):
+        assert path_joins(_FIELDS, path, view) is not None
+    assert not _agree(path[None], view).any()
