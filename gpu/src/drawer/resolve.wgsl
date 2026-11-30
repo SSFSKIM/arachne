@@ -842,17 +842,11 @@ fn setup() {
         // `Depths::of_plane`.
         F[i].err = d_add(e, read_error(a, b, c, cx, cy));
     }
-    // Each fragment's depths, read once: the order reads them from here (`stored_depth`).
-    for (var i = 0u; i < n; i++) {
-        for (var k = 0u; k < 16u; k++) {
-            let d = base_depth(i, k);
-            let w = depth_word(i, k);
-            scratch[w] = d.x;
-            scratch[w + 1u] = d.y;
-        }
-    }
-    // `composite::strokes_on_own_fills`: where a stroke drawn after its fill and the fill both
-    // cover an order point, the stroke takes the nearer of the two depths there.
+}
+
+// `composite::strokes_on_own_fills`: where a stroke drawn after its fill and the fill both cover
+// an order point, the stroke takes the nearer of the two depths there.
+fn strokes_on_own_fills() {
     for (var j = 0u; j < n; j++) {
         if (!is_path(j) || F[j].sub % 3u != 1u) {
             continue;
@@ -923,6 +917,106 @@ fn flat_pixel() -> bool {
         }
     }
     return true;
+}
+
+// Each fragment's depths are read in 64 bits only where a decision needs them (`F.flags`
+// NEED_DEPTHS, then DEPTHS_READ, `scratch` at `depth_word`): the fill and stroke pairs of
+// `strokes_on_own_fills`; every fragment where the 32-bit tier cannot tell whether the pixel is
+// flat; the two of a pair at an order point both cover where the 32-bit tier leaves their
+// relation open; every fragment of a traced pixel. One loop reads them after each step that marks
+// them, from one call of `base_depth`.
+const NEED_DEPTHS: u32 = 0x400000u;
+const DEPTHS_READ: u32 = 0x800000u;
+
+fn need(i: u32) {
+    F[i].flags |= NEED_DEPTHS;
+}
+
+// Whether the pixel is flat as the 32-bit tier reads it: 0 not (two own depths differ at an order
+// point beyond both bounds), 1 flat (every fragment's depths read on the first's identical plane,
+// none on a plane row), 2 open.
+fn flat_quick() -> u32 {
+    var open = false;
+    for (var i = 0u; i < n; i++) {
+        if (is_path(i) && (table[lx_of(i) + 1u] >> 4u) != 0u) {
+            open = true;
+        }
+        if (i == 0u) {
+            continue;
+        }
+        for (var k = 0u; k < 16u; k++) {
+            let r = relation32(0u, i, k);
+            if (r == R_UNKNOWN) {
+                open = true;
+            } else if (r != R_TIE) {
+                return 0u;
+            }
+        }
+    }
+    return select(1u, 2u, open);
+}
+
+// The order's reads before the resolve: `strokes_on_own_fills`, `flat`, and the pairwise orders.
+fn orders(tracing: bool) {
+    flat = false;
+    var flat_state = 2u;
+    for (var step = 0u; step < 3u; step++) {
+        if (step == 0u) {
+            for (var j = 0u; j < n; j++) {
+                for (var i = 0u; i < n; i++) {
+                    if (tracing || (is_path(j) && F[j].sub % 3u == 1u && F[i].sub >= F[j].sub && own_layers(i, j))) {
+                        need(i);
+                        need(j);
+                    }
+                }
+            }
+        } else if (step == 1u) {
+            strokes_on_own_fills();
+            if (n > 1u) {
+                flat_state = flat_quick();
+                if (flat_state == 2u) {
+                    for (var i = 0u; i < n; i++) {
+                        need(i);
+                    }
+                }
+            }
+        } else {
+            if (n > 1u) {
+                if (flat_state == 2u) {
+                    flat = flat_pixel();
+                } else {
+                    flat = flat_state == 1u;
+                }
+            }
+            if (!flat) {
+                for (var a = 0u; a < n; a++) {
+                    for (var b = a + 1u; b < n; b++) {
+                        for (var k = 0u; k < 16u; k++) {
+                            if (covers(a, k) && covers(b, k) && relation32(a, b, k) == R_UNKNOWN) {
+                                need(a);
+                                need(b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (var i = 0u; i < n; i++) {
+            if ((F[i].flags & (NEED_DEPTHS | DEPTHS_READ)) != NEED_DEPTHS) {
+                continue;
+            }
+            for (var k = 0u; k < 16u; k++) {
+                let d = base_depth(i, k);
+                let w = depth_word(i, k);
+                scratch[w] = d.x;
+                scratch[w + 1u] = d.y;
+            }
+            F[i].flags |= DEPTHS_READ;
+        }
+    }
+    if (n > 1u) {
+        pair_orders();
+    }
 }
 
 fn front_in(mode: u32, a: u32, b: u32) -> bool {
@@ -1162,8 +1256,6 @@ fn resolve(bg: vec4<u32>) -> Resolved {
         }
         return Resolved(2u, blend(unpack(F[0].colour), coverage8(0u), bg));
     }
-    flat = flat_pixel();
-    pair_orders();
     ranked_samples = false;
     for (var q = 0u; q < n; q++) {
         set_lane(RK_IN, q, q);
@@ -1771,6 +1863,7 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
         }
         if (n > 1u || (tracing && reading == 1u)) {
             setup();
+            orders(tracing && reading == 1u);
         }
         r = resolve(bg);
         if (reading == 0u) {
