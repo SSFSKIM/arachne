@@ -642,6 +642,15 @@ pub trait Producer: Sync {
     ) -> Option<f64> {
         None
     }
+
+    /// For the fragment this producer added to pixel `(x, y)` with exact area and this `id`, a
+    /// stroke of a path with no plane of its own, its own share of its key at that pixel
+    /// ([`Fragment::own`]): the producer adds it with its layer's share, which has the sign of the
+    /// pixel's, and the pass makes the pixel's here where the order or a report reads it. `None`,
+    /// the share as added, for a fragment that carries the pixel's.
+    fn own_share(&self, _id: u32, _x: u32, _y: u32) -> Option<f64> {
+        None
+    }
 }
 
 /// A fragment's key at each sub-sample of a pixel and that key's bound: one of [`Depths`]'s plane
