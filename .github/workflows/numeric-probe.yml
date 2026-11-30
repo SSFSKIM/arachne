@@ -1,0 +1,64 @@
+# Samples GitHub's hosted Linux runners for which OpenBLAS kernels each CPU runs without fault and
+# what they compute (.github/scripts/numeric_probe.py): the measurement the numeric policy's
+# kernel is chosen from (arachne/numeric_policy.py). Eight identical jobs land on whatever CPUs
+# the runner fleet gives; each probes NumPy and SciPy at the lock's versions, at 2.5.1 and at
+# 2.5.4 (each with 1.18.1; OpenBLAS 0.3.33 and 0.3.34), and at the newest.
+# Runs only when pushed to a `numeric-probe/**` branch or dispatched; never on a pull request.
+name: numeric-probe
+on:
+  push:
+    branches: ['numeric-probe/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install NumPy and SciPy, at four versions
+        run: |
+          pipx install uv==0.12.3
+          uv venv --python 3.12 /tmp/lock
+          uv pip install --python /tmp/lock numpy==2.4.1 scipy==1.17.0
+          uv venv --python 3.12 /tmp/np251
+          uv pip install --python /tmp/np251 numpy==2.5.1 scipy==1.18.1
+          uv venv --python 3.12 /tmp/np25
+          uv pip install --python /tmp/np25 numpy==2.5.4 scipy==1.18.1
+          uv venv --python 3.12 /tmp/newest
+          uv pip install --python /tmp/newest --upgrade numpy scipy
+      - name: Probe
+        run: |
+          grep -m1 "model name" /proc/cpuinfo
+          python3 .github/scripts/numeric_probe.py run \
+            --python lock=/tmp/lock/bin/python --python np251=/tmp/np251/bin/python \
+            --python np25=/tmp/np25/bin/python \
+            --python newest=/tmp/newest/bin/python \
+            --out probe-${{ matrix.sample }}.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: numeric-probe-${{ matrix.sample }}
+          path: probe-${{ matrix.sample }}.json
+          if-no-files-found: error
+  summary:
+    needs: probe
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: numeric-probe-*
+          path: probes
+      - name: Summary
+        run: python3 .github/scripts/numeric_probe.py summary probes
