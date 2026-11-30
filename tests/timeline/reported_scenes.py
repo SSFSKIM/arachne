@@ -1,7 +1,8 @@
 """Scenes the core's report is read from: a square sliding across the frame,
 two opaque planes crossing, a thin line, an opaque wall with a square behind
-it, labels fixed in the frame over a surface, and a surface under a camera
-that turns.
+it, labels fixed in the frame over a surface, a surface under a camera that
+turns, a shape with a piece outside the frame, a sphere alone and cut by a
+plane, and a scene whose code found what refuses drawing it.
 
 A scene and the one that leaves an object out share ``construct``, so every
 mobject they both make has the same stable id in both.
@@ -20,6 +21,7 @@ from arachne import (
     Dot,
     Line,
     Rectangle,
+    Sphere,
     Square,
     Surface,
     ThreeDScene,
@@ -128,3 +130,49 @@ class Orbited(ThreeDScene):
         self.add(surface, dot)
         self.play(dot.animate.shift(LEFT * 2), run_time=0.4, rate_func=linear)
         self.move_camera(theta=-20 * DEGREES, run_time=0.4)
+
+
+class Stray(ThreeDScene):
+    """A square, and a rectangle one of whose two pieces lies outside the
+    frame, the other inside it, clear of its edges.
+    """
+
+    def construct(self):
+        square = Square(side_length=0.5, color=BLUE, fill_opacity=1, stroke_width=0)
+        stray = Rectangle(
+            width=0.5, height=0.5, color=RED, fill_opacity=1, stroke_width=0
+        )
+        far = Rectangle(width=0.5, height=0.5).move_to(RIGHT * 10)
+        stray.append_vectorized_mobject(far)
+        self.add(square.move_to(LEFT * 2), stray.move_to(RIGHT * 2, aligned_edge=LEFT))
+        self.wait(0.2)
+
+
+class Globe(ThreeDScene):
+    """A sphere, whose back faces only its own front faces hide; ``cut``
+    adds an opaque plane through its centre, which hides its back faces
+    behind its front ones.
+    """
+
+    cut = False
+
+    def construct(self):
+        self.add(Sphere(radius=1, resolution=(12, 12)))
+        if self.cut:
+            self.add(Square(side_length=4, color=BLUE, fill_opacity=1, stroke_width=0))
+        self.wait(0.2)
+
+
+class GlobeCut(Globe):
+    cut = True
+
+
+class Refused(ThreeDScene):
+    """A square, in a scene whose code found what refuses drawing it."""
+
+    def construct(self):
+        from arachne.lint.raised import found
+
+        found("annotation.anchor_unknown", "an anchor no rig has")
+        self.add(Square(side_length=1, color=RED, fill_opacity=1))
+        self.wait(0.2)

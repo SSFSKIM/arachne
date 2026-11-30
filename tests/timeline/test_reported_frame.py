@@ -143,6 +143,10 @@ def test_a_missing_thin_object_is_missing_and_a_hidden_one_is_empty(session_of):
     assert hidden.empty
     assert hidden.whole is False
     assert first.objects[_id(reference, 0, "Square")].whole is True
+    # The candidate, opened after the reference, renumbered the process's
+    # origins: the reference's stream names its slots otherwise than its map.
+    assert maps.reported("reference", 0).provenance["table_ids_agree"] is False
+    assert maps.reported("candidate", 0).provenance["table_ids_agree"] is True
     verdict = compare(
         maps.frames["reference"],
         maps.frames["candidate"],
@@ -225,7 +229,10 @@ def test_a_whole_capture_of_a_camera_drawn_from_its_captures_is_reported(
 
 def test_a_partial_capture_is_refused_by_name(session_of, monkeypatch):
     """Planted: the live painter never records a capture as whole, as when
-    a capture is drawn over an earlier picture.
+    a capture is drawn over an earlier picture. No record reaches a layered
+    capture: a frame drawn from the record writes the camera's array only by
+    its own resets and captures, and a camera's code writing it as it
+    captures sends the scene to its own draw or refuses it.
     """
     from arachne.frame_ir.core_painter import CorePainter
 
@@ -311,3 +318,107 @@ def test_the_changed_set_is_the_same_on_both_paths(session_of, scene, path):
     assert any(pair.ids for pair in found)
     if scene == "Orbited":
         assert any(pair.camera for pair in found)
+
+
+def test_a_drawable_with_a_piece_outside_the_frame_is_not_whole(session_of):
+    """A rectangle's piece inside the frame is clear of its edges and hidden
+    nowhere; its other piece lies outside: its picture is not known whole.
+    """
+    session = session_of("Stray", SCENES, **CORE)
+    t = Fraction(0)
+    found = footprint.reported_frame(session, t).map
+    stray = found.objects[_id(session, t, "Rectangle")]
+    assert stray.mask.any()
+    assert stray.whole is False
+    assert found.objects[_id(session, t, "Square")].whole is True
+
+
+def test_a_surface_hidden_in_part_by_another_object_is_not_whole(session_of):
+    """A sphere's back faces hidden by its own front faces leave it whole;
+    hidden by a plane through its centre, though its front faces show at
+    every pixel it covers, it is not.
+    """
+    t = Fraction(0)
+    alone = session_of("Globe", SCENES, **CORE)
+    sphere = _id(alone, t, "Sphere")
+    assert footprint.reported_frame(alone, t).map.objects[sphere].whole is True
+    cut = session_of("GlobeCut", SCENES, **CORE)
+    found = footprint.reported_frame(cut, t).map.objects[_id(cut, t, "Sphere")]
+    assert found.mask.any()
+    assert found.whole is False
+
+
+def test_a_single_session_s_map_names_slots_as_its_deltas_do(session_of):
+    session = session_of("Sliding", SCENES, **CORE)
+    table: dict[int, str] = {}
+    for k in (0, 4, 9):
+        found = footprint.reported_frame(session, Fraction(k, 15))
+        table.update((slot, name) for slot, name, _ in found.delta.objects)
+        assert set(found.map.objects) <= set(table.values())
+        assert found.provenance["table_ids_agree"] is True
+
+
+def test_a_camera_drawing_a_surface_face_by_face_shows_no_flicker(session_of):
+    """Drawn from the camera's own captures, the rotating surface's faces are
+    the maps' drawables where the record names the surface: compared with
+    itself, nothing is flicker.
+    """
+    session = session_of(
+        "PatchedSolids",
+        CAMERA_SCENES,
+        pixel_width=192,
+        pixel_height=108,
+        frame_rate=15,
+        draw_path="core",
+    )
+    maps = footprint.ReportedMaps(session, session)
+    frames = maps.frames["candidate"]
+    verdict = compare(
+        frames,
+        frames,
+        mode="same",
+        maps=maps,
+        changed=maps.changed,
+        plays=maps.plays,
+        fps=maps.fps,
+        seed=0,
+        key="live",
+    )
+    assert not maps.refused
+    assert verdict.counts["flicker_unjudged"] < len(verdict.sampled)
+    assert "gate.flicker" not in {f.code for f in verdict.findings}
+
+
+def test_a_scene_whose_code_refuses_drawing_is_refused_by_name(session_of):
+    session = session_of("Refused", SCENES, **CORE)
+    with pytest.raises(footprint.ReportUnavailable) as refused:
+        footprint.reported_frame(session, Fraction(0))
+    assert refused.value.reason == "record_refused"
+    with pytest.raises(footprint.ReportUnavailable) as refused:
+        footprint.ReportedMaps(session, session)
+    assert refused.value.reason == "record_refused"
+
+
+def test_a_quality_of_another_size_is_refused_and_leaves_the_session_as_it_was(
+    session_of,
+):
+    session = session_of("Sliding", SCENES, **CORE)
+    camera = session.scene.renderer.camera
+    with pytest.raises(footprint.ReportUnavailable) as refused:
+        footprint.reported_frame(session, Fraction(0), "low_quality")
+    assert refused.value.reason == "quality"
+    assert (camera.pixel_height, camera.pixel_width) == (270, 480)
+    with pytest.raises(footprint.ReportUnavailable):
+        footprint.ReportedMaps(session, session, "low_quality")
+    found = footprint.reported_frame(session, Fraction(0))
+    assert found.provenance["painter"] == "core"
+    assert found.pixels.shape == (270, 480, 4)
+
+
+def test_replay_names_the_path_a_session_draws_on(session_of):
+    """Asked for ``auto``, a 3D scene draws on the core: refused by that
+    name.
+    """
+    session = session_of("Sliding", SCENES, **FRAME, draw_path="auto")
+    with pytest.raises(footprint.ReplayUnsupported, match="'core'"):
+        footprint.SessionFrames(session)
