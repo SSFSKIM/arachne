@@ -318,3 +318,45 @@ def _painted_square(draw_path: str) -> tuple[Any, weakref.ref[Square]]:
         painter = painter_class(draw_path)()
         painter.paint(camera, [("moving", [square])], roots=[square])
     return painter, weakref.ref(square)
+
+
+@pytest.mark.parametrize("draw_path", ["ir_cairo", "core"])
+def test_a_drawing_whose_restore_fails_leaves_no_owner_and_lets_go_of_the_scene(
+    draw_path,
+):
+    """A drawing outside any owner that fails while it gives the shown
+    mobjects back what they held lets go of its painters all the same: no
+    owner is left for a later render to join.
+    """
+    from arachne.frame_ir.painter import owner_entered
+
+    _route(draw_path)
+    with tempconfig(_settings(draw_path=draw_path)):
+        ref, raised = _drawn_failing_restore()
+    assert raised == "restoring failed"
+    assert not owner_entered()
+    _let_go(ref)
+
+
+def _drawn_failing_restore() -> tuple[weakref.ref[Scene], str | None]:
+    """A rendered scene's final frame drawn again, outside any owner, by a
+    drawing whose restore of a shown mobject raises; what it raised.
+    """
+    from arachne.timeline.draw import Drawing
+
+    class Failing:
+        def install(self, mob: Any) -> None:
+            raise RuntimeError("restoring failed")
+
+    scene = Counter()
+    scene.render()
+    record = scene._arachne_timeline.record
+    assert record is not None
+    raised = None
+    try:
+        with Drawing(record) as drawing:
+            drawing.final()
+            drawing._saved[-1] = (None, Failing())
+    except RuntimeError as error:
+        raised = str(error)
+    return weakref.ref(scene), raised
