@@ -360,6 +360,8 @@ pub struct DrawStats {
     /// back).
     pub upload: Duration,
     pub draw: Duration,
+    /// The per-tile count's pass and its read-back, within `draw`.
+    pub counting: Duration,
 }
 
 /// A drawn frame: CE's pixel bytes (premultiplied RGBA, rows top first), each pixel's resolve as
@@ -897,6 +899,7 @@ impl Drawer {
         };
 
         // Counted per tile.
+        let counting = Instant::now();
         let counters = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("drawer counters"),
             size: (tiles as u64 * 4).max(16),
@@ -947,6 +950,7 @@ impl Drawer {
         )?;
         self.refusal(&read[1], data)?;
         let tile_counts: Vec<u64> = read[0].iter().map(|&n| counted(n)).collect();
+        let counted_in = counting.elapsed();
 
         // Tiles past the pool alone, counted again per pixel and cut.
         let over: Vec<usize> = (0..tiles)
@@ -1025,6 +1029,7 @@ impl Drawer {
         // Rounds of batches.
         let mut stats = DrawStats {
             split_tiles: over.len() as u32,
+            counting: counted_in,
             pool_records,
             record_bytes: self.arm.record_bytes(),
             chunks: tables.chunks.len() as u32,
