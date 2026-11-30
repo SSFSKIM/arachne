@@ -21,9 +21,10 @@ into displays (a ``MultiCamera``), or for a scene or an instant the record
 cannot draw, every call raises :class:`ReplayUnsupported`, and so does
 making a :class:`SessionFrames` or :class:`ReplayMaps` of such a session. A
 frame on the ``gpu`` route is drawn again as the session draws it, its runs
-by Cairo. The changed set (:func:`changed_between`) answers on every draw
-path of the ``cpu`` route, the same for one scene on each: it is read from
-the record, never from pixels.
+by Cairo. The changed set (:func:`changed_between`) and the moved set
+(:func:`moved_between`, how far each drawable's own box moved) answer on
+every draw path of the ``cpu`` route, the same for one scene on each: they
+are read from the record, never from pixels.
 
 The core reports which leaves it composited at each pixel
 (:meth:`~arachne.frame_ir.core_painter.CorePainter.contributors`), with the
@@ -52,6 +53,7 @@ __all__ = [
     "changed_between",
     "drawables",
     "frame_without",
+    "moved_between",
     "object_map",
     "reported_frame",
 ]
@@ -61,7 +63,7 @@ import contextlib
 import hashlib
 import math
 from collections import OrderedDict
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from fractions import Fraction
 from types import MappingProxyType
@@ -111,6 +113,9 @@ class ReplayUnsupported(Exception):
 #: A drawable's box when it paints nothing.
 _NO_BOX: Box = (0, 0, 0, 0)
 
+#: A box in pixels as floats: ``x0, y0, x1, y1``, y down.
+_Span = tuple[float, float, float, float]
+
 
 @dataclass
 class _Seen:
@@ -125,7 +130,11 @@ class _Seen:
     states (itself, then the leaves it paints), and ``evaluated`` the
     content key of those an evaluated instant changed, as evaluated there.
     ``inside`` says of each drawable painted whether the box of what it
-    paints, unclipped, lies inside the frame.
+    paints, unclipped, lies inside the frame. ``ink`` holds that box of
+    each drawable painted, in pixels as floats, kept to the frame, ``None``
+    where it paints nothing; ``content`` the content identity of each media
+    object painted (:func:`_content_identity`); ``size`` the frame's width
+    and height in pixels.
     """
 
     pixels: np.ndarray | None = None
@@ -135,6 +144,9 @@ class _Seen:
     groups: set[str] = field(default_factory=set)
     resolved: dict[str, set[str]] = field(default_factory=dict)
     inside: dict[str, bool] = field(default_factory=dict)
+    ink: dict[str, _Span | None] = field(default_factory=dict)
+    content: dict[str, str] = field(default_factory=dict)
+    size: tuple[int, int] | None = None
     order: list[str] = field(default_factory=list)
     versions: dict[str, tuple[NodeState | None, ...]] = field(default_factory=dict)
     evaluated: dict[str, bytes] = field(default_factory=dict)
@@ -364,6 +376,7 @@ class _Filter:
             if owner is not None:
                 painted.setdefault(id(owner), []).append(leaf)
         seen = self.seen
+        seen.size = (camera.pixel_width, camera.pixel_height)
         for key, owner in drawn.items():
             origin = self.record.origin(owner)
             name = origin.id
@@ -373,6 +386,13 @@ class _Filter:
                 found = pixel_box(camera, view, owner, ink=True)
             box = _pixel_box(found, camera.pixel_width, camera.pixel_height)
             seen.boxes[name] = _union(seen.boxes.get(name), box)
+            seen.ink[name] = _span_union(
+                seen.ink.get(name),
+                _kept_to(found, camera.pixel_width, camera.pixel_height),
+            )
+            identity = _content_identity(owner)
+            if identity is not None:
+                seen.content[name] = identity
             # A point cloud's ink is boxed from its points on the frame only
             # (:func:`~arachne.camera.projection.pixel_box`): never known
             # inside.
@@ -519,6 +539,45 @@ def _pixel_box(
     x1 = max(clamp(math.ceil(found[2]) + 1, width), x0)
     y1 = max(clamp(math.ceil(found[3]) + 1, height), y0)
     return (x0, y0, x1, y1)
+
+
+def _kept_to(found: _Span | None, width: int, height: int) -> _Span | None:
+    """A box of floats kept to the frame, ``None`` for none: a side outside
+    the frame stands on its edge.
+    """
+    if found is None:
+        return None
+    x0, y0, x1, y1 = (float(value) for value in found)
+    return (
+        min(max(x0, 0.0), width),
+        min(max(y0, 0.0), height),
+        min(max(x1, 0.0), width),
+        min(max(y1, 0.0), height),
+    )
+
+
+def _span_union(a: _Span | None, b: _Span | None) -> _Span | None:
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+
+
+def _content_identity(mob: Mobject) -> str | None:
+    """What decides the picture a media object shows, ``None`` for anything
+    else: the frame digest its asset's manifest lists for the frame on
+    display, the digest of that frame's decoded pixels, which the decoder
+    checks them against (:mod:`arachne.mobject.media.frames`). Two indices
+    listing one file share it.
+    """
+    from arachne.mobject.media.objects import MediaObject
+
+    if not isinstance(mob, MediaObject):
+        return None
+    media = mob._asset.manifest.media
+    assert media is not None
+    return media.frames[mob._frame].digest
 
 
 def _union(a: Box | None, b: Box) -> Box:
@@ -741,8 +800,15 @@ def changed_between(
     holds fixed-orientation mobjects at.
     """
     quality = session._current_draw_quality()
-    a = _watch(session, exact(t0), quality)
-    b = _watch(session, exact(t1), quality)
+    return _changed(
+        _watch(session, exact(t0), quality), _watch(session, exact(t1), quality)
+    )
+
+
+def _changed(a: _Seen, b: _Seen) -> ChangedSet:
+    """The changed set between two instants, from what each painted
+    (:func:`changed_between`).
+    """
     changed = set(a.versions).symmetric_difference(b.versions)
     undecided: set[str] = set()
     for name in set(a.versions) & set(b.versions):
@@ -756,6 +822,49 @@ def changed_between(
     changed |= _reordered(a.order, b.order)
     camera = not a.camera.same(b.camera)
     return ChangedSet(frozenset(changed), frozenset(undecided), camera)
+
+
+def moved_between(
+    session: Session,
+    t0: Fraction | float,
+    t1: Fraction | float,
+    quality: str | None = None,
+) -> Mapping[str, float]:
+    """How far each drawable painted at both ``t0`` and ``t1`` moved between
+    their frames drawn at ``quality``, for a session on any draw path, read
+    from the record and never from pixels: a frame painted from an earlier
+    state paints the earlier place, so no painted box is read.
+
+    A drawable's move is the largest shift of any side of the box of what
+    it paints itself (a leaf's own draw, none of its children's; a surface's
+    faces), in pixels of the frame at ``quality`` (the size the scene was
+    executed at when ``None``), each box kept to the frame. A media object
+    whose content identity differs between the instants (the digest of the
+    frame on display's decoded pixels, as its asset's manifest lists it, not
+    the frame's index) moved by ``math.inf``. A drawable that paints nothing
+    at one of the instants, or is drawn at one only, has no move and is not
+    listed. The camera moving moves every drawable's box.
+    """
+    return _moved(
+        _watch(session, exact(t0), quality), _watch(session, exact(t1), quality)
+    )
+
+
+def _moved(a: _Seen, b: _Seen) -> dict[str, float]:
+    """The moved set between two instants, from what each painted
+    (:func:`moved_between`), at one size.
+    """
+    assert None in (a.size, b.size) or a.size == b.size, (a.size, b.size)
+    moved: dict[str, float] = {}
+    for name in sorted(set(a.ink) & set(b.ink)):
+        before, after = a.ink[name], b.ink[name]
+        if before is None or after is None:
+            continue
+        if a.content.get(name) != b.content.get(name):
+            moved[name] = math.inf
+            continue
+        moved[name] = max(abs(x - y) for x, y in zip(before, after, strict=True))
+    return moved
 
 
 def _reordered(first: Sequence[str], second: Sequence[str]) -> set[str]:
@@ -841,6 +950,39 @@ def _render_grid(
     return fps, tuple(instants), tuple(plays)
 
 
+class _Watches:
+    """What a session's frames at the last few instants asked paint, noted
+    from the record at one quality (:func:`_watch`), kept by instant: the
+    changed set and the moved set of a pair of frames read both frames, and
+    consecutive pairs share one. Nothing is kept past a change of the
+    session's record.
+    """
+
+    #: Instants kept.
+    keep = 4
+
+    def __init__(self, session: Session, quality: str | None) -> None:
+        self.session = session
+        self.quality = quality
+        self._record: Record | None = None
+        self._kept: OrderedDict[Fraction, _Seen] = OrderedDict()
+
+    def seen(self, t: Fraction) -> _Seen:
+        record = self.session.record
+        if record is not self._record:
+            self._kept.clear()
+            self._record = record
+        found = self._kept.get(t)
+        if found is None:
+            found = _watch(self.session, t, self.quality)
+            self._kept[t] = found
+            while len(self._kept) > self.keep:
+                self._kept.popitem(last=False)
+        else:
+            self._kept.move_to_end(t)
+        return found
+
+
 class SessionFrames:
     """A session's frames as a render writes them (``arachne_compare.Frames``):
     each play's frames of the global grid at the frame rate the render draws
@@ -878,7 +1020,14 @@ class ReplayMaps:
     chooses the ids it examines; :meth:`map` examines them on one side, so
     an id chosen for what one side shows is examined on the other too.
     :meth:`changed` is the candidate's changed set between two of its
-    frames, the comparator's ``changed``.
+    frames, the comparator's ``changed``, and :meth:`moved` its moved set
+    (:func:`moved_between`), the comparator's ``moved``.
+
+    A footprint :meth:`map` gives is ``whole`` when the box of what its
+    drawable paints, unclipped, lies inside the frame and meets the box of
+    no other drawable the frame lists (:func:`drawables`): nothing else can
+    hide any of it or be drawn over it, so the pixels its removal changes
+    are its whole picture. Otherwise ``whole`` is ``None``: not known.
     """
 
     def __init__(
@@ -890,6 +1039,7 @@ class ReplayMaps:
             "reference": SessionFrames(reference, quality),
             "candidate": SessionFrames(candidate, quality),
         }
+        self._watches = _Watches(candidate, quality)
 
     def boxes(self, frame: int) -> tuple[Mapping[str, Box], Mapping[str, Box]]:
         return (
@@ -907,16 +1057,51 @@ class ReplayMaps:
 
     def map(self, side: str, frame: int, ids: Sequence[str] | None) -> ObjectMap:
         session = self.sessions[side]
-        t = self.frames[side].instant(frame)
+        t = exact(self.frames[side].instant(frame))
         if ids is None:
             ids = list(drawables(session, t, self.quality))
-        return object_map(session, t, ids, self.quality)
+        seen = _draw(session, t, self.quality, ids, watch=True)
+        return _alone_whole(_map(session, t, self.quality, seen, ids), seen)
 
     def changed(self, i: int, j: int) -> ChangedSet:
         frames = self.frames["candidate"]
-        return changed_between(
-            self.sessions["candidate"], frames.instant(i), frames.instant(j)
+        return _changed(
+            self._watches.seen(exact(frames.instant(i))),
+            self._watches.seen(exact(frames.instant(j))),
         )
+
+    def moved(self, i: int, j: int) -> Mapping[str, float]:
+        frames = self.frames["candidate"]
+        return _moved(
+            self._watches.seen(exact(frames.instant(i))),
+            self._watches.seen(exact(frames.instant(j))),
+        )
+
+
+def _alone_whole(found: ObjectMap, seen: _Seen) -> ObjectMap:
+    """``found`` with each footprint ``whole`` whose drawable's box, as
+    ``seen`` noted it, lies inside the frame and meets no other drawable's
+    box there (:class:`ReplayMaps`).
+    """
+    boxes = {name: box for name, box in seen.boxes.items() if box != _NO_BOX}
+    objects = {}
+    for name, footprint in found.objects.items():
+        box = boxes.get(name)
+        if (
+            box is not None
+            and seen.inside.get(name, False)
+            and not any(
+                _meets(box, other) for key, other in boxes.items() if key != name
+            )
+        ):
+            footprint = replace(footprint, whole=True)
+        objects[name] = footprint
+    return ObjectMap(found.size, objects, complete=found.complete)
+
+
+def _meets(a: Box, b: Box) -> bool:
+    """Whether two half-open boxes share a pixel."""
+    return bool(a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3])
 
 
 #: Why a frame has no report of its own (:class:`ReportUnavailable`).
@@ -1101,10 +1286,16 @@ def _unreportable(session: Session, quality: str | None) -> ReportUnavailable | 
 
 
 def _reported(
-    session: Session, t: Fraction, quality: str | None, parts: bool
+    session: Session,
+    t: Fraction,
+    quality: str | None,
+    parts: bool,
+    watched: Callable[[Fraction], _Seen] | None = None,
 ) -> tuple[np.ndarray | None, ReportedFrame | ReportUnavailable]:
     """The frame at ``t`` drawn by the core, and its report or why there is
-    none; the pixels are ``None`` where nothing was drawn.
+    none; the pixels are ``None`` where nothing was drawn. ``watched`` gives
+    what the record paints at an instant at ``quality`` (:func:`_watch`), as
+    a caller keeps it.
     """
     from arachne.compose.session import refuse_pictures
     from arachne.lint.raised import RaisedFinding
@@ -1127,11 +1318,15 @@ def _reported(
     pixels, answer = found
     if isinstance(answer, ReportUnavailable):
         return found
-    return pixels, _contained(session, t, quality, answer)
+    return pixels, _contained(session, t, quality, answer, watched)
 
 
 def _contained(
-    session: Session, t: Fraction, quality: str | None, answer: ReportedFrame
+    session: Session,
+    t: Fraction,
+    quality: str | None,
+    answer: ReportedFrame,
+    watched: Callable[[Fraction], _Seen] | None = None,
 ) -> ReportedFrame:
     """``answer`` with a footprint ``whole`` only where the box of what its
     drawable paints, unclipped, lies inside the frame, as the record says
@@ -1142,7 +1337,10 @@ def _contained(
     under is; one noted nowhere is not whole.
     """
     try:
-        inside = _watch(session, t, quality).inside
+        if watched is None:
+            inside = _watch(session, t, quality).inside
+        else:
+            inside = watched(t).inside
     except ReplayUnsupported:
         inside = {}
     parents = _parents(session, (t,))
@@ -1483,9 +1681,10 @@ class ReportedMaps:
     is asked whole; :meth:`map` answers ``None`` for a frame with no report,
     whose reason is kept in ``refused`` by side and frame number. Such a
     frame's pixels are the ones its draw made, where it made any.
-    :meth:`changed` is the candidate's changed set between two frames.
-    ``plays`` and ``fps`` are the candidate's. With ``parts``, faces are
-    entries of the maps (:func:`reported_frame`).
+    :meth:`changed` is the candidate's changed set between two frames, and
+    :meth:`moved` its moved set (:func:`moved_between`); neither draws a
+    frame. ``plays`` and ``fps`` are the candidate's. With ``parts``, faces
+    are entries of the maps (:func:`reported_frame`).
     """
 
     #: Frames kept per session.
@@ -1527,6 +1726,14 @@ class ReportedMaps:
         }
         self.plays: Sequence[tuple[int, int]] = self.frames["candidate"].plays
         self.fps: Fraction = self.frames["candidate"].fps
+        # What the record paints at each side's last few instants: a
+        # reported frame reads it, and so do the changed and moved sets.
+        watches = _Watches(reference, quality)
+        if candidate is not reference:
+            watches_candidate = _Watches(candidate, quality)
+        else:
+            watches_candidate = watches
+        self._watches = {"reference": watches, "candidate": watches_candidate}
 
     def _entry(
         self, side: str, frame: int
@@ -1536,9 +1743,10 @@ class ReportedMaps:
         if found is None:
             found = _reported(
                 self.sessions[side],
-                self.frames[side].instant(frame),
+                exact(self.frames[side].instant(frame)),
                 self.quality,
                 self.parts,
+                self._watches[side].seen,
             )
             kept[frame] = found
             while len(kept) > self.keep:
@@ -1581,8 +1789,9 @@ class ReportedMaps:
         """
         session = self.sessions["candidate"]
         frames = self.frames["candidate"]
-        a, b = frames.instant(i), frames.instant(j)
-        found = changed_between(session, a, b)
+        a, b = exact(frames.instant(i)), exact(frames.instant(j))
+        watches = self._watches["candidate"]
+        found = _changed(watches.seen(a), watches.seen(b))
         held: set[str] = set()
         for frame in (i, j):
             held.update(self._held["candidate"].get(frame, ()))
@@ -1599,3 +1808,20 @@ class ReportedMaps:
             return frozenset(out)
 
         return ChangedSet(held_for(found.ids), held_for(found.undecided), found.camera)
+
+    def moved(self, i: int, j: int) -> Mapping[str, float]:
+        """The candidate's moved set between frames ``i`` and ``j``, at the
+        size its frames are drawn at (:func:`moved_between`), by the ids the
+        record gives its drawables. It draws nothing. Where the maps name a
+        surface's faces and the record the surface, or the reverse, the move
+        stays under the record's id: a surface's box and its faces' boxes
+        move apart (a turning globe's box stands while its faces move), so
+        no move is given to another id, and the comparator counts a moved
+        drawable it finds no footprint for as untested.
+        """
+        frames = self.frames["candidate"]
+        watches = self._watches["candidate"]
+        return _moved(
+            watches.seen(exact(frames.instant(i))),
+            watches.seen(exact(frames.instant(j))),
+        )
