@@ -5,10 +5,11 @@ with CE 0.20.1's for every call the sources make.
 
 from __future__ import annotations
 
-import arachne
 import numpy as np
 import pytest
 import sources
+
+import arachne
 
 SIZE = {"pixel_width": 64, "pixel_height": 36}
 COUNTS = {"arrows": 16, "arrows_flat": 16, "points": 50, "spheres": 6}

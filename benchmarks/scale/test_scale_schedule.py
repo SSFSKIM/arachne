@@ -83,7 +83,8 @@ def test_explicit_ids_are_taken_in_the_order_given():
 
 
 @pytest.mark.parametrize(
-    ("first", "expected"), [(0.5, "all"), (1.0, "all"), (1.01, "spread"), (40, "spread")]
+    ("first", "expected"),
+    [(0.5, "all"), (1.0, "all"), (1.01, "spread"), (40, "spread")],
 )
 def test_auto_spreads_a_row_whose_first_frame_is_over_a_second(first, expected):
     assert schedule.chosen("auto", first) == expected

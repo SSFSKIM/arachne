@@ -6,7 +6,7 @@ encoded deltas, the first setting the scene up and each later one moving it.
 
 - ``spheres``: shaded spheres orbiting a centre, engine-authored XF: one
   sphere mesh at ``n`` placements in one ``instances`` record, each frame
-  moving every sphere along its orbit.
+  moving every sphere along its orbit (:class:`SphereRecord`).
 - ``arrows``: an :class:`~arachne.ArrowVectorField` of ``n`` arrows, extracted
   as the core path extracts a scene (its arrows factored and batched,
   :mod:`arachne.frame_ir.instancing`; its geometry snapped,
@@ -14,7 +14,8 @@ encoded deltas, the first setting the scene up and each later one moving it.
 - ``points``: a :class:`~arachne.PMobject` of ``n`` points, one ``points``
   record, extracted the same way, the camera turning about it.
 
-Only the arrows and points scenes need Arachne's extraction; every scene
+The arrows, points and placements are :mod:`sources`', the scenes CE runs
+too. Only the arrows and points scenes need Arachne's extraction; every scene
 needs ``arachne_core`` to encode its frames, except where ``encode`` is
 False (a smoke run without the core: the arrows and points scenes are then
 the batched deltas themselves, the spheres scene its placements).
@@ -27,6 +28,15 @@ from fractions import Fraction
 from typing import Any
 
 import numpy as np
+from sources import (
+    PALETTE,
+    PHI,
+    SPHERE_VIEW,
+    arrow_field,
+    orbit_theta,
+    point_cloud,
+    sphere_placements,
+)
 
 #: The frame's extent in scene units (CE's default at 16:9).
 FRAME = {"frame_width": 14.222222222222221, "frame_height": 8.0}
@@ -69,25 +79,61 @@ def _sphere(lat: int = 8, lon: int = 16) -> tuple[np.ndarray, np.ndarray, np.nda
     return positions, np.array(triangles, dtype=np.uint32), positions.copy()
 
 
-def _orbits(n: int, seed: int = 7) -> tuple[np.ndarray, ...]:
-    rng = np.random.default_rng(seed)
-    radius = 0.6 + 3.2 * np.sqrt(rng.random(n))
-    angle = rng.random(n) * 2.0 * np.pi
-    height = rng.normal(0.0, 0.25, n)
-    speed = 0.35 / np.sqrt(radius)
-    return radius, angle, height, speed
+class SphereRecord:
+    """The sphere field as the core is handed it: one sphere mesh at ``n``
+    placements in one ``instances`` record. :meth:`delta` is a frame id's
+    delta, made from :func:`~sources.sphere_placements` alone: the first one
+    made also states the view and uploads the mesh and the fills.
+    """
 
+    def __init__(self, n: int, *, size: tuple[int, int], light: str) -> None:
+        self.n = n
+        self.size = size
+        self.light = light
+        self.mesh: Any = None
+        self.fill: Any = None
+        self.made = 0
 
-def sphere_placements(n: int, frame: int, scale: float = 0.06) -> np.ndarray:
-    """Each sphere's placement at ``frame`` (15 per second of orbit)."""
-    radius, angle, height, speed = _orbits(n)
-    turned = angle + speed * frame / 15.0
-    placements = np.zeros((n, 3, 4))
-    placements[:, 0, 0] = placements[:, 1, 1] = placements[:, 2, 2] = scale
-    placements[:, 0, 3] = radius * np.cos(turned)
-    placements[:, 1, 3] = radius * np.sin(turned)
-    placements[:, 2, 3] = height
-    return placements
+    def delta(self, frame: int) -> Any:
+        """Frame id ``frame``'s delta, a ``FrameDelta``."""
+        import arachne_core as ac
+
+        n = self.n
+        delta = ac.FrameDelta(t=(frame, 15), seq=self.made)
+        first = self.made == 0
+        if first:
+            delta.set_view(
+                pixel_width=self.size[0],
+                pixel_height=self.size[1],
+                camera="three_d",
+                phi=SPHERE_VIEW["phi"],
+                theta=SPHERE_VIEW["theta"],
+                zoom=1.0,
+                background=(0.0, 0.0, 0.0, 1.0),
+                light_model=LIGHTS[self.light],
+                **FRAME,
+            )
+            positions, triangles, normals = _sphere()
+            self.mesh = delta.upload_mesh(positions, triangles, normals=normals)
+            palette = np.array([[*rgb, 1.0] for rgb in PALETTE])
+            self.fill = delta.upload_paint(palette[np.arange(n) % len(palette)])
+        delta.set_record(
+            "instances",
+            1,
+            1,
+            shape=self.mesh,
+            placements=sphere_placements(n, frame),
+            instance_fill=self.fill,
+            instance_stroke=self.fill,
+            objects=np.arange(1, n + 1, dtype=np.uint32),
+            fill=(1.0, 1.0, 1.0, 1.0),
+            space="world",
+            shade_in_3d=True,
+        )
+        if first:
+            delta.set_order([("moving", 1, 0)])
+        self.made += 1
+        return delta
 
 
 def spheres(
@@ -97,46 +143,8 @@ def spheres(
     if not encode:
         built.frames = [sphere_placements(n, k) for k in range(frames)]
         return built
-    import arachne_core as ac
-
-    palette = np.array(
-        [[0.36, 0.58, 0.92, 1.0], [0.95, 0.55, 0.25, 1.0], [0.45, 0.8, 0.5, 1.0]]
-    )
-    rows = palette[np.arange(n) % len(palette)]
-    positions, triangles, normals = _sphere()
-    mesh = fill = None
-    for k in range(frames):
-        delta = ac.FrameDelta(t=(k, 15), seq=k)
-        if k == 0:
-            delta.set_view(
-                pixel_width=size[0],
-                pixel_height=size[1],
-                camera="three_d",
-                phi=1.05,
-                theta=-1.2,
-                zoom=1.0,
-                background=(0.0, 0.0, 0.0, 1.0),
-                light_model=LIGHTS[light],
-                **FRAME,
-            )
-            mesh = delta.upload_mesh(positions, triangles, normals=normals)
-            fill = delta.upload_paint(rows)
-        delta.set_record(
-            "instances",
-            1,
-            1,
-            shape=mesh,
-            placements=sphere_placements(n, k),
-            instance_fill=fill,
-            instance_stroke=fill,
-            objects=np.arange(1, n + 1, dtype=np.uint32),
-            fill=(1.0, 1.0, 1.0, 1.0),
-            space="world",
-            shade_in_3d=True,
-        )
-        if k == 0:
-            delta.set_order([("moving", 1, 0)])
-        built.frames.append(delta.to_bytes())
+    record = SphereRecord(n, size=size, light=light)
+    built.frames = [record.delta(k).to_bytes() for k in range(frames)]
     return built
 
 
@@ -165,13 +173,13 @@ def _extracted(
     # Arrows and points are not shaded: ``light`` does not reach them.
     del light
     with tempconfig({"pixel_width": size[0], "pixel_height": size[1]}):
-        camera = Camera() if flat else ThreeDCamera(phi=1.05, theta=-np.pi / 2)
+        camera = Camera() if flat else ThreeDCamera(phi=PHI, theta=orbit_theta(0))
         stream, batches, canonical = FrameStream(), Instancing(), Canonical()
         groups = [("moving", [mobject])]
         with batching() as tally:
             for k in range(frames):
                 if not flat:
-                    camera.set_theta(-np.pi / 2 + 0.01 * k)
+                    camera.set_theta(orbit_theta(k))
                 grid = frame_grid(camera)
                 with canonical_order(camera, grid):
                     made = stream.frame(camera, groups, t=Fraction(k, 15))
@@ -196,14 +204,9 @@ def arrows(
     encode: bool = True,
     flat: bool = False,
 ) -> Built:
-    from arachne import ArrowVectorField
+    import arachne
 
-    side = max(2, round(np.sqrt(n)))
-    field_ = ArrowVectorField(
-        lambda p: np.array([np.sin(p[1]) + 0.3, np.cos(p[0]), 0.0]) * 0.5,
-        x_range=[-6.5, 6.5, 13.0 / (side - 1)],
-        y_range=[-3.6, 3.6, 7.2 / (side - 1)],
-    )
+    field_ = arrow_field(arachne, n)
     return _extracted(
         "arrows_flat" if flat else "arrows",
         field_,
@@ -226,14 +229,9 @@ def arrows_flat(
 def points(
     n: int, frames: int, *, size: tuple[int, int], light: str, encode: bool = True
 ) -> Built:
-    from arachne import PMobject
+    import arachne
 
-    rng = np.random.default_rng(11)
-    cloud = PMobject(stroke_width=2)
-    at = rng.normal(0.0, 1.0, (n, 3)) * np.array([2.2, 1.4, 0.8])
-    rgbas = np.ones((n, 4))
-    rgbas[:, :3] = 0.5 + 0.5 * np.tanh(at / 2.0)
-    cloud.add_points(at, rgbas=rgbas)
+    cloud = point_cloud(arachne, n)
     return _extracted("points", cloud, n, frames, size=size, light=light, encode=encode)
 
 
