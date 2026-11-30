@@ -73,15 +73,17 @@ fn path(slot: u32, points: Vec<[f64; 3]>, source: &[(u32, &str)]) -> (Shape, Rec
     let mut r = Record::new(RecordKind::Path, slot, 100 + slot);
     r.geometry.shape_a = Some(shape.key());
     r.depth.space = Space::World;
-    r.source = vec![
-        source
-            .iter()
-            .map(|(token, class)| SourceNode {
-                token: *token,
-                class: (*class).into(),
-            })
-            .collect(),
-    ];
+    if !source.is_empty() {
+        r.source = vec![
+            source
+                .iter()
+                .map(|(token, class)| SourceNode {
+                    token: *token,
+                    class: (*class).into(),
+                })
+                .collect(),
+        ];
+    }
     (shape, r)
 }
 
@@ -286,8 +288,11 @@ fn label_over_a_stroke_pair() -> Scene {
     }
 }
 
-/// The scenes, by name, and whether strokes carrying an own share cross their labels' boxes.
-fn scenes() -> [(&'static str, fn() -> Scene, bool); 3] {
+/// A scene by name, and whether strokes carrying an own share cross its label's box.
+type Named = (&'static str, fn() -> Scene, bool);
+
+/// The scenes.
+fn scenes() -> [Named; 3] {
     [
         ("a label in a cube", label_in_a_cube, false),
         (
