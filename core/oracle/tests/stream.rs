@@ -9,7 +9,7 @@ use arachne_core::xf::{
     PreProjected, Record, RecordKind, Shape, ShapeData, Space, Stops, XF_VERSION, wire,
 };
 use arachne_oracle::out::{STATUS_DECIDED, STATUS_UNABLE};
-use arachne_oracle::stream::{KNOWN_XF, Reason, State};
+use arachne_oracle::stream::{KNOWN_XF, OWED_XF, Reason, State};
 use common::*;
 
 /// A filled square path in slot `slot` and its shape.
@@ -32,11 +32,18 @@ fn opaque(kind: RecordKind, slot: u32) -> Record {
 }
 
 #[test]
-fn the_oracle_reads_the_xf_version_the_core_writes() {
-    // An XF change updates the oracle in the same change: this fails until it does.
-    // The oracle reads XF 1.5's source section itself, whatever minor the shared reader writes.
+fn the_oracle_reads_or_owes_every_xf_minor_the_core_writes() {
+    // An XF change updates the oracle in the same change: this fails until it does. A minor past
+    // what the oracle reads is taken up by reading it, or by listing it as owed (`OWED_XF`), which
+    // refuses a delta of it by name. The oracle reads XF 1.5's source section itself.
     assert_eq!(KNOWN_XF, (1, 5));
-    assert!(KNOWN_XF.0 == XF_VERSION.0 && KNOWN_XF.1 >= XF_VERSION.1);
+    assert_eq!(KNOWN_XF.0, XF_VERSION.0);
+    for minor in KNOWN_XF.1 + 1..=XF_VERSION.1 {
+        assert!(
+            OWED_XF.iter().any(|(owed, _)| *owed == minor),
+            "XF 1.{minor} is neither read nor owed"
+        );
+    }
 }
 
 #[test]
