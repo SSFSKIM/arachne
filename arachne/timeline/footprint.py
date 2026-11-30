@@ -81,7 +81,7 @@ from arachne.camera.projection import (
     record_view,
     render_mapping_centre,
 )
-from arachne.frame_ir.contributors import LiveFrame
+from arachne.frame_ir.contributors import LiveFrame, PixelContributors
 from arachne.frame_ir.extract import FrameStream
 from arachne.frame_ir.painter import camera_path, fell_back
 from arachne.mobject.mobject import Mobject
@@ -1165,7 +1165,12 @@ class ReportedFrame:
     leaf. ``map`` is complete: a
     footprint for every drawable the frame's stream orders, a pixel in it
     where a leaf of the drawable is reported shown, and examined and empty
-    where none is (:func:`reported_frame`). ``overlay`` holds the drawables
+    where none is (:func:`reported_frame`). ``core_map`` is the map of
+    ``core_pixels``, from the same draw's report: the core's own leaves
+    before Cairo's overlay is composited over them, reduced as ``map`` is,
+    so a surface under an opaque overlay leaf is shown there, and a
+    drawable of ``overlay`` is examined and empty; it is ``map`` itself
+    where the frame has no overlay leaf. ``overlay`` holds the drawables
     Cairo painted over the core's frame (fixed in the frame, images, fills
     through a background image). ``deltas`` holds every XF delta the draw
     handed the core, in order, their geometry snapped: one, or one per
@@ -1194,6 +1199,7 @@ class ReportedFrame:
     pixels: np.ndarray = field(repr=False)
     core_pixels: np.ndarray = field(repr=False)
     map: ObjectMap = field(repr=False)
+    core_map: ObjectMap = field(repr=False)
     overlay: frozenset[str]
     delta: Delta = field(repr=False)
     deltas: tuple[Delta, ...] = field(repr=False)
@@ -1328,8 +1334,9 @@ def _contained(
     answer: ReportedFrame,
     watched: Callable[[Fraction], _Seen] | None = None,
 ) -> ReportedFrame:
-    """``answer`` with a footprint ``whole`` only where the box of what its
-    drawable paints, unclipped, lies inside the frame, as the record says
+    """``answer`` with a footprint ``whole``, in its map and its core's map,
+    only where the box of what its drawable paints, unclipped, lies inside
+    the frame, as the record says
     (:func:`_watch`). Where the record's draw and the core's split a
     drawable differently (a surface drawn face by face on Cairo, or by a
     camera's own captures), a drawable the record does not note is inside
@@ -1359,17 +1366,20 @@ def _contained(
             False,
         )
 
-    objects = {}
-    for name, footprint in answer.map.objects.items():
-        owner = footprint.parent if footprint.parent is not None else name
-        if owner not in decided:
-            decided[owner] = noted(owner)
-        if footprint.whole and not decided[owner]:
-            footprint = replace(footprint, whole=False)
-        objects[name] = footprint
-    return replace(
-        answer, map=ObjectMap(answer.map.size, objects, complete=answer.map.complete)
-    )
+    def contained(found: ObjectMap) -> ObjectMap:
+        objects = {}
+        for name, footprint in found.objects.items():
+            owner = footprint.parent if footprint.parent is not None else name
+            if owner not in decided:
+                decided[owner] = noted(owner)
+            if footprint.whole and not decided[owner]:
+                footprint = replace(footprint, whole=False)
+            objects[name] = footprint
+        return ObjectMap(found.size, objects, complete=found.complete)
+
+    found = contained(answer.map)
+    core_map = found if answer.core_map is answer.map else contained(answer.core_map)
+    return replace(answer, map=found, core_map=core_map)
 
 
 def _no_static(play: PlayRecord) -> None:
@@ -1423,7 +1433,7 @@ def _draw_reported(
             sent,
         )
     try:
-        found, overlay, agree = _report_map(painter, drawing.record, parts)
+        found, core_map, overlay, agree = _report_map(painter, drawing.record, parts)
     except LiveFrame as error:
         return pixels, ReportUnavailable("partial_capture", str(error), sent)
     core_pixels = pixels
@@ -1452,6 +1462,7 @@ def _draw_reported(
         pixels=pixels,
         core_pixels=core_pixels,
         map=found,
+        core_map=core_map,
         overlay=overlay,
         delta=delta,
         deltas=sent,
@@ -1518,12 +1529,16 @@ def _slot_ids(painter: CorePainter, record: Record) -> dict[int, str]:
 
 def _report_map(
     painter: CorePainter, record: Record, parts: bool
-) -> tuple[ObjectMap, frozenset[str], bool]:
+) -> tuple[ObjectMap, ObjectMap, frozenset[str], bool]:
     """The complete map of the painter's last frame from its report, read in
-    tiles, the drawables of its overlay, by ``record``'s stable ids, and
+    tiles; the core's own map of that frame, from its report before Cairo's
+    overlay leaves are composited over it (the map itself where the frame
+    has none); the drawables of its overlay, by ``record``'s stable ids; and
     whether the stream's object table names every drawable of the frame as
     the map does.
     """
+    from arachne.frame_ir import contributors
+
     state = painter.state
     view = state.view
     assert view is not None
@@ -1543,82 +1558,131 @@ def _report_map(
         held.setdefault(stable, line or None)
         if parts and state.records[slot].kind == "face_group":
             groups.setdefault(stable, []).append(part)
-    overlay = frozenset(
-        objects[slot][0] for _, slot, _ in painter.core.overlay_entries()
-    )
-    shown: dict[str, list[int]] = {}
-    hidden: set[str] = set()
-    edge: set[str] = set()
-    last_x, last_y = width - 1, height - 1
+    entries = painter.core.overlay_entries()
+    overlay = frozenset(objects[slot][0] for _, slot, _ in entries)
+    composed = _Reduction(width, height, objects, groups, held)
+    core = _Reduction(width, height, objects, groups, held) if entries else None
+    reasons = contributors.round_cap_dots(painter.core) if entries else {}
     for y0 in range(0, height, _TILE):
         for x0 in range(0, width, _TILE):
             box = (x0, y0, min(x0 + _TILE, width), min(y0 + _TILE, height))
-            for (x, y), pixel in painter.contributors(box).items():
-                here: set[str] = set()
-                seen_here: set[str] = set()
-                leaves = pixel.leaves
-                owners = [objects.get(leaf.object, (leaf.id,))[0] for leaf in leaves]
-                mixed = len({o for o in owners if o is not None}) > 1
-                for index, (leaf, owner) in enumerate(zip(leaves, owners, strict=True)):
-                    if owner is None:
-                        continue
-                    held.setdefault(owner, None)
-                    face = f"{owner}/{leaf.part}" if owner in groups else None
-                    here.add(owner)
+            composed.add(painter.contributors(box))
+            if core is not None:
+                # The core's own leaves, as the painter reads them before it
+                # composites the overlay's over them.
+                core.add(
+                    contributors.with_reasons(
+                        contributors.from_core(
+                            painter.core.contributors(*box), state.objects
+                        ),
+                        reasons,
+                    )
+                )
+    found = composed.map(height, width)
+    return (
+        found,
+        found if core is None else core.map(height, width),
+        overlay,
+        agree,
+    )
+
+
+class _Reduction:
+    """A frame's report reduced to footprints tile by tile
+    (:func:`_report_map`): where each drawable, and with ``groups`` each of
+    their faces, is shown, and whether it is hidden by another drawable or
+    lies on the frame's outermost rows or columns.
+    """
+
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        objects: Mapping[int, tuple[str, str]],
+        groups: Mapping[str, list[int]],
+        held: Mapping[str, str | None],
+    ) -> None:
+        self.width, self.height = width, height
+        self.objects = objects
+        self.groups = groups
+        self.held = dict(held)
+        self.shown: dict[str, list[int]] = {}
+        self.hidden: set[str] = set()
+        self.edge: set[str] = set()
+
+    def add(self, found: Mapping[tuple[int, int], PixelContributors]) -> None:
+        objects, groups, held = self.objects, self.groups, self.held
+        shown, hidden, edge = self.shown, self.hidden, self.edge
+        width = self.width
+        last_x, last_y = width - 1, self.height - 1
+        for (x, y), pixel in found.items():
+            here: set[str] = set()
+            seen_here: set[str] = set()
+            leaves = pixel.leaves
+            owners = [objects.get(leaf.object, (leaf.id,))[0] for leaf in leaves]
+            mixed = len({o for o in owners if o is not None}) > 1
+            for index, (leaf, owner) in enumerate(zip(leaves, owners, strict=True)):
+                if owner is None:
+                    continue
+                held.setdefault(owner, None)
+                face = f"{owner}/{leaf.part}" if owner in groups else None
+                here.add(owner)
+                if face is not None:
+                    here.add(face)
+                if leaf.shown:
+                    seen_here.add(owner)
                     if face is not None:
-                        here.add(face)
-                    if leaf.shown:
-                        seen_here.add(owner)
-                        if face is not None:
-                            seen_here.add(face)
-                        continue
-                    if face is not None:
-                        hidden.add(face)
-                    # Hidden by another drawable (one above it, or one beside
-                    # it where the sub-samples order the leaves both ways),
-                    # not by itself alone.
-                    if (pixel.crossing and mixed) or any(
-                        other is not None and other != owner
-                        for other in owners[index + 1 :]
-                    ):
-                        hidden.add(owner)
-                at = y * width + x
-                for shown_name in seen_here:
-                    shown.setdefault(shown_name, []).append(at)
-                hidden |= here - seen_here
-                if x in (0, last_x) or y in (0, last_y):
-                    edge |= here
-    footprints: dict[str, Footprint] = {}
-    entries: list[tuple[str, str | None, str | None]] = []
-    for name, source in held.items():
-        entries.append((name, None, source))
-        entries.extend(
-            (f"{name}/{part}", name, source)
-            for part in sorted(set(groups.get(name, ())))
-        )
-    for name, parent, source in entries:
-        found = shown.get(name)
-        if not found:
+                        seen_here.add(face)
+                    continue
+                if face is not None:
+                    hidden.add(face)
+                # Hidden by another drawable (one above it, or one beside
+                # it where the sub-samples order the leaves both ways),
+                # not by itself alone.
+                if (pixel.crossing and mixed) or any(
+                    other is not None and other != owner
+                    for other in owners[index + 1 :]
+                ):
+                    hidden.add(owner)
+            at = y * width + x
+            for shown_name in seen_here:
+                shown.setdefault(shown_name, []).append(at)
+            hidden |= here - seen_here
+            if x in (0, last_x) or y in (0, last_y):
+                edge |= here
+
+    def map(self, height: int, width: int) -> ObjectMap:
+        footprints: dict[str, Footprint] = {}
+        entries: list[tuple[str, str | None, str | None]] = []
+        for name, source in self.held.items():
+            entries.append((name, None, source))
+            entries.extend(
+                (f"{name}/{part}", name, source)
+                for part in sorted(set(self.groups.get(name, ())))
+            )
+        for name, parent, source in entries:
+            found = self.shown.get(name)
+            if not found:
+                footprints[name] = Footprint(
+                    _NO_BOX,
+                    np.zeros((0, 0), dtype=bool),
+                    parent=parent,
+                    source=source,
+                    whole=False,
+                )
+                continue
+            ys, xs = np.divmod(np.asarray(found, dtype=np.int64), width)
+            box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+            mask = np.zeros((box[3] - box[1], box[2] - box[0]), dtype=bool)
+            mask[ys - box[1], xs - box[0]] = True
             footprints[name] = Footprint(
-                _NO_BOX,
-                np.zeros((0, 0), dtype=bool),
+                box,
+                mask,
                 parent=parent,
                 source=source,
-                whole=False,
+                whole=name not in self.hidden and name not in self.edge,
             )
-            continue
-        ys, xs = np.divmod(np.asarray(found, dtype=np.int64), width)
-        box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
-        mask = np.zeros((box[3] - box[1], box[2] - box[0]), dtype=bool)
-        mask[ys - box[1], xs - box[0]] = True
-        footprints[name] = Footprint(
-            box,
-            mask,
-            parent=parent,
-            source=source,
-            whole=name not in hidden and name not in edge,
-        )
-    return ObjectMap((height, width), footprints, complete=True), overlay, agree
+        return ObjectMap((height, width), footprints, complete=True)
 
 
 def _parents(session: Session, instants: Iterable[Fraction]) -> dict[str, str]:
