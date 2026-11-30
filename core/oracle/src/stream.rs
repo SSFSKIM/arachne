@@ -23,6 +23,15 @@ use crate::source::{Section, Unread, WireDelta};
 /// cannot know.
 pub const KNOWN_XF: (u16, u16) = (1, 5);
 
+/// The minors past [`KNOWN_XF`] the core writes, each with what it carries: the contract has no
+/// rule for them yet (§11, "Owed"), so a delta of one is refused as `xf_newer`, by name, and none
+/// of it is read. A minor the core writes that is neither read nor listed here is a change the
+/// oracle has not taken up (`tests/stream.rs` holds it).
+pub const OWED_XF: &[(u16, &str)] = &[
+    (6, "a face group's corner normals"),
+    (7, "an instances record's members"),
+];
+
 /// The feature bits the oracle knows (contract §11): bit 0, a background-image fill (Cairo's), and
 /// bit 1, a pre-projected tail.
 pub const KNOWN_BITS: u64 = FEATURE_BACKGROUND_IMAGE | FEATURE_PRE_PROJECTED;
@@ -536,9 +545,13 @@ impl State {
             return out;
         }
         if let Some(v) = self.newer {
+            let owed = OWED_XF
+                .iter()
+                .find(|(minor, _)| v.0 == KNOWN_XF.0 && *minor == v.1)
+                .map_or(String::new(), |(_, what)| format!(", which carries {what}"));
             out.push(Refusal::new(
                 Reason::XfNewer,
-                format!("a delta of XF {}.{} was applied", v.0, v.1),
+                format!("a delta of XF {}.{} was applied{owed}", v.0, v.1),
             ));
         }
         let Some(view) = &self.view else {
