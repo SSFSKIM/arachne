@@ -121,6 +121,7 @@ Elsewhere, Cairo's rules that this text relies on are restated in full.
 | `point_blocks@3` | 3 | a point is CE's square block of whole pixels (replaces @2; the change is stated in §3) | |
 | `cell_presence@1` | 4 | a path fragment covers a sample where its cell byte is not 0 | |
 | `guard_chords@1` | 4 | curves far beyond the frame drawn as chords | |
+| `instance_members@1` | 4 | an instances record's member draws its prototype by that prototype's paint block, at its own stroke width | |
 | `curve_key@1` | 5 | the key along a curve's centreline | |
 | `fringe_key@1` | 5 | a sloped plane-keyed layer read at its outline beyond the outline | |
 | `facing_plane@1` | 5 | camera-facing records and points keyed on the plane facing the camera | |
@@ -145,9 +146,10 @@ Elsewhere, Cairo's rules that this text relies on are restated in full.
 | `unit_merge@1` | 9 | one surface's non-overlapping masks composite as one unit | |
 | `resolve_select@1` | 9 | which resolve a pixel takes | |
 | `cairo_premultiply@1` | 9 | a straight colour to premultiplied bytes | |
-| `paint_rows@1` | 9 | which colour rows a layer paints with, and how a paint blend mixes them | |
+| `paint_rows@2` | 9 | which colour rows a layer paints with, and how a paint blend mixes them (replaces @1; the change is stated in §9) | |
 | `cairo_linear_gradient@1` | 9 | a gradient's bytes at a pixel | |
 | `ce_shading@1` | 9 | CE's two lit stops of a shaded path; lit mesh corners | |
+| `corner_normals@1` | 9 | XF 1.6's corner normals of a face group are read and move nothing the oracle decides | |
 | `label_placement@2` | 10 | where a camera-facing label sits among what covers it (replaces @1; the change is stated in §10) | `label_rule_open`, by cause (§10) |
 | `label_classes@2` | 10 | which sources are lines and which are surfaces (replaces @1; the change is stated in §10) | `label_rule_open`, by cause (§10) |
 
@@ -495,9 +497,34 @@ background stroke, fill, stroke. Their `sub` is `3 i + k` (`k` = 0, 1, 2) for th
 - an instances record's member `i`;
 - `i = 0` for a face of a face group, since each face is its own order entry.
 
+**Members (`instance_members@1`).** An instances record's prototypes are its own shape and paint
+block, prototype 0, then each of its parts (XF 1.7), prototype `j` part `j`'s shape and paint
+block: `k = 1 + len(parts)` of them. Its member `i` is prototype `i mod k`:
+
+- its shape, a path, placed by `compose(placements[i], record)` (§2);
+- painted by that prototype's paint block: its rows by `paint_rows@2` (§9), its joint and cap
+  (§8), its background-stroke width, and its stroke width, which is `widths[i]` where the record
+  carries widths and the block's own where it does not;
+- drawn, keyed and judged as that path drawn with that block alone would be, in the record's place
+  in the order, its layers' `sub` `3 i + k`. A member's curve key (`curve_key@1`) reads its own
+  widths, not the record's. Members tie in order, each above the one before.
+
+Apply refuses as invalid XF (§11): a members bit (feature bit 2) that disagrees with whether the
+record carries parts or widths, on a record of any kind; widths other than one per placement, or
+one not finite and at least 0; parts where prototype 0 is not a path; a part whose shape is
+neither held nor uploaded, or is not a path; and placements that are not whole groups of `k`. Each
+part's paint block is refused as the record's own block would be in its place (§11's list), so a
+member's gradient is the core's refusal and a shaded part under soft diffuse light is owed.
+
+[Rests on: `instance::path_members`, `instance::prototypes`, `stream::part_refusal`, the instances
+checks of `Stream::apply`; `tests/instances.rs::a_run_of_arrows_draws_what_its_shafts_and_tips_draw_as_records`,
+`::parts_travel_on_the_wire_and_are_checked_when_applied`,
+`::a_prototype_s_paint_in_a_table_of_one_stop_draws_as_the_stop`,
+`::a_prototype_s_paint_in_a_table_of_no_stops_draws_as_a_record_s`.]
+
 A layer draws nothing in any of these cases:
 
-- it has no colour rows (`paint_rows@1`, §9);
+- it has no colour rows (`paint_rows@2`, §9);
 - its solid colour paints nothing (`alpha_round@1`);
 - its gradient is clear;
 - it is a stroke whose width in frame units, `w`, is not above 0, or is NaN.
@@ -1771,8 +1798,8 @@ mapped (§4).
 **`width_in_scene_units@1`.**
 
 - The width is CE's stroke width times the view's `cairo_line_width_multiple`, in frame units, as
-  Cairo strokes in user space. CE's stroke width is the record's, a face's own (XF 1.3), or a paint
-  blend's mix (`paint_rows@1`).
+  Cairo strokes in user space. CE's stroke width is the record's, a face's own (XF 1.3), an
+  instances member's own (`instance_members@1`), or a paint blend's mix (`paint_rows@2`).
 - The frame mapping scales it. The perspective never does.
 - A width not above 0, or NaN, draws nothing.
 
@@ -2082,7 +2109,7 @@ property, not a rule the recompute uses.
 
 These rules give each fragment's premultiplied bytes.
 
-**`paint_rows@1`.** A record's paints are background stroke, fill and stroke. Each is no paint, one
+**`paint_rows@2`.** A record's paints are background stroke, fill and stroke. Each is no paint, one
 straight RGBA colour, two colours, or a paint table's rows. Its widths are the stroke and
 background-stroke widths.
 
@@ -2095,13 +2122,22 @@ background-stroke widths.
 - **A face** of a face group fills with row `i` of the face fill table, strokes with row `i` of the
   face stroke table (if it has one) at its own width (or the record's), and background-strokes with
   the record's rows.
-- **An instances member `i`** fills with row `i` of the member fill table where the record's fill is
-  one colour, and strokes likewise with the member stroke table. Its background stroke is the
-  record's one colour. Otherwise it has no paint.
+- **An instances member `i`** is painted by its prototype's block (`instance_members@1`, §4), each
+  of whose paints is read as a path record's is: one colour, or a paint table of one stop, gives
+  the member row `i` of the member fill table for the fill (of the member stroke table for the
+  stroke); a table of no stops paints nothing; no paint is none. Its background stroke is the
+  block's own rows. A mesh prototype fills each member with its row where the record's fill is one
+  colour, inline or a table of one stop. A gradient is refused (§11).
+- **Change from `paint_rows@1`.** @1 gave a member its row only where the record's paint was one
+  colour inline, so a paint table of one stop painted nothing. Since XF 1.7 the core reads every
+  prototype's paints through their tables, a path prototype's and a mesh prototype's fill alike:
+  a table of one stop paints the member's row, and one of no stops nothing. @2 reads them so, for
+  the record's block and each part's.
 - **One row versus several.** A layer with one row is a solid. A layer with two or more rows is a
   gradient between the record's ends shown for display (§2).
 
-[Rests on: `geometry::drawn_paint`, `mixed`, `rows`; `instance.rs` (members, faces).]
+[Rests on: `geometry::drawn_paint`, `mixed`, `rows`; `instance.rs` (`path_members`,
+`mesh_members`, `one`, faces).]
 
 **`cairo_premultiply@1`.**
 
@@ -2247,6 +2283,24 @@ A shift of two levels in a two-stop gradient whose window spans less than one le
     colour give a solid.
 
 [Rests on: `shade.rs` (`face_stops`, `Light::triangle`), `mesh::transform_normal`.]
+
+**`corner_normals@1`.** XF 1.6 carries a face group's corner normals, four per face. The oracle
+reads them, and apply holds them to what XF states (§11): on a face group alone, four finite ones
+per face. They move nothing the oracle decides:
+
+- **Core rule.** The core reads a face group's corner normals only to light its faces under soft
+  diffuse light, where the face group is `shade_in_3d` under a 3D camera that shades. Nothing else
+  it decides reads them: not a face's coverage, its depth, its place in the order, or whether a
+  layer paints (the light keeps a colour's alpha). Under CE's light it lights a shaded face group
+  by its `normals` (XF 1.2), as before XF 1.6, and an unshaded one is not lit.
+- **Oracle reading.** A face group's coverage, depth and order are decided as without its corner
+  normals. Its colour is what it was: a shaded face group's is not computed (`COLR` kind 0), an
+  unshaded one's is a solid. Under soft diffuse light a shaded face group is owed its colour rule,
+  and its frame is refused whole as `rule_owed` (§11), with or without corner normals.
+
+[Rests on: `Lowering::soft`, `Lowering::face_light`, `Lowering::lit_face_layers`, `Lowering::normals`,
+`Stream::corner_normals`, the corner-normals checks of `Stream::apply`;
+`tests/soft_light.rs::corner_normals_are_refused_where_they_do_not_describe_the_faces`.]
 
 **Point bytes.**
 
@@ -2729,7 +2783,8 @@ row's (witness W27, §12).
   - a path blend of shapes of different lengths;
   - a face group whose points do not divide into its faces.
 - **Unsupported paint:**
-  - a gradient paint without ends on an unshaded path, or on an instances record;
+  - a gradient paint without ends on an unshaded path, or on an instances record (in any of its
+    prototypes' paint blocks, XF 1.7);
   - a dash whose period is not finite and above 0, whose duty is not in `(0, 1]`, or whose phase is
     not finite.
 - **Too large:**
@@ -2751,8 +2806,9 @@ in these cases (overlay entries excluded):
   does not know;
 - the view names a light model it does not know (it knows CE's, code 0, and soft diffuse, code 1);
 - the core refuses the frame (there is nothing to judge);
-- the stream is a delta of a newer XF minor version than 5. It reads deltas of XF major 1 up to
-  minor 5 (minor 5's source section, §10), and cannot know the meaning of a newer minor's skipped
+- the stream is a delta of a newer XF minor version than 7. It reads deltas of XF major 1 up to
+  minor 7 (minor 5's source section, §10; minor 6's corner normals, `corner_normals@1`, §9; minor
+  7's members, `instance_members@1`, §4), and cannot know the meaning of a newer minor's skipped
   fields (`xf_newer`);
 - the view's background is an image smaller than the frame in either dimension (§1);
 - the frame's order holds a record the core draws by a rule this contract does not state yet
@@ -2763,17 +2819,14 @@ Each refusal names the slot, the object, and the kind or bit.
 **Owed.** The core draws these, and this contract states no rule for them yet. Until it does, the
 oracle refuses each by name and reads none of it in part:
 
-- **Soft diffuse light on a shaded path or face group** (`XF.md`, Light): the colour each of its
-  fragments takes, a face group's interpolated over each face from its four corners, a path's
-  taken once at its centroid. Refused as `rule_owed` ("a shaded path or face group under soft
-  diffuse light"). A mesh under soft diffuse light is §9's.
-- **XF 1.6's corner normals**, the normals that light gives a face group's corners, carried in a
-  section after the source section. A delta of minor 6 is `xf_newer`; its section is skipped
-  unread.
-- **XF 1.7's members**: an `instances` record's parts (member `i` drawing prototype `i mod k` with
-  that prototype's paint block) and its members' own stroke widths, carried after the corner
-  normals and marked by feature bit 2. A delta of minor 7 is `xf_newer`, and a record carrying the
-  bit is also refused as `unknown_feature`; its section is skipped unread.
+- **Soft diffuse light on a shaded path or face group** (`XF.md`, Light), an instances record's
+  part included: the colour each of its fragments takes, a face group's interpolated over each
+  face from its four corners (XF 1.6's corner normals, `corner_normals@1`), a path's taken once at
+  its centroid. Refused as `rule_owed` ("a shaded path or face group under soft diffuse light"). A
+  mesh under soft diffuse light is §9's. It stays owed because the soft light is an option a scene
+  selects, not the default look: CE's light is the default, and the verdict is for it. Under the
+  soft light a frame is judged where every shaded record it draws is a mesh, and refused where it
+  draws a shaded path or face group.
 
 When the rules are stated, the reader reads XF up to the minor they cover, one section with its
 rule, never ahead of it.
@@ -2784,8 +2837,13 @@ places the XF specification's *Where each check is made* lists, in its order:
 - **Decode**, by the XF reader both sides share, in the order of the delta's bytes: among its
   checks, bytes that end inside a field, a code the build does not know in the view or a record,
   a shape uploaded under a key other than its content's, an order entry's layer code the build
-  does not know, and the section's codes. The reader checks nothing against what a stream holds,
-  and, but for the section's codes, no part of a delta against another.
+  does not know, and the section's codes; then the later minors' sections: XF 1.6's corner-normals
+  rows (`slot_named_twice`, `slot_not_set`, `row_empty`), XF 1.7's members rows (a slot named
+  twice, a slot that sets no instances record, a row carrying nothing), and a members bit that
+  disagrees with what a record carries. The reader checks nothing against what a stream holds,
+  and, but for the sections' codes, no part of a delta against another. The codes of the sections
+  after the source section are ordinary refusals: the delta alone is refused (`invalid_delta`, as
+  below), and the stream goes on as it stood.
 - **Apply**, against the stream and the delta as a whole: among its checks, a record or the view
   (a background image, say) naming a shape or paint table the stream would not hold after the
   delta, a removal or release of what is not there, an order drawing a slot not set, two display

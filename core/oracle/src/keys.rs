@@ -139,7 +139,8 @@ pub struct CurveKey {
     pub fixed_orientation_centre: Option<[f64; 3]>,
     /// A face group's face ends and face widths, its record's one copy (empty for any other).
     pub faces: FaceLists,
-    /// The stroke and background-stroke widths, and a paint blend's two widths and `mix`.
+    /// The stroke and background-stroke widths its paint block states (an instances member's own,
+    /// `instance_members@1`), and a paint blend's two widths and `mix`.
     pub widths: [f64; 2],
     pub paint_b: Option<[f64; 3]>,
     pub camera: Camera,
@@ -171,7 +172,7 @@ impl CurveKey {
             space: rec.depth.space,
             fixed_orientation_centre: rec.depth.fixed_orientation_centre,
             faces,
-            widths: [rec.paint.stroke_width, rec.paint.background_stroke_width],
+            widths: item.widths,
             paint_b: rec
                 .paint
                 .paint_b

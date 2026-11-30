@@ -270,10 +270,10 @@ u32 text start  u32 text length (into TEXT)
 ```
 
 Reasons: 1 `unknown_kind`, 2 `reserved_kind`, 3 `unknown_feature`, 4 `unknown_light_model`,
-5 `xf_newer` (a delta of an XF minor above 5 at or before the frame, such as XF 1.6's corner normals
-or XF 1.7's members), 6 `invalid_delta`, 7 `no_view`, 8 `core_refuses` (a refusal of the core's own
-list), 9 `stream_refused`, 10 `rule_owed` (a record the core draws by a rule the contract does not
-state yet, contract §11, "Owed"; the text names the case).
+5 `xf_newer` (a delta of an XF minor above 7 at or before the frame), 6 `invalid_delta`, 7 `no_view`,
+8 `core_refuses` (a refusal of the core's own list), 9 `stream_refused`, 10 `rule_owed` (a record
+the core draws by a rule the contract does not state yet, contract §11, "Owed"; the text names the
+case).
 
 - **`invalid_delta`**: the frame's delta is not valid XF and is not applied; the stream keeps what it
   held, and the next frame is judged as usual. It is per frame, on a stream not yet refused.

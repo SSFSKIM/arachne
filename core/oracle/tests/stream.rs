@@ -92,13 +92,14 @@ fn reserved_kinds_unknown_bits_and_light_models_are_refused_by_name() {
     )]);
     assert_eq!(reserved.refused[0].reason, Reason::ReservedKind.code());
 
+    // Bit 3: bits 0 to 2 are XF's (bit 2, members, is XF 1.7's).
     let mut bits = r.clone();
-    bits.features = 4;
+    bits.features = 8;
     let unknown = decide(&[delta(1, Some(view(16, 16)), vec![s.clone()], vec![bits])]);
     assert_eq!(unknown.header.status, STATUS_UNABLE);
     assert_eq!(
         (unknown.refused[0].reason, unknown.refused[0].bits),
-        (Reason::UnknownFeature.code(), 4)
+        (Reason::UnknownFeature.code(), 8)
     );
 
     let mut v = view(16, 16);
@@ -963,6 +964,36 @@ fn apply_10_corner_normals_not_four_finite_ones_per_face() {
         bad.upload_paints = vec![two];
         assert_refused_for(held(), wired(bad), "four finite corner normals per face");
     }
+}
+
+#[test]
+fn a_wire_delta_s_corner_normals_reach_apply_s_checks() {
+    // The oracle's own reader hands apply the corner normals the shared reader read after the
+    // source section: seven for a face group of two faces refuse the delta.
+    let two = rows(2);
+    let (s, mut r) = faces(1, two.key());
+    r.corner_normals = Some(vec![[0.0, 0.0, 1.0]; 7]);
+    let mut bad = next(vec![s], vec![r]);
+    bad.upload_paints = vec![two];
+    let mut state = State::new();
+    state
+        .apply_wire(&arachne_oracle::source::read_delta(&wire::encode_delta(
+            &held(),
+        )))
+        .unwrap();
+    let refused = state
+        .apply_wire(&arachne_oracle::source::read_delta(&wire::encode_delta(
+            &bad,
+        )))
+        .unwrap_err();
+    assert_eq!(refused.reason, Reason::InvalidDelta);
+    assert!(
+        refused
+            .detail
+            .contains("four finite corner normals per face"),
+        "{}",
+        refused.detail
+    );
 }
 
 #[test]

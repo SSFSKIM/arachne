@@ -1,4 +1,4 @@
-//! What each entry of the draw order draws (contract §2, §3, §4, §8, §9's `paint_rows@1`): a
+//! What each entry of the draw order draws (contract §2, §3, §4, §8, §9's `paint_rows@2`): a
 //! mesh's triangles, a path's layers or a points record's blocks, each with the identity its
 //! fragments carry and the inputs the screen shift reads.
 //!
@@ -25,7 +25,7 @@ pub fn rows(paint: &Paint, tables: &HashMap<Key, Stops>) -> Option<Vec<[f64; 4]>
     }
 }
 
-/// The paints and widths a record draws with (`paint_rows@1`).
+/// The paints and widths a record draws with (`paint_rows@2`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawnPaint {
     pub fill: Option<Vec<[f64; 4]>>,
@@ -313,6 +313,10 @@ pub struct PathItem<'a> {
     pub layers: [Option<f64>; 3],
     pub joint: Joint,
     pub cap: Cap,
+    /// The stroke and background-stroke widths its paint block states, in CE's units, before a
+    /// paint blend mixes them: an instances member's prototype's, its stroke at the member's own
+    /// width where the record carries widths (`instance_members@1`).
+    pub widths: [f64; 2],
     pub dash: Option<Dash>,
     /// The record's XF 1.4 joins, for a path record.
     pub joins: Option<Vec<u8>>,
@@ -320,7 +324,7 @@ pub struct PathItem<'a> {
     pub face: bool,
     /// For a face, its record's face lists.
     pub face_lists: Option<FaceLists>,
-    /// Per layer, its straight RGBA rows (`paint_rows@1`), for colour (§9).
+    /// Per layer, its straight RGBA rows (`paint_rows@2`), for colour (§9).
     pub rows: [Option<Vec<[f64; 4]>>; 3],
     /// Whether the camera shades it (`ce_shading@1`).
     pub shaded: bool,
@@ -507,7 +511,7 @@ pub fn items_of<'a>(
                     common(rec.object, placings),
                     0,
                     world,
-                    &paint,
+                    (&paint, Style::of(&rec.paint)),
                     rec.joins.clone(),
                     false,
                     shaded,
@@ -546,7 +550,7 @@ pub fn items_of<'a>(
                     common(rec.object, vec![placing]),
                     0,
                     world,
-                    &paint,
+                    (&paint, Style::of(&rec.paint)),
                     None,
                     true,
                     shaded,
@@ -569,34 +573,48 @@ pub fn items_of<'a>(
                     else {
                         continue;
                     };
-                    // The prototype's paints read through the tables as a path record's are (the
-                    // core's `instance::path_members`): a member's own row where its prototype
-                    // paints, nothing where the prototype's table has no stop.
-                    let fills = rows(&rec.paint.fill, tables);
-                    let strokes = rows(&rec.paint.stroke, tables);
-                    let background = rows(&rec.paint.background_stroke, tables);
-                    let own = |paint: &Option<Vec<[f64; 4]>>, table: &Stops, i: usize| {
-                        paint.as_ref().map(|r| {
-                            if r.is_empty() {
-                                Vec::new()
-                            } else {
-                                vec![table.rows()[i]]
-                            }
-                        })
+                    // Its prototypes (`instance_members@1`): its own shape and paint block, then
+                    // each part's.
+                    let Some(prototypes) = std::iter::once(Some((points.as_slice(), &rec.paint)))
+                        .chain(
+                            body.parts
+                                .iter()
+                                .map(|p| path_shape(shapes, &p.shape).map(|s| (s, &p.paint))),
+                        )
+                        .collect::<Option<Vec<_>>>()
+                    else {
+                        continue;
                     };
                     for (i, member) in body.placements.iter().enumerate() {
+                        let (points, block) = prototypes[i % prototypes.len()];
+                        // A member's own row where its prototype's paint has rows (`paint_rows@2`;
+                        // the core's `instance::path_members`), none where it has none: a table of
+                        // no stops paints nothing.
+                        let own = |p: &Paint, table: &Stops| {
+                            rows(p, tables).map(|r| {
+                                if r.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![table.rows()[i]]
+                                }
+                            })
+                        };
                         let m = compose(member, &rec.geometry.place_a);
                         let world: Vec<[f64; 3]> = points.iter().map(|p| place(&m, *p)).collect();
                         let paint = DrawnPaint {
-                            fill: own(&fills, fill, i),
-                            stroke: own(&strokes, stroke, i),
-                            background_stroke: background.clone(),
-                            stroke_width: rec.paint.stroke_width,
-                            background_stroke_width: rec.paint.background_stroke_width,
+                            fill: own(&block.fill, fill),
+                            stroke: own(&block.stroke, stroke),
+                            background_stroke: rows(&block.background_stroke, tables),
+                            stroke_width: body.widths.get(i).copied().unwrap_or(block.stroke_width),
+                            background_stroke_width: block.background_stroke_width,
+                        };
+                        let style = Style {
+                            widths: [paint.stroke_width, paint.background_stroke_width],
+                            ..Style::of(block)
                         };
                         let placing = Placing {
                             places: [*member, rec.geometry.place_a],
-                            points: points.clone(),
+                            points: points.to_vec(),
                             weight: 1.0,
                         };
                         let object = body.objects.get(i).copied().unwrap_or(rec.object);
@@ -605,7 +623,7 @@ pub fn items_of<'a>(
                             common(object, vec![placing]),
                             i as u32,
                             world,
-                            &paint,
+                            (&paint, style),
                             None,
                             false,
                             shaded,
@@ -621,8 +639,8 @@ pub fn items_of<'a>(
                     normals,
                     ..
                 }) => {
-                    // Filled where the prototype's fill is one colour, inline or a table of one
-                    // stop (the core's `instance::one`).
+                    // Filled where its paint is one colour, inline or a table of one stop
+                    // (`paint_rows@2`; the core's `instance::one`).
                     if !matches!(rows(&rec.paint.fill, tables).as_deref(), Some([_])) {
                         continue;
                     }
@@ -766,15 +784,34 @@ pub fn items_of<'a>(
     out
 }
 
-/// One path drawn, or `None` where it draws nothing: fewer than four points, a non-finite placed
-/// point, or no layer that paints.
+/// What a path's paint block gives its outline beside its rows: its joint and cap, and the widths
+/// it states ([`PathItem::widths`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Style {
+    joint: Joint,
+    cap: Cap,
+    widths: [f64; 2],
+}
+
+impl Style {
+    fn of(block: &PaintBlock) -> Style {
+        Style {
+            joint: block.joint,
+            cap: block.cap,
+            widths: [block.stroke_width, block.background_stroke_width],
+        }
+    }
+}
+
+/// One path drawn with `paint` and its block's `style`, or `None` where it draws nothing: fewer
+/// than four points, a non-finite placed point, or no layer that paints.
 #[allow(clippy::too_many_arguments)]
 fn path_item<'a>(
     view: &View,
     common: Common<'a>,
     index: u32,
     world: Vec<[f64; 3]>,
-    paint: &DrawnPaint,
+    (paint, style): (&DrawnPaint, Style),
     joins: Option<Vec<u8>>,
     face: bool,
     shaded: bool,
@@ -822,8 +859,9 @@ fn path_item<'a>(
         shown,
         world,
         layers,
-        joint: rec.paint.joint,
-        cap: rec.paint.cap,
+        joint: style.joint,
+        cap: style.cap,
+        widths: style.widths,
         dash: rec.dash,
         joins,
         face,

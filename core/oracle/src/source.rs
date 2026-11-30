@@ -1,20 +1,23 @@
-//! XF 1.5's source section, read by the oracle itself from `XF.md`'s binary form (the shared XF
-//! reader is handed everything before it alone, as a reader of XF 1.5: it reads the section too).
-//! The oracle reads XF as a reader of 1.5 does (`KNOWN_XF`): whatever a later minor appends after
-//! the section (XF 1.6's corner normals, XF 1.7's members) is skipped unread, and the stream
-//! refuses every frame from such a delta on as `xf_newer` (`stream.rs`).
+//! XF 1.5's source section, read by the oracle itself from `XF.md`'s binary form, and the sections
+//! after it (XF 1.6's corner normals, XF 1.7's members), read by the shared XF reader.
 //!
 //! A file is split into its deltas here, each read as its own item: the file is refused only for
 //! its magic or its major, and a delta that does not read is refused alone (contract §11). Each
-//! delta's fields up to its order are decoded by the shared reader; this module walks the same
-//! bytes by their framing alone to find where the order ends, then reads the section that follows
-//! (XF 1.5: class names, then rows) and makes the reader's six section checks in the order the
-//! wire gives them. `apply`'s seventh, `slot_not_held`, is the stream's (`stream.rs`).
+//! delta's fields up to its order are decoded by the shared reader, as a reader of XF 1.5 reads
+//! them; this module walks the same bytes by their framing alone to find where the order ends,
+//! then reads the section that follows (XF 1.5: class names, then rows) and makes the reader's six
+//! section checks in the order the wire gives them. `apply`'s seventh, `slot_not_held`, is the
+//! stream's (`stream.rs`). Where the section reads, the shared reader reads the whole delta again
+//! as a reader of every minor the oracle knows (`KNOWN_XF`): its refusals there, of the later
+//! sections and of a members bit that disagrees with what they carry, are the delta's ordinary
+//! refusal, and the corner normals and members it reads are the oracle's. Whatever a newer minor
+//! appends after them is skipped, and the stream refuses every frame from such a delta on as
+//! `xf_newer` (`stream.rs`).
 //!
 //! The object table's `stable_id` and `source` strings are never read here: they are opaque.
 
-use arachne_core::xf::Delta;
 use arachne_core::xf::wire::decode_delta_as;
+use arachne_core::xf::{Body, Delta};
 
 use crate::stream::{KNOWN_XF, StreamCause};
 
@@ -178,8 +181,20 @@ fn ordinary(e: &arachne_core::xf::wire::XfError) -> Unread {
 }
 
 /// Reads one delta's bytes: the shared reader's fields, then, for a delta of minor 5 or later
-/// whose bytes go on past its order, its source section with the reader's six checks.
+/// whose bytes go on past its order, its source section with the reader's six checks, and the
+/// corner normals and members the shared reader reads after it.
 pub fn read_delta(bytes: &[u8]) -> WireDelta {
+    read_delta_as(bytes, KNOWN_XF.1)
+}
+
+/// [`read_delta`] as a reader of XF 1.`minor` reads the delta (`minor` from 5 to [`KNOWN_XF`]'s):
+/// what a later minor appended after the sections that reader knows is skipped, unchecked. XF
+/// 1.5's fixtures state what a reader of 1.5 makes of each delta (`tests/xf15_fixtures.rs`).
+pub fn read_delta_as(bytes: &[u8], minor: u16) -> WireDelta {
+    assert!(
+        (5..=KNOWN_XF.1).contains(&minor),
+        "a reader of a minor the oracle reads"
+    );
     // The fixed header, read where the rest may not read.
     let mut h = Bytes { b: bytes, at: 0 };
     let version = (h.u16().unwrap_or(0), h.u16().unwrap_or(0));
@@ -187,16 +202,16 @@ pub fn read_delta(bytes: &[u8]) -> WireDelta {
         let mut s = Bytes { b: bytes, at: 20 };
         s.u64().unwrap_or(u64::MAX)
     };
-    // The shared reader, as a reader of the minor the oracle knows.
-    let decode = |b: &[u8]| decode_delta_as(b, KNOWN_XF.1);
+    // The shared reader, as a reader of `minor`.
+    let decode = |b: &[u8]| decode_delta_as(b, minor);
     let read = (|| {
         if version.1 < 5 {
             let d = decode(bytes).map_err(|e| ordinary(&e))?;
             return Ok((d, None));
         }
-        // The shared reader is given the fields up to the order alone, so that the section is
-        // read and checked here only. Where their framing does not hold, its refusal is the
-        // delta's.
+        // The shared reader is given the fields up to the order alone, as a reader of XF 1.5, so
+        // that the section is read and checked here only. Where their framing does not hold, its
+        // refusal is the delta's.
         let at = match order_end(bytes) {
             Ok(at) => at,
             Err(e) => {
@@ -209,13 +224,25 @@ pub fn read_delta(bytes: &[u8]) -> WireDelta {
                 });
             }
         };
-        let d = decode(&bytes[..at]).map_err(|e| ordinary(&e))?;
+        let mut d = decode_delta_as(&bytes[..at], 5).map_err(|e| ordinary(&e))?;
         // Bytes that end with the order carry no section, as the shared reader reads them: an
         // empty delta's writer may state a newer minor and write none.
         if at == bytes.len() {
             return Ok((d, None));
         }
         let section = read_section(&bytes[at..], &d)?;
+        if minor == 5 {
+            return Ok((d, Some(section)));
+        }
+        // The sections after it, read by the shared reader over the whole delta.
+        let whole = decode(bytes).map_err(|e| ordinary(&e))?;
+        for (rec, read) in d.set.iter_mut().zip(whole.set) {
+            rec.corner_normals = read.corner_normals;
+            if let (Body::Instances(own), Body::Instances(read)) = (&mut rec.body, read.body) {
+                own.parts = read.parts;
+                own.widths = read.widths;
+            }
+        }
         Ok((d, Some(section)))
     })();
     WireDelta { version, seq, read }
@@ -243,7 +270,7 @@ fn order_end(bytes: &[u8]) -> Result<usize, String> {
 /// names first (`class_named_twice`), then each row as written, at the first that offends the
 /// first of `slot_named_twice`, `slot_removed`, `row_empty`, `path_empty`, `class_out_of_range`.
 /// Bytes that end inside the section are the delta's ordinary refusal. Whatever follows the rows
-/// belongs to a newer minor and is skipped.
+/// is a later minor's, read by the shared reader (`read_delta`).
 fn read_section(bytes: &[u8], d: &Delta) -> Result<Section, Unread> {
     let mut r = Bytes { b: bytes, at: 0 };
     let truncated = |e: String| Unread::Ordinary {
@@ -312,8 +339,19 @@ fn read_section(bytes: &[u8], d: &Delta) -> Result<Section, Unread> {
 
 /// Reads a file: its version and each delta as read.
 pub fn read_file_bytes(bytes: &[u8]) -> Result<(Version, Vec<WireDelta>), FileError> {
+    read_file_bytes_as(bytes, KNOWN_XF.1)
+}
+
+/// [`read_file_bytes`], each delta read as a reader of XF 1.`minor` reads it ([`read_delta_as`]).
+pub fn read_file_bytes_as(
+    bytes: &[u8],
+    minor: u16,
+) -> Result<(Version, Vec<WireDelta>), FileError> {
     let (version, items) = split_file(bytes)?;
-    Ok((version, items.into_iter().map(read_delta).collect()))
+    Ok((
+        version,
+        items.into_iter().map(|b| read_delta_as(b, minor)).collect(),
+    ))
 }
 
 /// Reads the file at `path`.

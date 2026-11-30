@@ -10,31 +10,22 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use arachne_core::xf::{
-    Background, Body, Camera, Delta, FEATURE_BACKGROUND_IMAGE, FEATURE_PRE_PROJECTED, ImageSource,
-    Key, LightModel, ObjectInfo, OrderEntry, Record, RecordKind, Shape, ShapeData, Space, Stops,
-    View,
+    Background, Body, Camera, Delta, FEATURE_BACKGROUND_IMAGE, FEATURE_MEMBERS,
+    FEATURE_PRE_PROJECTED, ImageSource, Key, LightModel, ObjectInfo, OrderEntry, Record,
+    RecordKind, Shape, ShapeData, Space, Stops, View,
 };
 
 use crate::draw;
 use crate::source::{Section, Unread, WireDelta};
 
-/// The XF version the oracle knows: major 1, minor up to 5 (XF 1.5's source section, which the
-/// oracle reads itself: `source.rs`). A delta of a newer minor carries fields whose meaning it
-/// cannot know.
-pub const KNOWN_XF: (u16, u16) = (1, 5);
+/// The XF version the oracle knows: major 1, minor up to 7 (XF 1.5's source section, which the
+/// oracle reads itself, then XF 1.6's corner normals and XF 1.7's members: `source.rs`). A delta
+/// of a newer minor carries fields whose meaning it cannot know.
+pub const KNOWN_XF: (u16, u16) = (1, 7);
 
-/// The minors past [`KNOWN_XF`] the core writes, each with what it carries: the contract has no
-/// rule for them yet (§11, "Owed"), so a delta of one is refused as `xf_newer`, by name, and none
-/// of it is read. A minor the core writes that is neither read nor listed here is a change the
-/// oracle has not taken up (`tests/stream.rs` holds it).
-pub const OWED_XF: &[(u16, &str)] = &[
-    (6, "a face group's corner normals"),
-    (7, "an instances record's members"),
-];
-
-/// The feature bits the oracle knows (contract §11): bit 0, a background-image fill (Cairo's), and
-/// bit 1, a pre-projected tail.
-pub const KNOWN_BITS: u64 = FEATURE_BACKGROUND_IMAGE | FEATURE_PRE_PROJECTED;
+/// The feature bits the oracle knows (contract §11): bit 0, a background-image fill (Cairo's),
+/// bit 1, a pre-projected tail, and bit 2, an instances record's members (XF 1.7).
+pub const KNOWN_BITS: u64 = FEATURE_BACKGROUND_IMAGE | FEATURE_PRE_PROJECTED | FEATURE_MEMBERS;
 
 /// Why a frame is `truth_unable`. Codes are `ORACLE_FORMAT`'s (`FORMAT.md`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,7 +57,8 @@ pub enum Reason {
 }
 
 /// The owed case of a shaded path or face group under soft diffuse light, which the core draws
-/// (`XF.md`, Light) and the contract has no colour rule for yet.
+/// (`XF.md`, Light) and the contract has no colour rule for yet: the soft light is an option a
+/// scene selects, not the look the oracle's verdict is for (§11, "Owed").
 const OWED_SOFT_LIGHT: &str = "a shaded path or face group under soft diffuse light";
 
 /// Why a stream is refused from a delta on: the delta's source-row refusal code (`XF.md`,
@@ -545,13 +537,9 @@ impl State {
             return out;
         }
         if let Some(v) = self.newer {
-            let owed = OWED_XF
-                .iter()
-                .find(|(minor, _)| v.0 == KNOWN_XF.0 && *minor == v.1)
-                .map_or(String::new(), |(_, what)| format!(", which carries {what}"));
             out.push(Refusal::new(
                 Reason::XfNewer,
-                format!("a delta of XF {}.{} was applied{owed}", v.0, v.1),
+                format!("a delta of XF {}.{} was applied", v.0, v.1),
             ));
         }
         let Some(view) = &self.view else {
@@ -636,7 +624,28 @@ impl State {
             .and_then(|k| self.shapes.get(&k))
             .map(Shape::data);
         let mesh = matches!(prototype, Some(ShapeData::Mesh { .. }));
-        if let Some((reason, what)) = self.paint_refusal(rec, mesh, shading, soft_light) {
+        // An instances record's parts (XF 1.7) are refused as its own paint block is, each judged
+        // in the record's place (`instance_members@1`).
+        let parts = match &rec.body {
+            Body::Instances(body) => body.parts.as_slice(),
+            _ => &[],
+        };
+        let paint = self
+            .paint_refusal(rec, mesh, shading, soft_light)
+            .or_else(|| {
+                parts.iter().find_map(|part| {
+                    let mut probe = Record::new(rec.kind, rec.slot, rec.object);
+                    probe.geometry.shape_a = Some(part.shape);
+                    probe.geometry.place_a = rec.geometry.place_a;
+                    probe.paint = part.paint.clone();
+                    probe.dash = rec.dash;
+                    probe.depth = rec.depth.clone();
+                    probe.clip = rec.clip;
+                    probe.opacity = rec.opacity;
+                    self.paint_refusal(&probe, false, shading, soft_light)
+                })
+            });
+        if let Some((reason, what)) = paint {
             return Some(Refusal::of(reason, entry, rec, what));
         }
         match (&rec.body, prototype) {
@@ -836,6 +845,11 @@ fn record_problem<'a>(
     if (r.features & FEATURE_PRE_PROJECTED != 0) != r.pre_projected.is_some() {
         return Some("the pre_projected bit and its tail disagree".into());
     }
+    if (r.features & FEATURE_MEMBERS != 0)
+        != matches!(&r.body, Body::Instances(i) if i.carries_member_styles())
+    {
+        return Some("the members bit and the record's member styles disagree".into());
+    }
     if r.pre_projected.is_some()
         && !matches!(
             r.kind,
@@ -955,14 +969,61 @@ fn record_problem<'a>(
                         )
                     })
                 })
+                .or_else(|| member_problem(r, i, shape))
         }
         _ => None,
     };
     tables.or_else(|| record_lists(r, shape))
 }
 
+/// What makes an instances record's members invalid XF (XF 1.7), if anything: widths other than
+/// one per placement, or one not finite and at least 0; parts on a prototype that is not a path, a
+/// part's shape neither held nor uploaded or not a path, and placements that are not whole groups
+/// of its prototypes.
+fn member_problem<'a>(
+    r: &Record,
+    i: &arachne_core::xf::Instances,
+    shape: &dyn Fn(&Key) -> Option<&'a Shape>,
+) -> Option<String> {
+    let n = i.placements.len();
+    if !i.widths.is_empty() {
+        if i.widths.len() != n {
+            return Some(format!(
+                "its member widths ({}) are not one per placement ({n})",
+                i.widths.len()
+            ));
+        }
+        if !i.widths.iter().all(|w| w.is_finite() && *w >= 0.0) {
+            return Some("a member width is not finite and at least 0".into());
+        }
+    }
+    if i.parts.is_empty() {
+        return None;
+    }
+    let path = |k: &Key| matches!(shape(k).map(Shape::data), Some(ShapeData::Path { .. }));
+    if !r.geometry.shape_a.as_ref().is_some_and(path) {
+        return Some("parts on a mesh prototype".into());
+    }
+    for part in &i.parts {
+        let Some(s) = shape(&part.shape) else {
+            return Some(format!("a part names shape {} it lacks", part.shape.hex()));
+        };
+        if !matches!(s.data(), ShapeData::Path { .. }) {
+            return Some(format!("a part's shape {} is not a path", part.shape.hex()));
+        }
+    }
+    if n % i.period() != 0 {
+        return Some(format!(
+            "its {n} placements are not whole groups of its {} prototypes",
+            i.period()
+        ));
+    }
+    None
+}
+
 /// What makes a record's own lists invalid XF, if anything: a face group's face ends and widths
-/// (XF 1.3), and a record's joins, one per cubic of the points a path record draws (XF 1.4).
+/// (XF 1.3), its corner normals, four finite ones per face on a face group alone (XF 1.6), and a
+/// record's joins, one per cubic of the points a path record draws (XF 1.4).
 fn record_lists<'a>(r: &Record, shape: &dyn Fn(&Key) -> Option<&'a Shape>) -> Option<String> {
     if let Body::FaceGroup(f) = &r.body {
         let len = r
@@ -989,6 +1050,18 @@ fn record_lists<'a>(r: &Record, shape: &dyn Fn(&Key) -> Option<&'a Shape>) -> Op
                 || f.face_widths.iter().any(|w| !(w.is_finite() && *w >= 0.0)))
         {
             return Some("face widths not one per face, or not finite and at least 0".into());
+        }
+    }
+    if let Some(normals) = r.corner_normals.as_ref().filter(|n| !n.is_empty()) {
+        let Body::FaceGroup(f) = &r.body else {
+            return Some(format!("corner normals on a {} record", r.kind.name()));
+        };
+        if normals.len() != 4 * f.uv.len() || normals.iter().flatten().any(|v| !v.is_finite()) {
+            return Some(format!(
+                "{} corner normals for {} faces, not four finite corner normals per face",
+                normals.len(),
+                f.uv.len()
+            ));
         }
     }
     if let Some(joins) = &r.joins {

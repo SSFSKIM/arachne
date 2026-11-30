@@ -401,6 +401,186 @@ replace = "if let Some(what) = order_problem(order, records).filter(|_| false) {
 red = ["stream::apply_10_checks_the_order_of_a_display_set_and_set_again"]
 
 [[plant]]
+name = "apply-10w"
+item = "10"
+check = "the members bit and an instances record's member styles disagreeing (XF 1.7)"
+file = "core/oracle/src/stream.rs"
+find = "        != matches!(&r.body, Body::Instances(i) if i.carries_member_styles())\n"
+replace = "        != matches!(&r.body, Body::Instances(i) if i.carries_member_styles())\n        && false\n"
+red = ["stream::apply_10_the_members_bit_and_the_member_styles_disagreeing"]
+
+[[plant]]
+name = "apply-10x"
+item = "10"
+check = "member widths other than one per placement (XF 1.7)"
+file = "core/oracle/src/stream.rs"
+find = "if i.widths.len() != n {"
+replace = "if false && i.widths.len() != n {"
+red = ["stream::apply_10_member_widths_not_one_per_placement"]
+
+[[plant]]
+name = "apply-10y"
+item = "10"
+check = "a member width not finite and at least 0 (XF 1.7)"
+file = "core/oracle/src/stream.rs"
+find = "if !i.widths.iter().all(|w| w.is_finite() && *w >= 0.0) {"
+replace = "if false && !i.widths.iter().all(|w| w.is_finite() && *w >= 0.0) {"
+red = ["stream::apply_10_a_member_width_below_0"]
+
+[[plant]]
+name = "apply-10z"
+item = "10"
+check = "parts on a prototype that is not a path (XF 1.7)"
+file = "core/oracle/src/stream.rs"
+find = "if !r.geometry.shape_a.as_ref().is_some_and(path) {"
+replace = "if false && !r.geometry.shape_a.as_ref().is_some_and(path) {"
+red = ["stream::apply_10_parts_on_a_mesh_prototype"]
+
+[[plant]]
+name = "apply-10-part-held"
+item = "10"
+check = "a part's shape neither held nor uploaded (XF 1.7)"
+file = "core/oracle/src/stream.rs"
+find = "return Some(format!(\"a part names shape {} it lacks\", part.shape.hex()));"
+replace = "continue;"
+red = ["stream::apply_10_a_part_naming_a_shape_it_lacks"]
+
+[[plant]]
+name = "apply-10-part-path"
+item = "10"
+check = "a part's shape that is not a path (XF 1.7)"
+file = "core/oracle/src/stream.rs"
+find = "if !matches!(s.data(), ShapeData::Path { .. }) {"
+replace = "if false && !matches!(s.data(), ShapeData::Path { .. }) {"
+red = ["stream::apply_10_a_part_whose_shape_is_not_a_path"]
+
+[[plant]]
+name = "apply-10-member-groups"
+item = "10"
+check = "placements that are not whole groups of the record's prototypes (XF 1.7)"
+file = "core/oracle/src/stream.rs"
+find = "if n % i.period() != 0 {"
+replace = "if false && n % i.period() != 0 {"
+red = ["stream::apply_10_placements_not_whole_groups_of_the_prototypes"]
+
+[[plant]]
+name = "apply-10-corner-normals-kind"
+item = "10"
+check = "corner normals on a record that is not a face group (XF 1.6)"
+file = "core/oracle/src/stream.rs"
+find = "return Some(format!(\"corner normals on a {} record\", r.kind.name()));"
+replace = "return None;"
+red = ["stream::apply_10_corner_normals_on_a_record_that_is_not_a_face_group"]
+
+[[plant]]
+name = "apply-10-corner-normals-count"
+item = "10"
+check = "corner normals other than four finite ones per face (XF 1.6)"
+file = "core/oracle/src/stream.rs"
+find = "if normals.len() != 4 * f.uv.len() || normals.iter().flatten().any(|v| !v.is_finite()) {"
+replace = "if false {"
+red = ["stream::apply_10_corner_normals_not_four_finite_ones_per_face", "stream::a_wire_delta_s_corner_normals_reach_apply_s_checks"]
+
+[[plant]]
+name = "read-corner-normals"
+item = "§11"
+check = "the corner normals the shared reader reads after the source section reach apply (XF 1.6)"
+file = "core/oracle/src/source.rs"
+find = "rec.corner_normals = read.corner_normals;"
+replace = "let _ = read.corner_normals;"
+red = ["stream::a_wire_delta_s_corner_normals_reach_apply_s_checks"]
+
+[[plant]]
+name = "read-members"
+item = "§4"
+check = "the parts and widths the shared reader reads after the source section reach the stream (XF 1.7)"
+file = "core/oracle/src/source.rs"
+find = "                own.parts = read.parts;\n                own.widths = read.widths;\n"
+replace = "                let _ = (&own, read.parts, read.widths);\n"
+red = ["members::a_members_delta_read_from_the_wire_is_decided_as_the_delta_itself", "contract::an_arrow_field_of_alternating_members_judges_with_no_mismatch"]
+
+[[plant]]
+name = "read-later-sections-checked"
+item = "§11"
+check = "the shared reader's refusal of a section after the source section refuses the delta"
+file = "core/oracle/src/source.rs"
+find = "let whole = decode(bytes).map_err(|e| ordinary(&e))?;"
+replace = "let whole = decode(bytes).unwrap_or_else(|_| d.clone());"
+red = ["stream::a_corner_normals_row_naming_a_slot_the_delta_does_not_set_is_an_invalid_delta"]
+
+[[plant]]
+name = "members-bit-known"
+item = "§11"
+check = "feature bit 2, members, is one the oracle knows (XF 1.7)"
+file = "core/oracle/src/stream.rs"
+find = "pub const KNOWN_BITS: u64 = FEATURE_BACKGROUND_IMAGE | FEATURE_PRE_PROJECTED | FEATURE_MEMBERS;"
+replace = "pub const KNOWN_BITS: u64 = FEATURE_BACKGROUND_IMAGE | FEATURE_PRE_PROJECTED;"
+red = ["owed_reads::a_delta_carrying_members_is_judged_as_every_frame_after_it", "members::each_member_draws_its_prototype_by_its_block_at_its_width"]
+
+[[plant]]
+name = "member-part-paint-refused"
+item = "§4, §11"
+check = "instance_members@1: each part's paint block is refused as the record's own would be"
+file = "core/oracle/src/stream.rs"
+find = "probe.paint = part.paint.clone();"
+replace = "probe.paint = rec.paint.clone();"
+red = ["stream::a_part_painted_with_a_gradient_refuses_its_frame_as_the_core_does", "owed_reads::a_part_under_soft_diffuse_light_is_owed_its_rule_as_its_record_would_be"]
+
+[[plant]]
+name = "member-prototype"
+item = "§4"
+check = "instance_members@1: member i draws prototype i mod k, not the record's own"
+file = "core/oracle/src/draw.rs"
+find = "let (points, block) = prototypes[i % prototypes.len()];"
+replace = "let (points, block) = prototypes[0];"
+red = ["members::each_member_draws_its_prototype_by_its_block_at_its_width", "contract::an_arrow_field_of_alternating_members_judges_with_no_mismatch"]
+
+[[plant]]
+name = "member-block"
+item = "§4"
+check = "instance_members@1: a part's member is painted by the part's paint block, not the record's"
+file = "core/oracle/src/draw.rs"
+find = ".map(|p| path_shape(shapes, &p.shape).map(|s| (s, &p.paint))),"
+replace = ".map(|p| path_shape(shapes, &p.shape).map(|s| (s, &rec.paint))),"
+red = ["members::each_member_draws_its_prototype_by_its_block_at_its_width"]
+
+[[plant]]
+name = "member-width"
+item = "§4"
+check = "instance_members@1: a member strokes at its own width where the record carries widths"
+file = "core/oracle/src/draw.rs"
+find = "stroke_width: body.widths.get(i).copied().unwrap_or(block.stroke_width),"
+replace = "stroke_width: block.stroke_width,"
+red = ["members::each_member_draws_its_prototype_by_its_block_at_its_width", "contract::an_arrow_field_of_alternating_members_judges_with_no_mismatch"]
+
+[[plant]]
+name = "member-table-of-one-stop"
+item = "§9"
+check = "paint_rows@2: a prototype's paint table of one stop paints the member's row"
+file = "core/oracle/src/draw.rs"
+find = "if r.is_empty() {"
+replace = "if r.is_empty() || matches!(p, Paint::Table(_)) {"
+red = ["members::each_member_draws_its_prototype_by_its_block_at_its_width"]
+
+[[plant]]
+name = "member-table-of-no-stops"
+item = "§9"
+check = "paint_rows@2: a prototype's paint table of no stops paints nothing"
+file = "core/oracle/src/draw.rs"
+find = "if r.is_empty() {"
+replace = "if false {"
+red = ["members::each_member_draws_its_prototype_by_its_block_at_its_width"]
+
+[[plant]]
+name = "mesh-member-table-of-one-stop"
+item = "§9"
+check = "paint_rows@2: a mesh prototype filled through a table of one stop fills each member"
+file = "core/oracle/src/draw.rs"
+find = "if rows(&rec.paint.fill, tables).is_none_or(|r| r.len() != 1) {"
+replace = "if !matches!(rec.paint.fill, Paint::One(_)) {"
+red = ["members::a_mesh_prototype_filled_through_a_table_of_one_stop_fills_each_member_with_its_row"]
+
+[[plant]]
 name = "cover-no-area"
 item = "\u00a73"
 check = "a triangle with no area absent off its segments (the inradius rule)"
@@ -1746,7 +1926,7 @@ name = "curve-key-widths"
 item = "§7"
 check = "a curve's computation is named by its stroke-width inputs: one body of other widths is not one"
 file = "core/oracle/src/keys.rs"
-find = "            widths: [rec.paint.stroke_width, rec.paint.background_stroke_width],\n"
+find = "            widths: item.widths,\n"
 replace = "            widths: [0.0; 2],\n"
 red = ["pair_rules::equal_bodies_of_other_stroke_widths_are_not_one_computation"]
 
@@ -1827,7 +2007,7 @@ name = "recut-exact-tie-identity"
 item = "§7"
 check = "a recut read's ExactTie needs every input of the curve's computation equal: one dropped, two computations pass for one"
 file = "core/oracle/src/keys.rs"
-find = "            widths: [rec.paint.stroke_width, rec.paint.background_stroke_width],\n"
+find = "            widths: item.widths,\n"
 replace = "            widths: [0.0; 2],\n"
 red = ["pair_rules::recut_reads_of_one_curve_computation_are_an_exact_tie_and_of_two_stay_unable"]
 

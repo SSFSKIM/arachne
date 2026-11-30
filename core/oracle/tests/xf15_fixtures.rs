@@ -9,7 +9,7 @@ mod support;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use arachne_oracle::source::{Unread, read_file_bytes};
+use arachne_oracle::source::{Unread, read_file_bytes, read_file_bytes_as};
 use arachne_oracle::stream::{Reason, State};
 use support::{Json, decode_hex_text, parse_json, sha256_hex};
 
@@ -190,8 +190,10 @@ fn xf15_fixtures_read_as_xf_md_states() {
             "{name}.hex: sha256 against STREAMS.md"
         );
         println!("{name}: decoded sha256 ok");
+        // As XF 1.5's reader reads it: the contract these files state (a later minor's sections
+        // after XF 1.5's, as `06-newer-minor`'s bytes stand, are skipped).
         let (version, deltas) =
-            read_file_bytes(&bytes).unwrap_or_else(|e| panic!("{name}: {}", e.0));
+            read_file_bytes_as(&bytes, 5).unwrap_or_else(|e| panic!("{name}: {}", e.0));
         let mut got_deltas = Vec::new();
         let mut state = State::new();
         for w in &deltas {
