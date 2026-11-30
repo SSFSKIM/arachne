@@ -5,7 +5,10 @@
 //!   (`KNOWN_XF`). The delta reads, what the newer minor appended after the source section is
 //!   skipped unread, and that delta's frame and every later one are `truth_unable` as `xf_newer`;
 //!   a record carrying the members bit is refused as `unknown_feature` too.
-//! - A shaded path under soft diffuse light, which the core lights (`XF.md`, Light): `rule_owed`.
+//! - A shaded path under soft diffuse light, which the core lights (`XF.md`, Light): `rule_owed`;
+//!   under a light model the oracle does not know, `unknown_light_model` alone.
+//! - A delta of a newer minor carrying no section past its order (an empty one, say) reads, and is
+//!   `xf_newer` from its frame on as one carrying a section is.
 
 #[path = "common/scenes.rs"]
 mod scenes;
@@ -154,4 +157,40 @@ fn a_shaded_path_under_soft_diffuse_light_is_owed_its_rule() {
         .shade_in_3d = true;
     let got = reasons(&[wire::encode_delta(&b.delta(1, v))]);
     assert_eq!(got[0], vec![Reason::RuleOwed.code()], "{got:?}");
+}
+
+#[test]
+fn an_empty_delta_stating_a_newer_minor_reads_and_refuses_every_frame_from_it_as_xf_newer() {
+    // The writer keeps a newer minor a delta states, and writes no section where it carries none.
+    let mut d = Delta::new(Time { num: 2, den: 1 }, 2);
+    d.version = (1, 8);
+    let bytes = wire::encode_delta(&d);
+    assert_eq!(
+        &bytes[2..4],
+        &8u16.to_le_bytes(),
+        "the writer states XF 1.8"
+    );
+    let got = reasons(&[first(), bytes, empty(3)]);
+    let newer = Reason::XfNewer.code();
+    assert!(!got[0].contains(&newer), "{got:?}");
+    assert!(got[1].contains(&newer), "{got:?}");
+    assert!(got[2].contains(&newer), "{got:?}");
+}
+
+#[test]
+fn a_shaded_path_under_an_unknown_light_model_is_refused_as_that_alone() {
+    let mut v = view_c();
+    if let Camera::ThreeD(c) = &mut v.camera {
+        c.should_apply_shading = true;
+    }
+    v.light = LightModel::Other {
+        code: 9,
+        params: Vec::new(),
+    };
+    let mut b = Build::new(true);
+    b.fill(rect([-3.0, 3.0], [-3.0, 3.0], 0.0), OPAQUE_BLUE)
+        .depth
+        .shade_in_3d = true;
+    let got = reasons(&[wire::encode_delta(&b.delta(1, v))]);
+    assert_eq!(got[0], vec![Reason::UnknownLightModel.code()], "{got:?}");
 }
