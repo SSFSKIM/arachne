@@ -69,6 +69,13 @@ remains under SciPy's BSD-3-Clause license, whose copyright notice, conditions a
 
 - `LICENSES/scipy-BSD-3-Clause.txt`: Copyright (c) 2001-2002 Enthought, Inc. 2003, SciPy Developers
 
+The GPU drawer's software binary64 arithmetic (`gpu/src/drawer/f64.wgsl`) ports `hypot`, `atan` and `atan2` from
+the [`libm`](https://github.com/rust-lang/libm) crate 0.2.16, so that they match the core, which calls that crate.
+That code remains under libm's MIT license, and its `atan` and `atan2` under the notice of the FreeBSD msun code they
+derive from (Copyright (C) 1993 by Sun Microsystems, Inc.), both kept in full:
+
+- `LICENSES/libm-MIT.txt`: rust-lang/libm's MIT license and Sun Microsystems' msun notice
+
 The core blends 2D paint (`core/src/composite.rs`, `premultiply` and `blend`) with the 8-bit arithmetic of
 [Cairo](https://cairographics.org)'s ARGB32 image surface: a colour premultiplied to 16 bits and truncated to 8, as
 Cairo stores a solid source; a translucent source multiplied by the coverage and laid over the pixel with

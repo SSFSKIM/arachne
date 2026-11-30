@@ -1,6 +1,10 @@
 // IEEE 754 binary64 arithmetic on 32-bit words, bit-exact with a CPU f64.
 // A value is vec2<u32>: .x the low 32 bits, .y the high 32 bits of the encoding.
 // Internal helpers carry the prefix d64_ / D64_.
+//
+// `d_hypot`, `d64_atan` and `d_atan2` are ports of the Rust `libm` crate 0.2.16 (MIT; notice in
+// LICENSES/libm-MIT.txt), whose `atan` and `atan2` derive from FreeBSD's msun s_atan.c and
+// e_atan2.c, which carry the notice below; the ports keep their arithmetic and constants.
 
 const D64_SIGN: u32 = 0x80000000u;
 const D64_NAN = vec2<u32>(0u, 0x7FF80000u);
@@ -492,6 +496,17 @@ fn d_hypot(x0: vec2<u32>, y0: vec2<u32>) -> vec2<u32> {
     let ly = d64_sq_lo(y, hy);
     return d_mul(z, d_sqrt(d_add(d_add(d_add(ly, lx), hy), hx)));
 }
+
+// From libm 0.2.16 src/math/atan.rs and src/math/atan2.rs (origin: FreeBSD
+// /usr/src/lib/msun/src/s_atan.c and e_atan2.c):
+// ====================================================
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
 
 // libm 0.2.16 atan's argument reduction for |x| >= 0.4375 (ix: high word of |x|).
 fn d64_atan_reduce(ax: vec2<u32>, ix: u32) -> vec2<u32> {
