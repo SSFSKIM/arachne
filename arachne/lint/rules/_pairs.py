@@ -21,8 +21,10 @@ an axis's line or ticks against anything but text; a grid against anything
 but text drawn after it (content on its background); a point-sized marker
 against a stroke, or another marker; a stroke touching only at its own
 ends (unless the other is text or axis furniture); two strokes drawn along
-each other, or a stroke along a filled shape's own outline; and a text
-drawn over a framed image's panel, a label on the picture.
+each other, or a stroke along a filled shape's own outline; a text drawn
+over a framed image's panel, a label on the picture; and anything with a
+bare image, which is asked only whether it is painted over a text: where
+its pixels lay paint over the text's glyphs.
 
 A contact that overlaps (a stroke whose centre line enters a glyph's ink,
 or anything else past touching) between a text and something drawn after
@@ -80,6 +82,7 @@ from ._geometry import (
     signed_to_outline,
     within,
 )
+from ._picture import Sampler
 from ._rule import Terms
 from ._units import Measured, measured_units
 
@@ -163,6 +166,8 @@ def _pair(
         depth = stroke.reach - measured
         overlaps = measured < 0
     covered = _covering(a, b) if overlaps else None
+    if covered is not None and covered[1].bare and not _painted_over(*covered):
+        covered = None
     if covered is not None:
         text, over = covered
         return _finding(
@@ -175,7 +180,7 @@ def _pair(
         )
     if excused or _layered(a, b) or _reads_clean(parts, units, terms, a, b, required):
         return None
-    if _over_a_panel(a, b):
+    if _over_a_panel(a, b) or a.bare or b.bare:
         return None
     shown = f"{_called(a)} and {_called(b)}"
     if not (a.text or b.text):
@@ -394,6 +399,15 @@ def _over_a_panel(a: Measured, b: Measured) -> bool:
     return False
 
 
+def _painted_over(text: Measured, image: Measured) -> bool:
+    """Whether a bare image lays paint over any of the text's glyphs' ink:
+    its transparent pixels, and a letter's counter, cover nothing
+    (:meth:`._picture.Sampler.paints_over`).
+    """
+    sampler = Sampler()
+    return any(sampler.paints_over(leaf, text.glyphs) for leaf in image.leaves)
+
+
 def _covering(a: Measured, b: Measured) -> tuple[Measured, Measured] | None:
     """``(text, what covers it)`` when a non-text is drawn after the
     text's glyphs.
@@ -425,6 +439,14 @@ def _reads_clean(
 
 
 def _haloed(parts: Parts, text: Measured) -> bool:
+    return haloed(parts, text.glyphs)
+
+
+def haloed(parts: Parts, glyphs: Iterable[Leaf]) -> bool:
+    """Whether every one of a text's ``glyphs`` carries a halo that masks:
+    a background stroke :data:`HALO_WIDTH` wide (before the camera scales
+    it) and :data:`HALO_OPACITY` opaque.
+    """
     scale = (
         parts.view.cairo_line_width_multiple
         * parts.view.home_width
@@ -433,7 +455,7 @@ def _haloed(parts: Parts, text: Measured) -> bool:
     return all(
         leaf.halo_width / scale >= HALO_WIDTH - 1e-9
         and leaf.halo_opacity >= HALO_OPACITY
-        for leaf in text.glyphs
+        for leaf in glyphs
     )
 
 

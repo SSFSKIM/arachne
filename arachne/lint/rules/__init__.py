@@ -38,18 +38,21 @@ from ._rule import DEFAULT_PAD, InstantRule, Terms
 from .contact import contact
 from .frame_edge import edge_findings, frame_edge
 from .images import image_section
+from .legibility import legibility_findings
 from .occlusion import occlusion
 from .text_small import text_small
 
 
 def sweep_findings(parts: Parts, terms: Terms) -> list[Finding]:
     """One sweep of the frame at ``parts``' instant: texts at its edge,
-    every pair on it, and its images (:mod:`.images`).
+    every pair on it, its images (:mod:`.images`) and the texts over them
+    (:mod:`.legibility`).
     """
     return [
         *edge_findings(parts, terms),
         *pair_findings(parts, terms),
         *image_section(parts, terms),
+        *legibility_findings(parts, terms),
     ]
 
 

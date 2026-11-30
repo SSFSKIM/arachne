@@ -124,6 +124,9 @@ class Unit:
     #: A framed image's panel (:mod:`.framed`): its plate and image, as the
     #: frame holds the framed image; ``None`` for any other unit.
     framed: Framed | None = None
+    #: A bare image (:mod:`.framed`), its own unit: a sweep asks it only
+    #: whether it is painted over a text.
+    bare_image: bool = False
 
 
 @dataclass(frozen=True, eq=False)
@@ -142,9 +145,8 @@ class Leaf:
     drawn, each 0 when that stroke is not seen. ``first_fill_opacity`` is
     the opacity of its fill's first row, which says whether it is filled.
     ``unit`` is what a sweep measures it as part of (:class:`Unit`),
-    ``None`` for a leaf no sweep measures: a point cloud, an image outside
-    a framed image's panel, or what is mounted on axes beside their
-    furniture. ``plate`` says whether it is in its unit's background
+    ``None`` for a leaf no sweep measures: a point cloud, a zoomed display,
+    or what is mounted on axes beside their furniture. ``plate`` says whether it is in its unit's background
     rectangle: under a text, not one of its glyphs.
     ``depth`` is the least and greatest depth of its points toward a
     ThreeDCamera that projects it (the greater the nearer, in scene units),
@@ -174,6 +176,12 @@ class Leaf:
     #: What an image shows (:class:`~.framed.Picture`); ``None`` for a leaf
     #: that is no image.
     picture: Picture | None = None
+    #: The colour of a path's fill (RGB, 0 to 1); ``None`` for a leaf that
+    #: is no path, or whose fill is a gradient.
+    fill_color: tuple[float, float, float] | None = None
+    #: The colour of a path's background stroke (its halo), as
+    #: :attr:`fill_color`.
+    halo_color: tuple[float, float, float] | None = None
 
     def outline(self, samples: int = 17) -> np.ndarray | None:
         """A path's curves as polylines, ``(curves, samples, 2)``; ``None``
@@ -470,6 +478,33 @@ def _read(
     return Parts(t, index, answer, view, tuple(parts), target, fixed)
 
 
+def _ground(camera: Any) -> tuple[float, float, float]:
+    """The colour ``camera`` lays its background in (RGB, 0 to 1)."""
+    color = getattr(camera, "background_color", None)
+    if color is None:
+        return (0.0, 0.0, 0.0)
+    r, g, b = (float(c) for c in color.to_rgb())
+    return (r, g, b)
+
+
+def _fill_color(
+    mob: Mobject, *, background: bool = False
+) -> tuple[float, float, float] | None:
+    """The one RGB (0 to 1) of ``mob``'s fill, or with ``background`` of its
+    background stroke; ``None`` for a gradient, or none set, whose colour
+    behind a point is not read.
+    """
+    if background:
+        rgbas = mob.get_stroke_rgbas(background=True)
+    else:
+        rgbas = mob.get_fill_rgbas()
+    rgbas = np.asarray(rgbas, dtype=float).reshape(-1, 4)
+    if not len(rgbas) or bool(np.ptp(rgbas, axis=0).max() > 1e-9):
+        return None
+    r, g, b = (float(c) for c in rgbas[0, :3])
+    return (r, g, b)
+
+
 class _Members:
     """A framed image's members measured where the camera lays them out, on
     the screen in home-frame units, painted or not (:class:`~.framed.Measure`).
@@ -685,6 +720,7 @@ class _Reader:
         #: Each framed image's panel unit, and whether a group holds a
         #: framed image, by id: neither changes in one read.
         self._panels: dict[int, Unit] = {}
+        self._ground = _ground(camera)
         self._holding: dict[int, bool] = {}
         #: The lint's memo as this read sees it; ``None`` keeps nothing.
         self._viewing = viewing
@@ -742,7 +778,12 @@ class _Reader:
         drawn = (
             point_thickness(self.view, mob) if kind == "points" else lays.width * scale
         )
-        unit = self.unit(mob, chain) if kind == "path" else self.panel(mob, chain)
+        if kind == "path":
+            unit = self.unit(mob, chain)
+        elif kind == "image":
+            unit = self.panel(mob, chain)
+        else:
+            unit = None  # a point cloud, which no sweep measures
         return Leaf(
             id=self.record.origin(mob).id,
             type=type(mob).__name__,
@@ -765,10 +806,12 @@ class _Reader:
             plate=unit is not None and id(mob) in self._plates.get(unit.id, ()),
             depth=placed.depth,
             picture=(
-                picture_of(mob, chain)
+                picture_of(mob, chain, self._ground)
                 if kind == "image" and not is_display(mob)
                 else None
             ),
+            fill_color=_fill_color(mob) if kind == "path" else None,
+            halo_color=(_fill_color(mob, background=True) if kind == "path" else None),
         )
 
     def _place(self, mob: Mobject) -> Placed | None:
@@ -811,14 +854,38 @@ class _Reader:
         return None
 
     def panel(self, mob: Mobject, chain: tuple[Mobject, ...]) -> Unit | None:
-        """The panel unit of the framed image whose image ``mob`` (held by
-        ``chain``) is; ``None`` for any other image, which no sweep measures.
+        """The unit of the image ``mob`` (held by ``chain``): the panel of
+        the framed image whose image it is, else the bare image itself;
+        ``None`` for a zoomed display, which no sweep measures.
         """
         path = (*chain, mob)
         for depth, held in enumerate(chain):
             if is_framed(held) and in_panel(held, path[depth + 1]):
                 return self._panel_unit(held, chain[:depth])
-        return None
+        if is_display(mob):
+            return None
+        return self._bare_unit(mob, chain)
+
+    def _bare_unit(self, mob: Mobject, chain: tuple[Mobject, ...]) -> Unit:
+        found = self._panels.get(id(mob))
+        if found is None:
+            origin = self.record.origin(mob)
+            found = Unit(
+                id=origin.id,
+                type=type(mob).__name__,
+                name=self.names.get(id(mob)),
+                source_line=origin.source_line,
+                scene_line=origin.scene_line,
+                text=False,
+                furniture=None,
+                within=tuple(self._holder(m) for m in chain),
+                family=tuple(
+                    {id(m): self._holder(m) for m in mob.get_family()}.values()
+                ),
+                bare_image=True,
+            )
+            self._panels[id(mob)] = found
+        return found
 
     def _holds_framed(self, mob: Mobject) -> bool:
         found = self._holding.get(id(mob))

@@ -21,7 +21,7 @@ credit are the texts they are (:mod:`.parts`). What the image checks read
 of it, at the frame it is read in, is its :class:`Framed`, read off its own
 members: the panel is the box of its plate while the plate shows, else of
 its image while the image shows; the credit is held to where its image is
-laid out, shown or not.
+laid out, shown or not. Any other image is *bare*.
 
 A zoomed display (an image of what another camera sees) is no picture: no
 image check reads one, as a framed image's image or alone.
@@ -43,11 +43,12 @@ __all__ = [
     "raster_shows",
     "raster_size",
     "spans",
+    "pixels_of",
 ]
 
 import os
 from collections.abc import Callable, Container
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
@@ -118,13 +119,19 @@ class Measure(Protocol):
 class Picture:
     """What an image leaf shows: the file it was loaded from (``None`` for
     pixels given as an array), whether it is retrieved (it carries a
-    sidecar), and whether a framed image holds it. Its pixels are not read:
-    a media object's are a decoded frame.
+    sidecar), whether a framed image holds it, the background colour (RGB,
+    0 to 1) it is laid over, and its pixels as the frame held them
+    (``raster``: rows from the top, :func:`pixels_of`). The raster is taken
+    when the frame is read, never later from the object, which a recording
+    moves on from, and only of a still image, whose pixels the record holds:
+    any other picture has none.
     """
 
     path: str | None
     retrieved: bool
     framed: bool
+    ground: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    raster: np.ndarray | None = field(default=None, compare=False, repr=False)
 
     def name(self, kind: str) -> str:
         """How a finding names it: its type and its file."""
@@ -263,8 +270,14 @@ def framed_of(
     )
 
 
-def picture_of(mob: Mobject, chain: tuple[Mobject, ...]) -> Picture:
-    """The picture the image leaf ``mob`` (held by ``chain``) shows."""
+def picture_of(
+    mob: Mobject,
+    chain: tuple[Mobject, ...],
+    ground: tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> Picture:
+    """The picture the image leaf ``mob`` (held by ``chain``) shows, laid
+    over a background of ``ground``.
+    """
     path = getattr(mob, "path", None)
     path = str(path) if path else None
     retrieved = isinstance(getattr(mob, "sidecar", None), dict) or bool(
@@ -274,7 +287,38 @@ def picture_of(mob: Mobject, chain: tuple[Mobject, ...]) -> Picture:
         path=path,
         retrieved=retrieved,
         framed=any(is_framed(m) for m in chain),
+        ground=ground,
+        raster=_held_raster(mob),
     )
+
+
+def _held_raster(mob: Mobject) -> np.ndarray | None:
+    """The pixels a still image holds (the record keeps them, so taking
+    them costs nothing); ``None`` for any other picture, whose pixels are
+    decoded when asked (a clip's frame, copied at partial opacity) and are
+    not read.
+    """
+    from arachne.mobject.types.image_mobject import ImageMobject
+
+    return pixels_of(mob) if isinstance(mob, ImageMobject) else None
+
+
+def pixels_of(mob: Any) -> np.ndarray | None:
+    """``mob``'s pixels, ``(rows, columns, 3 or 4)`` with rows from the top;
+    ``None`` for one that holds none to read, or refuses to give them (a
+    clip whose clock has run past its end).
+    """
+    try:
+        pixels = getattr(mob, "pixel_array", None)
+    except Exception:
+        # Whatever an object raises giving its picture, the lint reads none.
+        return None
+    if pixels is None:
+        return None
+    pixels = np.asarray(pixels)
+    if pixels.ndim != 3 or pixels.shape[2] not in (3, 4) or not pixels.size:
+        return None
+    return pixels
 
 
 def _name(framed: Mobject, image: Mobject | None) -> str:
