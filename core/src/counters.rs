@@ -97,8 +97,13 @@ pub static JOINS_UNMATCHED: AtomicU64 = AtomicU64::new(0);
 /// pixel's (`composite::Producer::own_share`), where the order or a report reads them.
 pub static OWN_SHARES_MADE: AtomicU64 = AtomicU64::new(0);
 pub static OWN_SHARES_FILLED: AtomicU64 = AtomicU64::new(0);
+/// Fragments the label plan's visit handed it, at the pixels of the tiles it reads
+/// (`composite::TransparentPass::visit_labels`): the depth rows a visit making every fragment's
+/// would make; and the rows it made, each where the plan first read it.
+pub static LABEL_VISIT_FRAGMENTS: AtomicU64 = AtomicU64::new(0);
+pub static LABEL_VISIT_DEPTHS: AtomicU64 = AtomicU64::new(0);
 
-const ALL: [(&str, &AtomicU64); 40] = [
+const ALL: [(&str, &AtomicU64); 42] = [
     ("near", &NEAR),
     ("bounds_tested", &BOUNDS_TESTED),
     ("key_under", &KEY_UNDER),
@@ -139,6 +144,8 @@ const ALL: [(&str, &AtomicU64); 40] = [
     ("joins_unmatched", &JOINS_UNMATCHED),
     ("own_shares_made", &OWN_SHARES_MADE),
     ("own_shares_filled", &OWN_SHARES_FILLED),
+    ("label_visit_fragments", &LABEL_VISIT_FRAGMENTS),
+    ("label_visit_depths", &LABEL_VISIT_DEPTHS),
 ];
 
 /// Adds `n` to `counter`.
