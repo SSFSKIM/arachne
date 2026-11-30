@@ -51,13 +51,16 @@ import statistics
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import scenes  # noqa: E402
-import sources  # noqa: E402
-from whole import pin  # noqa: E402
+# The standard library alone until a mode has chosen: the whole-frame mode
+# pins the process and imports its engine before NumPy loads.
+from whole import SCENES, import_engine, pin  # noqa: E402
+
+if TYPE_CHECKING:
+    import scenes
 
 
 def _ms(seconds: list[float]) -> dict[str, float]:
@@ -121,6 +124,7 @@ def _store(directory: Path, built: scenes.Built) -> None:
 
 def _load(directory: Path, name: str) -> scenes.Built:
     import arachne_core as ac
+    import scenes
 
     counts = json.loads((directory / f"{name}.json").read_text())
     built = scenes.Built(name, counts.pop("count"), **counts)
@@ -129,6 +133,12 @@ def _load(directory: Path, name: str) -> scenes.Built:
 
 
 def smoke() -> int:
+    import_engine("arachne")
+    import scenes
+    import sources
+
+    import arachne
+
     size = (192, 108)
     arrows = scenes.arrows(16, 2, size=size, light="ce", encode=False)
     assert arrows.instances == 1, arrows
@@ -140,10 +150,8 @@ def smoke() -> int:
     orbit = scenes.spheres(50, 2, size=size, light="ce", encode=False)
     assert orbit.frames[0].shape == (50, 3, 4)
     assert (orbit.frames[0] != orbit.frames[1]).any()
-    import arachne
-
     with arachne.tempconfig({"pixel_width": size[0], "pixel_height": size[1]}):
-        for name in sources.NAMES:
+        for name in SCENES:
             sources.build(arachne, name, 4).set_state(37)
     print(
         f"smoke: arrows {arrows.count} -> {arrows.instances} instances record,"
@@ -159,6 +167,9 @@ def main(argv: list[str] | None = None) -> int:
         import whole
 
         return whole.main([a for a in argv if a != "--whole"])
+    import_engine("arachne")
+    import scenes
+
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--scenes", default="spheres,arrows,points")
     parser.add_argument("--frames", type=int, default=100)

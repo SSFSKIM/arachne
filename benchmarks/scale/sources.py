@@ -6,10 +6,14 @@ source is the same scene on both. NumPy is the only other import.
 
 - ``arrows``: an ``ArrowVectorField`` of about ``n`` arrows, a 3D camera
   turning about it (:func:`orbit_theta`).
-- ``arrows_flat``: the same field under a still 2D camera.
+- ``arrows_flat``: the same field under a still 2D camera: a stationary field,
+  the same every frame. After the first frame its timing is a stationary
+  field's frame on a warm stream, and says nothing of arrows that move under
+  a flat camera.
 - ``points``: a ``PMobject`` of ``n`` points under the turning camera.
 - ``spheres``: ``n`` ``Sphere`` surfaces of the prototype's resolution (8
-  bands pole to pole by 16 around), each moved along its orbit every frame
+  bands pole to pole by 16 around), filled and never stroked, as the core
+  draws a mesh's instances, each moved along its orbit every frame
   (:func:`sphere_placements`) under a still 3D camera: CE's side of the
   sphere row. Arachne's side is the authored ``instances`` record
   (``scenes.SphereRecord``), since no scene source reaches the instanced path.
@@ -124,7 +128,7 @@ def _sphere_field(lib: Any, n: int) -> Source:
                 resolution=SPHERE_RESOLUTION,
                 checkerboard_colors=False,
                 fill_color=colour,
-                stroke_color=colour,
+                stroke_width=0,
             )
         )
     held = {"at": at}
@@ -155,7 +159,3 @@ def build(lib: Any, name: str, n: int) -> Source:
         return Source(name, count, lib.Camera(), [mobject], turns=False)
     camera = lib.ThreeDCamera(phi=PHI, theta=orbit_theta(0))
     return Source(name, count, camera, [mobject], turns=True)
-
-
-#: The scenes, as the benchmark names them.
-NAMES = ("arrows", "arrows_flat", "points", "spheres")

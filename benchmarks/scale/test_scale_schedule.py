@@ -127,7 +127,12 @@ def test_no_frame_starts_once_the_budget_is_spent():
     assert [line["kind"] for line in lines] == ["stop"]
 
 
-def _lines(engine, ids, cost, *, scene="spheres", n=10_000, late=()):
+def _start(engine, *, scene="spheres", asked=10_000):
+    """The line a run writes before it builds, all a run killed then leaves."""
+    return {"kind": "start", "engine": engine, "scene": scene, "count_asked": asked}
+
+
+def _lines(engine, ids, cost, *, scene="spheres", n=10_000, asked=None, late=()):
     found = [
         {"kind": "frame", "frame": 0, "warmup": True, "whole_s": 99.0, "parts_s": {}}
     ]
@@ -142,7 +147,10 @@ def _lines(engine, ids, cost, *, scene="spheres", n=10_000, late=()):
         }
         for k in ids
     ]
-    return _frames(found, engine=engine, scene=scene, n=n)
+    return [
+        _start(engine, scene=scene, asked=n if asked is None else asked),
+        *_frames(found, engine=engine, scene=scene, n=n),
+    ]
 
 
 def test_a_row_is_compared_over_matched_ids_only():
@@ -190,5 +198,24 @@ def test_warmups_and_late_frames_never_match():
 def test_rows_of_different_scenes_are_not_compared():
     ours = _lines("arachne", range(1, 11), lambda k: 1.0, n=1_000)
     theirs = _lines("ce", range(1, 11), lambda k: 1.0, n=10_000)
+    with pytest.raises(ValueError, match="count_asked"):
+        schedule.compare(ours, theirs)
+    other = _lines("ce", range(1, 11), lambda k: 1.0, n=1_000, scene="points")
+    with pytest.raises(ValueError, match="scene"):
+        schedule.compare(ours, other)
+
+
+def test_the_counts_built_must_agree_where_both_were_built():
+    ours = _lines("arachne", range(1, 11), lambda k: 1.0, n=1_024, asked=1_000)
+    theirs = _lines("ce", range(1, 11), lambda k: 1.0, n=1_000, asked=1_000)
     with pytest.raises(ValueError, match="n"):
         schedule.compare(ours, theirs)
+
+
+def test_a_run_killed_while_building_matches_nothing():
+    ours = _lines("arachne", schedule.frame_ids("spread"), lambda k: 30.0)
+    row = schedule.compare(ours, [_start("ce")])
+    assert row["result"] == "no result"
+    assert row["count"] == 0
+    assert row["n"] == 10_000
+    assert row["drawn"] == {"arachne": list(schedule.frame_ids("spread")), "ce": []}

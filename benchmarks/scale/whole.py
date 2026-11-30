@@ -12,14 +12,21 @@ Usage::
 One process runs one row: one engine, one scene (``arrows``, ``arrows_flat``,
 ``points``, ``spheres``; :mod:`sources`) at one count. ``--engine ce`` is CE
 0.20.1 in its own environment and imports ``manim``, never Arachne;
-``--engine arachne`` needs the compiled core. The process is pinned to
-``--cpus`` (Linux) before the scene is built. Which frame ids are drawn, and
-when the run stops (``--budget-s`` from the process's start, construction
-included), is the committed schedule's (``schedule.py``); each id's state is
+``--engine arachne`` needs the compiled core. Until the process is pinned to
+``--cpus`` (Linux) and its engine imported, nothing but the standard library
+is loaded: Arachne's numeric policy is set as ``arachne`` loads, before NumPy.
+Which frame ids are drawn, and when the run stops (``--budget-s`` from
+``--started-at``, the driver's launch in seconds since the epoch, else from
+this module's first import; startup and construction included), is the
+committed schedule's (``schedule.py``); each id's state is
 set directly (:meth:`sources.Source.set_state`), and that setting is timed
 apart from the frame (``set_s``).
 
 What a frame is, part by part (seconds; the parts sum to ``whole_s``):
+
+``arrows_flat`` is a stationary field: after the first frame its timing is
+that of a stationary field on a warm stream (``motion`` says so in the
+output), not of arrows that move under a flat camera.
 
 - Arachne, ``arrows``, ``arrows_flat``, ``points``: the core path's frame,
   ``CorePainter.paint`` on the scene's camera and mobjects, with ``--threads``
@@ -46,8 +53,10 @@ written, so a run killed at its stop keeps every frame it finished. Every
 line has ``kind``, ``engine`` and ``scene``, and once the scene is built
 ``n``, its count of marks:
 
-- ``start``: ``count_asked``, ``size``, ``schedule``, ``budget_s``, the
-  engine's version, ``pinned``, ``machine``;
+- ``start``: ``count_asked``, ``motion``, ``size``, ``schedule``,
+  ``budget_s``, ``started_at``, ``launched_s`` (since then), the engine's
+  version, ``pinned``, ``machine``. A run killed while it builds leaves this
+  line alone, and matches nothing;
 - ``built``: ``built_s``;
 - ``frame``: ``frame`` (the id), ``warmup``, ``set_s``, ``whole_s``,
   ``parts_s`` by part, and ``late`` when it ended past the stop;
@@ -62,23 +71,42 @@ A row's result over two runs is ``python schedule.py compare A B``.
 
 from __future__ import annotations
 
-import argparse
-import contextlib
-import json
-import os
-import platform
-import sys
 import time
-from collections.abc import Callable, Iterator
-from fractions import Fraction
-from pathlib import Path
-from typing import IO, Any
+
+#: When this process reached the benchmark, the deadline's origin unless the
+#: driver gives its launch (``--started-at``).
+LAUNCHED = time.time()
+
+import argparse  # noqa: E402
+import contextlib  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import platform  # noqa: E402
+import sys  # noqa: E402
+from collections.abc import Callable, Iterator  # noqa: E402
+from fractions import Fraction  # noqa: E402
+from pathlib import Path  # noqa: E402
+from typing import IO, TYPE_CHECKING, Any  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import scenes  # noqa: E402
+# The standard library alone here: the process is pinned, and its engine
+# imported, before NumPy loads (``scenes`` and ``sources`` are imported after).
 import schedule as committed  # noqa: E402
-import sources  # noqa: E402
+
+if TYPE_CHECKING:
+    import scenes
+    import sources
+
+#: The scenes, as the benchmark names them.
+SCENES = ("arrows", "arrows_flat", "points", "spheres")
+#: What moves from frame to frame in each scene, as its lines state it.
+MOTION = {
+    "arrows": "the camera orbits a still field",
+    "arrows_flat": "a stationary field on a warm stream",
+    "points": "the camera orbits a still cloud",
+    "spheres": "every sphere moves along its orbit",
+}
 
 #: Arachne's parts on the painter's path, as ``parts_s`` names them.
 ARACHNE_PARTS = (
@@ -163,6 +191,8 @@ class CeFrames:
         )
 
     def build(self) -> None:
+        import sources
+
         self.source = sources.build(self.lib, self.scene, self.asked)
         camera = self.source.camera
         gather = camera.get_mobjects_to_display
@@ -252,6 +282,9 @@ class ArachneFrames:
         )
 
     def build(self) -> None:
+        import scenes
+        import sources
+
         if self.scene == "spheres":
             self.record = scenes.SphereRecord(
                 self.asked, size=self.size, light=self.light
@@ -352,22 +385,28 @@ def row(
     schedule: str,
     budget_s: float,
     out: IO[str],
-    started: float | None = None,
+    started_at: float | None = None,
     start: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Build ``frames``' scene and draw the frame ids ``schedule`` names, the
-    stop ``budget_s`` after ``started`` (now, unless given), writing JSON
-    lines to ``out``; the frame lines are returned.
+    stop ``budget_s`` after ``started_at`` (seconds since the epoch; now,
+    unless given), writing JSON lines to ``out``; the frame lines are
+    returned.
     """
-    started = time.perf_counter() if started is None else started
+    now = time.time()
+    started_at = now if started_at is None else started_at
+    deadline = time.perf_counter() + (started_at + budget_s - now)
     emit = _Lines(out, engine=frames.engine, scene=frames.scene)
     emit(
         {
             "kind": "start",
             "count_asked": frames.asked,
+            "motion": MOTION[frames.scene],
             "size": list(frames.size),
             "schedule": schedule,
             "budget_s": budget_s,
+            "started_at": started_at,
+            "launched_s": now - started_at,
             **frames.describe(),
             **(start or {}),
         }
@@ -383,7 +422,7 @@ def row(
         frames.build()
         emit.common["n"] = frames.count
         emit({"kind": "built", "built_s": time.perf_counter() - begun})
-        committed.run(frames, schedule=schedule, deadline=started + budget_s, emit=keep)
+        committed.run(frames, schedule=schedule, deadline=deadline, emit=keep)
     emit({**committed.summary(lines), **frames.route()})
     return lines
 
@@ -434,19 +473,34 @@ def _output(path: Path | None) -> Iterator[IO[str]]:
         yield out
 
 
+def import_engine(name: str) -> None:
+    """Import the engine ``name`` names, before anything that loads NumPy:
+    Arachne's numeric policy is set as ``arachne`` loads.
+    """
+    if name == "arachne":
+        import arachne  # noqa: F401
+    else:
+        import manim  # noqa: F401
+
+
 def main(argv: list[str] | None = None) -> int:
-    started = time.perf_counter()
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--engine", choices=("arachne", "ce"), required=True)
-    parser.add_argument("--scene", choices=sources.NAMES)
+    parser.add_argument("--scene", choices=SCENES)
     parser.add_argument("--count", type=int, help="the scene's count of marks")
     parser.add_argument("--size", default="1920x1080")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--cpus", default="0,1")
-    parser.add_argument("--light", choices=sorted(scenes.LIGHTS), default="ce")
+    parser.add_argument("--light", choices=("ce", "soft"), default="ce")
     parser.add_argument("--schedule", default="auto")
     parser.add_argument("--budget-s", type=float, default=committed.BUDGET_S)
     parser.add_argument("--out", type=Path)
+    parser.add_argument(
+        "--started-at",
+        type=float,
+        default=LAUNCHED,
+        help="the launch, in seconds since the epoch, the budget runs from",
+    )
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args(argv)
     if args.smoke:
@@ -455,6 +509,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--scene is needed")
     args.size = tuple(int(v) for v in args.size.split("x"))
     pinned = pin([int(c) for c in args.cpus.split(",")])
+    import_engine(args.engine)
+    import scenes
+
     frames = _frames(args, args.scene, args.count or scenes.COUNTS[args.scene])
     with _output(args.out) as out:
         row(
@@ -462,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
             schedule=args.schedule,
             budget_s=args.budget_s,
             out=out,
-            started=started,
+            started_at=args.started_at,
             start={
                 "pinned": pinned,
                 "machine": f"{platform.machine()} {platform.processor()}".strip(),
