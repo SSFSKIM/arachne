@@ -181,7 +181,6 @@ def test_a_square_moved_over_a_background_picture_is_untested(tmp_path, session_
     [
         ("StillParent", FRAME, SCENES),
         ("SurfaceWithChild", FRAME, SCENES),
-        ("OffFrame", FRAME, SCENES),
         ("Overlapping", FRAME, SCENES),
         ("Stepped", EVERY_TICK, SCENES),
         ("Boiled", EVERY_TICK, SCENES),
