@@ -1187,6 +1187,8 @@ impl<'a> TransparentPass<'a> {
                     .iter()
                     .map(|f| Depths::of(self.producers, f, x, y)),
             );
+            #[cfg(test)]
+            VISIT_DEPTH_ROWS.set(VISIT_DEPTH_ROWS.get() + depths.len());
             visit(x, y, &fragments, &coverage, &depths);
         }
     }
@@ -1703,6 +1705,8 @@ thread_local! {
         const { std::cell::Cell::new(OwnFill::Lazy) };
     /// The shares the passes on this thread made the pixel's ([`fill_share`]).
     pub(crate) static OWN_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The fragments' depth rows the visits on this thread made ([`Depths::of`]).
+    pub(crate) static VISIT_DEPTH_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Where a pass makes a stroke's own share the pixel's ([`Fragment::own`]): each place it is read.
