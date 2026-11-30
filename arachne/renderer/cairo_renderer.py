@@ -145,6 +145,10 @@ class CairoRenderer:
         self.static_image: PixelArray | None = None
         self.draws = DrawReuse(1)
         self.frame_runs: dict[int, tuple[int, ...]] = {}
+        #: The painter state (:meth:`_painter_state`) the first play keyed on
+        #: the core was keyed by, which the render's painters latch; ``None``
+        #: until such a play.
+        self._latched_state: tuple[str, ...] | None = None
         #: The plays run so far, while their frames wait for the workers;
         #: ``None`` when each play is drawn as the render reaches it.
         self._deferred: list[_Deferred] | None = None
@@ -256,6 +260,8 @@ class CairoRenderer:
                 ),
                 renderer_state=(*self._grid_phase(scene), *self._painter_state()),
             )
+            if self._light_changed():
+                cache_key = uncached_key(self.num_plays)
 
         timeline = scene._arachne_timeline
         fps = exact(self.camera.frame_rate)
@@ -430,6 +436,29 @@ class CairoRenderer:
 
         light = light_model()
         return ("core",) if light is None else ("core", repr(light))
+
+    def _light_changed(self) -> bool:
+        """Whether the play about to run is keyed by another light than the
+        one the render's painters latched, which draw it all the same: its
+        key would name a light it is not drawn in, so it is unrepeatable and
+        never cached (``core_light`` and its parameters are a render's
+        options, read as its painters are built). The first play keyed on the
+        core latches the light; Cairo does not read it.
+        """
+        state = self._painter_state()
+        if not state:
+            return False
+        if self._latched_state is None:
+            self._latched_state = state
+            return False
+        if state == self._latched_state:
+            return False
+        logger.warning(
+            "Play %(n)s is not cached: core_light changed after the render's"
+            " painters took it, so the play is drawn in the light they kept.",
+            {"n": self.num_plays},
+        )
+        return True
 
     def _draw_play(
         self,

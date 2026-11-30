@@ -89,9 +89,10 @@ def test_a_scene_that_changes_the_light_back_is_cached_again(tmp_path):
     class Back(Lit):
         def construct(self):
             super().construct()
+            ball = self.mobjects[0]
             with tempconfig({"core_light": "soft"}):
-                self.play(self.mobjects[0].animate.shift(RIGHT * 0.1), run_time=RUN_TIME)
-            self.play(self.mobjects[0].animate.shift(RIGHT * 0.1), run_time=RUN_TIME)
+                self.play(ball.animate.shift(RIGHT * 0.1), run_time=RUN_TIME)
+            self.play(ball.animate.shift(RIGHT * 0.1), run_time=RUN_TIME)
 
     keys = hashes(Back, tmp_path, "core")
     assert [str(key).startswith("uncached_") for key in keys] == [
