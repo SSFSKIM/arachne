@@ -21,8 +21,9 @@ an axis's line or ticks against anything but text; a grid against anything
 but text drawn after it (content on its background); a point-sized marker
 against a stroke, or another marker; a stroke touching only at its own
 ends (unless the other is text or axis furniture); two strokes drawn along
-each other, or a stroke along a filled shape's own outline; and a text
-drawn over a framed image's panel, a label on the picture.
+each other, or a stroke along a filled shape's own outline; a text drawn
+over a framed image's panel, a label on the picture; and anything with a
+bare image, which is asked only whether it is painted over a text.
 
 A contact that overlaps (a stroke whose centre line enters a glyph's ink,
 or anything else past touching) between a text and something drawn after
@@ -175,7 +176,7 @@ def _pair(
         )
     if excused or _layered(a, b) or _reads_clean(parts, units, terms, a, b, required):
         return None
-    if _over_a_panel(a, b):
+    if _over_a_panel(a, b) or a.bare or b.bare:
         return None
     shown = f"{_called(a)} and {_called(b)}"
     if not (a.text or b.text):
@@ -425,6 +426,14 @@ def _reads_clean(
 
 
 def _haloed(parts: Parts, text: Measured) -> bool:
+    return haloed(parts, text.glyphs)
+
+
+def haloed(parts: Parts, glyphs: Iterable[Leaf]) -> bool:
+    """Whether every one of a text's ``glyphs`` carries a halo that masks:
+    a background stroke :data:`HALO_WIDTH` wide (before the camera scales
+    it) and :data:`HALO_OPACITY` opaque.
+    """
     scale = (
         parts.view.cairo_line_width_multiple
         * parts.view.home_width
@@ -433,7 +442,7 @@ def _haloed(parts: Parts, text: Measured) -> bool:
     return all(
         leaf.halo_width / scale >= HALO_WIDTH - 1e-9
         and leaf.halo_opacity >= HALO_OPACITY
-        for leaf in text.glyphs
+        for leaf in glyphs
     )
 
 

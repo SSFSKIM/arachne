@@ -8,7 +8,8 @@ such samples), and as it ends. What it finds at a sample stays open while
 it is found again, and once it has been on screen for :data:`HOLD_PERSIST`
 from the sample it was first found at to the last it was found at, it is
 reported, ``held``, with that span. It asks four things, and the image
-checks (:mod:`.rules.images`), at home or away from it:
+checks (:mod:`.rules.images`) and whether a text over a picture reads
+(:mod:`.rules.legibility`), at home or away from it:
 
 - **a text at the frame's edge**: its glyphs within :data:`TEXT_MARGIN` of
   an edge, or past it (``clip.frame_edge``);
@@ -103,6 +104,7 @@ from .rules._pairs import _measure, pair_findings
 from .rules._units import Measured, measured_units
 from .rules.frame_edge import edge_findings
 from .rules.images import image_findings, panel_edges
+from .rules.legibility import legibility
 
 if TYPE_CHECKING:
     from arachne.camera.projection import View
@@ -382,9 +384,11 @@ class _Watch:
         for f in edge_findings(parts, edge_terms, margin=TEXT_MARGIN, among=edged):
             found[("edge", f.objects[0].id)] = f
         if home:
-            for f in self._exits(parts, live):
+            # A bare image is asked only whether it covers a text.
+            shapes = [u for u in live if not u.bare]
+            for f in self._exits(parts, shapes):
                 found[("exit", f.objects[0].id)] = f
-            for f in self._left_behind(parts, live, moved):
+            for f in self._left_behind(parts, shapes, moved):
                 found[("strand", f.objects[0].id)] = f
             owned = [self._owned(u) for u in live]
             for f in pair_findings(parts, terms, among=owned, text_only=True):
@@ -395,10 +399,12 @@ class _Watch:
                 kind = "cover" if f.code == "occlusion.glyph" else "touch"
                 found[(kind, *(o.id for o in f.objects))] = f
         # The image checks, at home or not: a panel the frame's edge cuts, a
-        # credit, an enlarged picture, a retrieved image shown bare.
+        # credit, an enlarged picture, a retrieved image shown bare, a text
+        # that does not read over a picture.
         for f in panel_edges(parts, terms, among=live):
             found.setdefault(("exit", f.objects[0].id), f)
         found.update(image_findings(parts, terms, going=leaving))
+        found.update(legibility(parts, terms, among=live))
         # What a finding names, among every unit on the frame: the image
         # checks read what a play carries too (a retrieved image shown bare
         # is no unit at all).
