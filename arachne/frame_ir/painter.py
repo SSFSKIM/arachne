@@ -857,11 +857,18 @@ _PAINTERS: weakref.WeakKeyDictionary[Any, tuple[int, str, Any]] = (
 )
 
 
-def painter_for(record: Any, draw_path: str, role: str = "frames") -> Any:
+def painter_for(
+    record: Any,
+    draw_path: str,
+    role: str = "frames",
+    light: Callable[[], Any] | None = None,
+) -> Any:
     """The painter of ``draw_path`` for ``record`` in this process,
     made on first use and kept until the :class:`Owner` it was made under is
     released; ``None`` on ``cairo``. ``role`` keeps apart streams that draw
-    different things (a play's static pictures and its frames).
+    different things (a play's static pictures and its frames). ``light``,
+    when given, is asked for the light model the core's painter is built in
+    (:func:`render_light`), instead of the configured one.
     """
     if draw_path not in DRAW_PATHS:
         raise ValueError(f"draw_path {draw_path!r} is not one of {sorted(DRAW_PATHS)}")
@@ -876,8 +883,30 @@ def painter_for(record: Any, draw_path: str, role: str = "frames") -> Any:
     found = painters[2].get(role)
     if found is None:
         stream = FrameStream(origins=record_origins(record))
-        found = painters[2][role] = painter_class(draw_path)(stream=stream)
+        found = painters[2][role] = painter_class(draw_path)(
+            stream=stream, **core_light(draw_path, light)
+        )
     return found
+
+
+def render_light(renderer: Any) -> Callable[[], Any] | None:
+    """What asks ``renderer`` for the light its core painters are built in,
+    one for the whole render (``CairoRenderer.painted_light``), so that the
+    painters of its recorded frames and of its live ones draw in the light
+    its plays are keyed by; ``None`` for a renderer that keeps none, whose
+    painters take the configured light as they are built.
+    """
+    return getattr(renderer, "painted_light", None)
+
+
+def core_light(draw_path: str, light: Callable[[], Any] | None) -> dict[str, Any]:
+    """The ``light`` argument of a painter of ``draw_path`` built by a render
+    that gives it one (``light`` asks for it; only the core's painter takes
+    it, and only a core painter asks).
+    """
+    if draw_path != "core" or light is None:
+        return {}
+    return {"light": light()}
 
 
 def record_origins(record: Any) -> Callable[[Any], Any]:

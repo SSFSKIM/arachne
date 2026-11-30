@@ -17,7 +17,7 @@ overlay rounds where CE's rounds.
 
 from __future__ import annotations
 
-__all__ = ["CorePainter", "light_model"]
+__all__ = ["CONFIGURED", "CorePainter", "light_model"]
 
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
@@ -65,13 +65,22 @@ def light_model() -> tuple[int, tuple[float, float]] | None:
     return (SOFT_DIFFUSE_CODE, (float(ambient), float(wrap)))
 
 
+#: A painter's ``light`` when it is not given one: the light ``core_light``
+#: names as the painter is built (:func:`light_model`).
+CONFIGURED: Any = object()
+
+
 class CorePainter:
     """Frames through XF, drawn by the core, the overlay by Cairo over them.
 
     The painter's interface is :class:`~.painter.IrCairoPainter`'s. ``keep``
     keeps every delta sent (``deltas``), for tests; by default the class's
     ``keep_all``. ``threads`` is the core's drawing threads per frame (the
-    frame is the same for any count).
+    frame is the same for any count). ``light`` is the light model it is
+    handed for a 3D view (:func:`light_model`'s result: ``None`` for CE's),
+    which a render gives every painter it builds so that they draw in the
+    light its plays are keyed by; by default the configured light as the
+    painter is built.
     """
 
     keep_all = False
@@ -104,6 +113,7 @@ class CorePainter:
         stream: FrameStream | None = None,
         threads: int = 1,
         instancing: bool | None = None,
+        light: Any = CONFIGURED,
     ) -> None:
         try:
             import arachne_core
@@ -126,7 +136,9 @@ class CorePainter:
         #: The deltas as the core received them, their geometry snapped
         #: (:mod:`.canonical`), a 3D view stated in the light ``core_light``
         #: names.
-        self.canonical = Canonical(light=light_model())
+        self.canonical = Canonical(
+            light=light_model() if light is CONFIGURED else light
+        )
         #: The deltas as made, their runs batched for the core (Cairo draws
         #: from them as made).
         self.batches = Instancing(
