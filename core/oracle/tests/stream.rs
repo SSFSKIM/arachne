@@ -809,6 +809,8 @@ fn instances(n: usize, stroke: usize, objects: Vec<u32>) -> Delta {
         fill: fill.key(),
         stroke: strokes.key(),
         objects,
+        parts: Vec::new(),
+        widths: Vec::new(),
     });
     let mut bad = next(vec![t], vec![r]);
     bad.upload_paints = if n == stroke {
