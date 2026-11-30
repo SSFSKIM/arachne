@@ -504,6 +504,70 @@ impl Meshes {
     }
 }
 
+impl Meshes {
+    /// The triangles as the prepared frame's rows, in the order they are held, and their tiles'
+    /// bins ([`crate::prepared::TriangleRow`]).
+    pub(crate) fn export_into(&self, data: &mut crate::prepared::PreparedData) {
+        use crate::prepared::{Bins, TriangleRow, plane_row};
+        let records = self.records.as_deref();
+        data.triangles = self
+            .tris
+            .iter()
+            .map(|t| {
+                let (colour, flat, channels, alpha) = match t.colour {
+                    TriangleColour::Flat(c) => (0, c, [[0.0; 4]; 3], 0.0),
+                    TriangleColour::Encoded(p, a) => (1, [0; 4], p.map(plane_row), a),
+                    TriangleColour::Linear(p, a) => (2, [0; 4], p.map(plane_row), a),
+                };
+                // The record its fragments carry, read as `raster` reads it.
+                let record = records
+                    .filter(|_| t.flat)
+                    .and_then(|r| r.flat_record(t.handle - 1))
+                    .map_or(0, |_| t.handle);
+                TriangleRow {
+                    corners: corners_of(&t.edges),
+                    edges: t.edges,
+                    bbox: t.bbox,
+                    depth: plane_row(t.depth),
+                    colour,
+                    flat,
+                    channels,
+                    alpha,
+                    opaque: t.opaque,
+                    order: t.order,
+                    sub: t.sub,
+                    surface: t.surface,
+                    identities: t.plane,
+                    handle: t.handle,
+                    record,
+                    snap: t.snap,
+                    wide: t.wide,
+                }
+            })
+            .collect();
+        data.triangle_bins = Bins::of(&self.bins);
+    }
+}
+
+/// A triangle's snapped corners, in the order its edge functions run from them (edge `k` from
+/// corner `k` to corner `k + 1`), found again from those functions: corner 0 lies on edge 0's
+/// line and on edge 2's, and each next corner is the last moved along its edge. Exact: the
+/// corners are integers, and the products are taken in 128 bits.
+fn corners_of(edges: &[[i64; 4]; 3]) -> [[i64; 2]; 3] {
+    // Edge `k` is `e(p) = dx p.y - dy p.x + c`: `[dx, -dy, c, bias]`.
+    let [a0, b0, c0] = [edges[0][0], edges[0][1], edges[0][2]].map(i128::from);
+    let [a2, b2, c2] = [edges[2][0], edges[2][1], edges[2][2]].map(i128::from);
+    // Solve b x + a y = -c on edges 0 and 2.
+    let det = b0 * a2 - a0 * b2;
+    let x = (-c0 * a2 + a0 * c2) / det;
+    let y = (-b0 * c2 + c0 * b2) / det;
+    let v0 = [x as i64, y as i64];
+    let step = |v: [i64; 2], e: &[i64; 4]| [v[0] + e[0], v[1] - e[1]];
+    let v1 = step(v0, &edges[0]);
+    let v2 = step(v1, &edges[1]);
+    [v0, v1, v2]
+}
+
 impl Producer for Meshes {
     fn opaque<'a>(&'a self, pass: &mut OpaquePass<'a>) {
         self.raster(pass.rect(), true, |x, y, f| pass.add(x, y, f));

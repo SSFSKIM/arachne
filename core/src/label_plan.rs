@@ -143,6 +143,66 @@ pub struct LabelPlan {
 }
 
 impl LabelPlan {
+    /// Per order index, its label as an index into `groups` plus one; `0` for none.
+    pub(crate) fn label_of(&self) -> &[u32] {
+        &self.label_of
+    }
+
+    /// The plan as the prepared frame holds it ([`crate::prepared::LabelsData`]).
+    pub fn export(&self) -> crate::prepared::LabelsData {
+        use crate::prepared::{LabelsData, PairRow};
+        let mut sheet_of: Vec<[u32; 3]> = self
+            .sheet_of
+            .iter()
+            .map(|(&(order, sub), &sheet)| [order, sub, sheet])
+            .collect();
+        sheet_of.sort_unstable();
+        let mut behind = Vec::with_capacity(self.behind.len());
+        let mut behind_sheets = Vec::new();
+        for sheets in &self.behind {
+            let at = behind_sheets.len() as u32;
+            behind_sheets.extend_from_slice(sheets);
+            behind.push([at, behind_sheets.len() as u32]);
+        }
+        let pairs = self
+            .pairs
+            .iter()
+            .map(|p| {
+                let (outcome, open) = match p.outcome {
+                    Outcome::Qualifies => (0, 0),
+                    Outcome::NotNearer => (1, 0),
+                    Outcome::Open(why) => (
+                        2,
+                        match why {
+                            Open::Interval => 1,
+                            Open::Folded => 2,
+                            Open::Disconnected => 3,
+                            Open::Mesh => 4,
+                            Open::Label => 5,
+                        },
+                    ),
+                };
+                PairRow {
+                    group: p.group,
+                    surface: p.surface,
+                    sheet: p.sheet,
+                    centre: p.centre,
+                    outcome,
+                    open,
+                }
+            })
+            .collect();
+        LabelsData {
+            groups: self.groups.clone(),
+            label_of: self.label_of.clone(),
+            overlay: self.overlay.clone(),
+            sheet_of,
+            behind,
+            behind_sheets,
+            pairs,
+        }
+    }
+
     /// What fragment `f` is to the placement.
     pub fn role(&self, f: &Fragment) -> Role {
         let at = f.order as usize;

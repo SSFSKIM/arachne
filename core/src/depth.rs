@@ -1787,6 +1787,31 @@ impl Registry {
         self.planes[identity as usize - 1]
     }
 
+    /// The settled registry as the prepared frame's rows: per record offered, by handle, with
+    /// its points; per identity, its plane ([`crate::prepared::OfferRow`]).
+    pub(crate) fn export_into(&self, data: &mut crate::prepared::PreparedData) {
+        use crate::prepared::{OfferRow, world_plane_row};
+        for (handle, o) in self.offers.iter().enumerate() {
+            let p0 = data.registry_points.len() as u32;
+            data.registry_points.extend_from_slice(&o.points);
+            data.registry.push(OfferRow {
+                own: o.own.as_ref().map(world_plane_row).unwrap_or_default(),
+                own_set: o.own.is_some(),
+                flat: o.flat,
+                axis: o.axis.map_or(-1, |a| a as i32),
+                exact: o.exact,
+                points: [p0, data.registry_points.len() as u32],
+                dep: o.dep,
+                widest: o.widest,
+                spread: o.spread,
+                own_tolerance: o.own_tolerance,
+                identities: self.sets.get(handle).copied().unwrap_or([0; 4]),
+                attached: self.attached.get(handle).copied().unwrap_or(false),
+            });
+        }
+        data.identities = self.planes.iter().map(world_plane_row).collect();
+    }
+
     /// How many records lay on more identities than they carry ([`MOST_IDENTITIES`]).
     pub fn capped(&self) -> usize {
         self.capped
@@ -2623,6 +2648,80 @@ impl Flat {
 }
 
 impl Centreline {
+    /// Its segments as the prepared frame's rows, each with its bounds from `bounds` (one per
+    /// segment), its joints, splits and cubics after them, every index made absolute; the curve's
+    /// row with those ranges filled ([`crate::prepared::CurveRow`]).
+    pub(crate) fn export_into(
+        &self,
+        data: &mut crate::prepared::PreparedData,
+        bounds: &[[f64; 4]],
+    ) -> crate::prepared::CurveRow {
+        use crate::prepared::{CubicRow, CurveRow, JointRow, SegmentRow};
+        let base = data.curve_segments.len();
+        let cubic0 = data.curve_cubics.len();
+        for (i, &(p0, k0, p1, k1)) in self.segments.iter().enumerate() {
+            let partner = |end: usize| {
+                self.partners
+                    .get(i)
+                    .and_then(|p| p[end])
+                    .map_or(-1, |s| (base + s) as i64)
+            };
+            let cubic = match self.cubics.get(i) {
+                Some(&c) if c != u32::MAX => (cubic0 + c as usize) as i64,
+                _ => -1,
+            };
+            data.curve_segments.push(SegmentRow {
+                p0,
+                k0,
+                p1,
+                k1,
+                error: self.errors.get(i).copied().unwrap_or(0.0),
+                turn: self.turns.get(i).copied().unwrap_or(0.0),
+                partners: [partner(0), partner(1)],
+                cubic,
+                bounds: bounds.get(i).copied().unwrap_or_default(),
+            });
+        }
+        let j0 = data.curve_joints.len() as u32;
+        data.curve_joints
+            .extend(self.joints.iter().map(|&(segment, b)| JointRow {
+                segment: (base + segment) as u32,
+                end: b.end as u64,
+                gap: b.gap,
+                tol: b.tol,
+                key: b.key,
+                split: b.split,
+            }));
+        let s0 = data.curve_splits.len() as u32;
+        data.curve_splits
+            .extend(self.splits.iter().map(|&(gap, slack)| [gap, slack]));
+        data.curve_cubics
+            .extend(self.flats.iter().map(|f| CubicRow {
+                length: f.length,
+                step: f.step,
+                chord: f.chord,
+                far: f.far,
+                lateral: f.lateral,
+                along: f.along,
+                low: f.low,
+                high: f.high,
+                kmax: f.kmax,
+                kends: f.kends,
+                span: f.span,
+                adjacent: f.adjacent,
+                slope: f.slope,
+            }));
+        CurveRow {
+            segments: [base as u32, data.curve_segments.len() as u32],
+            joints: [j0, data.curve_joints.len() as u32],
+            splits: [s0, data.curve_splits.len() as u32],
+            cubics: [cubic0 as u32, data.curve_cubics.len() as u32],
+            joined_most: self.joined_most,
+            scale: self.scale,
+            ..CurveRow::default()
+        }
+    }
+
     /// A centreline through screen points `(point, key)`, in order. Runs of points are joined;
     /// `breaks` lists the indices where a new run starts.
     pub fn new(points: &[([f64; 2], f64)], breaks: &[usize]) -> Centreline {

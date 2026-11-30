@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 
 mod contents;
+mod prepared;
 
 // ---------------------------------------------------------------------------------------------
 // Errors: the classes live in `arachne_core/_errors.py`.
@@ -975,6 +976,66 @@ impl PyStream {
         Ok(PyArray1::from_vec(py, rgba)
             .reshape([height as usize, width as usize, 4])?
             .into_any())
+    }
+
+    /// The frame ``draw(width, height, overlay=False)`` draws, prepared and not rasterized
+    /// (``prepared.rs``): a dict of NumPy arrays under the names of the core's ``PreparedData``
+    /// (structured arrays where a row has fields), with ``version``, ``size`` and ``needs``. Read
+    /// only; the same stream state and size give the same arrays. Raises Unsupported as drawing
+    /// does.
+    fn prepared<'py>(
+        &self,
+        py: Python<'py>,
+        width: u32,
+        height: u32,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let stream = &self.stream;
+        let data = py
+            .detach(|| stream.prepared(width, height).map(|p| p.export()))
+            .map_err(|e| draw_error(py, e))?;
+        prepared::to_dict(py, &data)
+    }
+
+    /// Draws the frame as ``draw(width, height, overlay=False)`` does, through its prepared
+    /// frame, and returns it with the time each part took: ``(frame, clock)``, ``clock`` a dict of
+    /// ``prepare`` (seconds from the call to the prepared frame), ``rasterize`` (seconds of its
+    /// rasterization alone) and ``stages`` (the preparation's stages in order, as ``(name,
+    /// seconds)``).
+    #[pyo3(signature = (width, height, *, threads=1))]
+    fn draw_clocked<'py>(
+        &self,
+        py: Python<'py>,
+        width: u32,
+        height: u32,
+        threads: usize,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyDict>)> {
+        let stream = &self.stream;
+        let (rgba, prepare, rasterize, stages) = py
+            .detach(|| {
+                let start = std::time::Instant::now();
+                let prepared = stream.prepared(width, height)?;
+                let prepare = start.elapsed();
+                let at = std::time::Instant::now();
+                let drawn = prepared.rasterize(threads)?;
+                let rasterize = at.elapsed();
+                let stages: Vec<(&'static str, f64)> = prepared
+                    .stages()
+                    .iter()
+                    .map(|(name, d)| (*name, d.as_secs_f64()))
+                    .collect();
+                Ok::<_, DrawError>((drawn.rgba, prepare, rasterize, stages))
+            })
+            .map_err(|e| draw_error(py, e))?;
+        let clock = PyDict::new(py);
+        clock.set_item("prepare", prepare.as_secs_f64())?;
+        clock.set_item("rasterize", rasterize.as_secs_f64())?;
+        clock.set_item("stages", stages)?;
+        Ok((
+            PyArray1::from_vec(py, rgba)
+                .reshape([height as usize, width as usize, 4])?
+                .into_any(),
+            clock,
+        ))
     }
 
     /// Whether the frame's camera-facing labels are placed (``label_plan.rs``): on, as a new

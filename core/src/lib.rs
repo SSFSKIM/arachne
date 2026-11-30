@@ -31,6 +31,8 @@
 //!   enough to composite it again (`Stream::diagnostic_resolves`).
 //! - `counters`: call counts of the depth read along curves, in a build with the `counters`
 //!   feature only.
+//! - [`prepared`]: the prepared frame, what drawing has made of a frame when it is about to
+//!   rasterize it, handed out read-only (`Stream::prepared`) for another rasterizer to draw.
 //! - [`probes`]: the class probes, the parity kit's fixtures (`parity/probes.rs`).
 //!
 //! The core's output may not depend on the machine: no runtime CPU-feature dispatch, no fused
@@ -71,6 +73,7 @@ pub mod normals;
 pub mod order;
 pub mod path;
 pub mod points;
+pub mod prepared;
 #[path = "../parity/probes.rs"]
 pub mod probes;
 pub mod project;

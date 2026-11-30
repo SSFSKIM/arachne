@@ -519,6 +519,20 @@ impl FaceShares {
             .then_some(shares[0])
     }
 
+    /// Its numbers as the prepared frame's row holds them ([`crate::prepared::LitRow`]).
+    pub(crate) fn export_into(&self, row: &mut crate::prepared::LitRow) {
+        for (k, t) in self.triangles.iter().enumerate() {
+            row.corner[k] = t.a;
+            row.e1[k] = t.e1;
+            row.e2[k] = t.e2;
+            row.inverse[k] = t.inverse;
+            row.shares[k] = t.shares;
+        }
+        row.origin = self.origin;
+        row.along = self.along;
+        row.side = self.side;
+    }
+
     /// The share at `(x, y)` on the pixel plane: read on the triangle the point lies on the side
     /// of the diagonal of.
     pub fn at(&self, x: f64, y: f64) -> f64 {

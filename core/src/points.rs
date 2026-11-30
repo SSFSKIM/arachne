@@ -218,6 +218,28 @@ impl Blocks {
         self.blocks.is_empty()
     }
 
+    /// The blocks as the prepared frame's rows, and their tiles' bins
+    /// ([`crate::prepared::BlockRow`]).
+    pub(crate) fn export_into(&self, data: &mut crate::prepared::PreparedData) {
+        use crate::prepared::{Bins, BlockRow, plane_row};
+        data.blocks = self
+            .blocks
+            .iter()
+            .map(|b| BlockRow {
+                bbox: [b.x0, b.y0, b.x1, b.y1],
+                at: b.at,
+                lo: b.lo,
+                side: b.side,
+                point: b.point,
+                points: b.points,
+                colour: b.colour,
+                depth: plane_row(b.depth),
+                order: b.order,
+            })
+            .collect();
+        data.block_bins = Bins::of(&self.bins);
+    }
+
     fn raster<'f>(&self, rect: Rect, opaque: bool, mut add: impl FnMut(u32, u32, Fragment<'f>)) {
         for &i in &self.bins[tile_index(self.width, rect.x0, rect.y0)] {
             let b = &self.blocks[i as usize];

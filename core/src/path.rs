@@ -2524,6 +2524,133 @@ impl Paths {
     }
 }
 
+impl Paths {
+    /// The layers as the prepared frame's rows, with their outlines, bands, paints and curves,
+    /// and their tiles' bins ([`crate::prepared::LayerRow`]).
+    pub(crate) fn export_into(&self, data: &mut crate::prepared::PreparedData) {
+        use crate::prepared::{Bins, EdgeRow, LayerRow, LitRow, plane_row};
+        let records = self.records.as_deref();
+        // Curve `i` of the layers' depths is the export's curve `i`.
+        for curve in &self.centrelines {
+            curve.export_into(data);
+        }
+        for layer in &self.layers {
+            let e0 = data.edges.len() as u32;
+            data.edges.extend(layer.edges.iter().map(|e| EdgeRow {
+                x0: e.x0,
+                y0: e.y0,
+                x1: e.x1,
+                y1: e.y1,
+                dir: e.dir,
+            }));
+            let f0 = data.flats.len() as u32;
+            data.flats.extend_from_slice(&layer.flats);
+            let be0 = data.band_edges.len() as u32;
+            data.band_edges
+                .extend(layer.band_edges.iter().map(|i| e0 + i));
+            let b0 = data.bands.len() as u32;
+            data.bands
+                .extend(layer.bands.iter().map(|&(lo, hi)| [be0 + lo, be0 + hi]));
+            let (paint, solid, paint_index, run_rows) = match &layer.paint {
+                LayerPaint::Solid(c) => (0, *c, 0, [0, 0]),
+                LayerPaint::Linear(gradient, rows) => {
+                    let index = data.gradients.len() as u32;
+                    let row = gradient.export(&mut data.gradient_stops);
+                    data.gradients.push(row);
+                    let r0 = data.run_rows.len() as u32;
+                    for runs in rows {
+                        let a = data.runs.len() as u32;
+                        data.runs.extend(runs.iter().map(|&(x0, x1)| [x0, x1]));
+                        data.run_rows.push([a, data.runs.len() as u32]);
+                    }
+                    (1, [0; 4], index, [r0, data.run_rows.len() as u32])
+                }
+                LayerPaint::Lit(lit) => {
+                    let index = data.lit.len() as u32;
+                    let mut row = LitRow {
+                        linear: lit.linear,
+                        alpha: lit.alpha,
+                        ..LitRow::default()
+                    };
+                    lit.shares.export_into(&mut row);
+                    data.lit.push(row);
+                    (2, [0; 4], index, [0, 0])
+                }
+            };
+            let (depth, plane, curve, body) = match layer.depth {
+                LayerDepth::Plane(p) => (0, plane_row(p), 0, 0.0),
+                LayerDepth::Curve(i, body) => (1, [0.0; 4], i, body),
+            };
+            // The record its fragments carry, read as `raster` reads it.
+            let record = layer
+                .record
+                .and_then(|handle| records?.flat_record(handle).map(|_| handle + 1))
+                .unwrap_or(0);
+            data.layers.push(LayerRow {
+                order: layer.order,
+                sub: layer.sub,
+                bbox: layer.bbox,
+                paint,
+                solid,
+                paint_index,
+                run_rows,
+                opaque: layer.opaque,
+                depth,
+                plane,
+                curve,
+                body,
+                identities: layer.plane,
+                snap: layer.snap,
+                wide: layer.wide,
+                own: layer.own,
+                shift: layer.shift,
+                on_fill: layer.on_fill,
+                on_plane: layer.on_plane.map(|p| p.map_or([0.0; 4], plane_row)),
+                on_plane_set: layer.on_plane.map(|p| p.is_some()),
+                record,
+                edges: [e0, data.edges.len() as u32],
+                flats: [f0, data.flats.len() as u32],
+                band0: layer.band0,
+                bands: [b0, data.bands.len() as u32],
+            });
+        }
+        data.layer_bins = Bins::of(&self.bins);
+    }
+}
+
+impl CurveDepth {
+    /// The curve as the prepared frame's row, its segments with their widened bounds, and its
+    /// tiles' and fine grid's indices made absolute ([`crate::prepared::CurveRow`]).
+    fn export_into(&self, data: &mut crate::prepared::PreparedData) {
+        let base = data.curve_segments.len() as u32;
+        let mut row = self.line.export_into(data, &self.bounds);
+        row.margin = self.margin;
+        row.across = self.across;
+        row.down = self.down;
+        let tiled0 = data.curve_tiled.len() as u32;
+        let t0 = data.curve_tile_starts.len() as u32;
+        data.curve_tile_starts
+            .extend(self.starts.iter().map(|s| tiled0 + s));
+        data.curve_tiled.extend(self.tiled.iter().map(|s| base + s));
+        row.tile_starts = [t0, data.curve_tile_starts.len() as u32];
+        let y0 = data.curve_beyond.len() as u32;
+        data.curve_beyond
+            .extend(self.beyond.iter().map(|s| base + s));
+        row.beyond = [y0, data.curve_beyond.len() as u32];
+        let filed0 = data.curve_fine_filed.len() as u32;
+        let s0 = data.curve_fine_starts.len() as u32;
+        data.curve_fine_starts
+            .extend(self.fine.starts.iter().map(|s| filed0 + s));
+        data.curve_fine_filed
+            .extend(self.fine.filed.iter().map(|s| base + s));
+        row.fine_origin = self.fine.origin;
+        row.fine_cols = self.fine.cols;
+        row.fine_rows = self.fine.rows;
+        row.fine_starts = [s0, data.curve_fine_starts.len() as u32];
+        data.centrelines.push(row);
+    }
+}
+
 impl CurveDepth {
     /// `line`'s depth on a frame of `width` by `height` pixels, its segments' bounds widened by
     /// `margin` and filed, in order, under every tile holding a pixel centre they may hold.

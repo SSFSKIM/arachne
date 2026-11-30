@@ -24,6 +24,9 @@ bench = []
 # version is the pin's `wgpu` field (build.rs reads it from Cargo.lock).
 wgpu = { version = "=30.0.2", default-features = false, features = ["std", "vulkan", "wgsl"] }
 pollster = "1.0.3"
+# The core, by path: its prepared frame is what the drawer draws (the drawer's measurement branch;
+# the lock gains it in CI, `gpu/ci/drawer_build.sh`).
+arachne-core = { path = "../core" }
 bytemuck = { version = "1.25", features = ["derive"] }
 # Content keys: BLAKE2b with a 16-byte digest, as the Frame IR's.
 blake2b_simd = "1.0.3"

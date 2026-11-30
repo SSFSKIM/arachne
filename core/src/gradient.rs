@@ -353,6 +353,28 @@ impl Linear {
         ((along * invden) as i64, inc)
     }
 
+    /// Its numbers as the prepared frame's row holds them, its stops appended to `stops`
+    /// ([`crate::prepared::GradientRow`]).
+    pub(crate) fn export(
+        &self,
+        stops: &mut Vec<crate::prepared::StopRow>,
+    ) -> crate::prepared::GradientRow {
+        let s0 = stops.len() as u32;
+        stops.extend(
+            self.stops
+                .iter()
+                .map(|&(position, colour)| crate::prepared::StopRow { position, colour }),
+        );
+        crate::prepared::GradientRow {
+            transform: self.transform,
+            offset: self.offset,
+            p1: self.p1,
+            p2: self.p2,
+            stops: [s0, stops.len() as u32],
+            opaque: self.opaque,
+        }
+    }
+
     /// The premultiplied RGBA pixman paints at `x` on row `y`, in a composite run that starts at
     /// `start` (`start <= x`).
     pub fn at(&self, x: i64, y: i64, start: i64) -> [u8; 4] {

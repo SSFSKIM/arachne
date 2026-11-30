@@ -158,6 +158,7 @@ gates:
     timeout: 30
   - name: sim-macos
     lane: hosted-macos
+    on: [pr, dispatch]
     setup: false
     paths: ["sim/**", ".github/ci-kit.yml"]
     run: bash sim/ci/macos.sh
@@ -215,4 +216,19 @@ gates:
     setup: false
     paths: ["sim/**", ".github/ci-kit.yml"]
     run: bash sim/ci/binding.sh 3.12 3.14
+    timeout: 30
+
+  # The drawer's measurement branch (never merged, never a pull request): the GPU crate, taking the
+  # core by path, built with the core and their Rust tests run on lavapipe; and the core's frames
+  # drawn at this branch's base and at HEAD, byte for byte (drawing through the prepared frame
+  # changes no byte the core draws). Run by name: `ci-gate --gates drawer-build,prepared-identity`.
+  - name: drawer-build
+    setup: false
+    on: [dispatch]
+    run: bash gpu/ci/drawer_build.sh
+    timeout: 40
+  - name: prepared-identity
+    setup: false
+    on: [dispatch]
+    run: bash core/ci/prepared_identity.sh a9e7bf3dda0cfde1cbe6346caabf3bfa9fd11eef
     timeout: 30

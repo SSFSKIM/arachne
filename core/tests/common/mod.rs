@@ -1,8 +1,10 @@
 //! Engine-authored XF content shared by the tests and the cross-build identity example.
 #![allow(dead_code)]
 
+pub mod instances;
 pub mod meshes;
 pub mod resolve;
+pub mod streams;
 
 use arachne_core::xf::*;
 

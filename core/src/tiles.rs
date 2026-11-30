@@ -109,6 +109,23 @@ pub fn render_placed(
     threads: usize,
 ) -> std::io::Result<Rendered> {
     render_spawning(
+        &background,
+        producers,
+        plan,
+        threads,
+        std::thread::Builder::new,
+    )
+}
+
+/// [`render_placed`] over a background it does not take: the prepared frame's rasterization
+/// ([`crate::prepared::Prepared::rasterize`]), which keeps its background for the next.
+pub(crate) fn render_placed_over(
+    background: &Frame,
+    producers: &[&dyn Producer],
+    plan: Option<&LabelPlan>,
+    threads: usize,
+) -> std::io::Result<Rendered> {
+    render_spawning(
         background,
         producers,
         plan,
@@ -118,7 +135,7 @@ pub fn render_placed(
 }
 
 fn render_spawning(
-    background: Frame,
+    background: &Frame,
     producers: &[&dyn Producer],
     plan: Option<&LabelPlan>,
     threads: usize,
@@ -135,7 +152,7 @@ fn render_spawning(
             let Some(rect) = rects.get(i) else {
                 return done;
             };
-            done.push((i, draw_tile(*rect, &background, producers, plan)));
+            done.push((i, draw_tile(*rect, background, producers, plan)));
         }
     };
     let tiles = std::thread::scope(|s| {
@@ -203,9 +220,9 @@ mod tests {
         // A stack larger than any address space: the system refuses the thread.
         let refused = || std::thread::Builder::new().stack_size(1 << 50);
         let frame = Frame::filled(4 * TILE, TILE, [0, 0, 0, 255]);
-        assert!(render_spawning(frame.clone(), &[], None, 4, refused).is_err());
+        assert!(render_spawning(&frame, &[], None, 4, refused).is_err());
         // One thread starts none.
-        let drawn = render_spawning(frame.clone(), &[], None, 1, refused).unwrap();
+        let drawn = render_spawning(&frame, &[], None, 1, refused).unwrap();
         assert_eq!(drawn.rgba, frame.rgba());
     }
 }

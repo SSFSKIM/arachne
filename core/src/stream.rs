@@ -97,6 +97,40 @@ impl fmt::Display for DrawError {
 
 impl std::error::Error for DrawError {}
 
+/// What drawing makes of a frame before its labels' plan and before anything rasterizes
+/// ([`Stream::lowered`]): its background, its three producers, its settled registry, and how long
+/// each stage of that took.
+pub(crate) struct Lowered {
+    pub frame: Frame,
+    pub meshes: mesh::Meshes,
+    pub paths: path::Paths,
+    pub blocks: points::Blocks,
+    pub registry: std::sync::Arc<crate::depth::Registry>,
+    pub stages: Vec<(&'static str, std::time::Duration)>,
+}
+
+/// The time each stage of a frame's preparation took, lap by lap.
+pub(crate) struct Clock {
+    at: std::time::Instant,
+    pub stages: Vec<(&'static str, std::time::Duration)>,
+}
+
+impl Clock {
+    pub fn start() -> Clock {
+        Clock {
+            at: std::time::Instant::now(),
+            stages: Vec::new(),
+        }
+    }
+
+    /// Ends stage `name` now, and starts the next.
+    pub fn lap(&mut self, name: &'static str) {
+        let now = std::time::Instant::now();
+        self.stages.push((name, now - self.at));
+        self.at = now;
+    }
+}
+
 /// The stream as a delta would leave it, read without changing anything, by the rules commit
 /// applies: a key the stream holds keeps what it holds (a validated delta re-uploads only the same
 /// content under it, and uploads each key once); the last record set in a slot wins, then removals.
@@ -731,6 +765,25 @@ impl Stream {
         height: u32,
         threads: usize,
     ) -> Result<Rendered, DrawError> {
+        check_size(width, height)?;
+        if threads == 0 {
+            return Err(DrawError::Invalid(
+                "drawing needs at least one thread".into(),
+            ));
+        }
+        self.prepared(width, height)?.rasterize(threads)
+    }
+
+    /// [`Stream::render_under_overlay`] as it drew before the prepared frame
+    /// ([`Stream::prepared`]) existed: the producers handed to the tiles inside the lowering's
+    /// scope. Not a supported interface: the prepared frame's tests compare the two.
+    #[doc(hidden)]
+    pub fn render_under_overlay_unprepared(
+        &self,
+        width: u32,
+        height: u32,
+        threads: usize,
+    ) -> Result<Rendered, DrawError> {
         self.render_entries(width, height, threads, &[], true)
     }
 
@@ -1090,7 +1143,37 @@ impl Stream {
         without_overlay: bool,
         f: impl FnOnce(Frame, &[&dyn Producer], Option<&crate::label_plan::LabelPlan>) -> T,
     ) -> Result<T, DrawError> {
-        let drawn = |e: &OrderEntry| !(without_overlay && is_overlay(&self.records[&e.slot]));
+        let Lowered {
+            frame,
+            meshes,
+            paths,
+            blocks,
+            ..
+        } = self.lowered(width, height, without_overlay)?;
+        let mut producers: Vec<&dyn Producer> = vec![&meshes, &paths, &blocks];
+        producers.extend_from_slice(extra);
+        let plan = self.plan_of(width, height, without_overlay, &paths, &producers);
+        Ok(f(frame, &producers, plan.as_ref()))
+    }
+
+    /// Whether the order entry `e` is drawn: every entry, or with `without_overlay` all but the
+    /// overlay's ([`is_overlay`]).
+    pub(crate) fn drawn(&self, e: &OrderEntry, without_overlay: bool) -> bool {
+        !(without_overlay && is_overlay(&self.records[&e.slot]))
+    }
+
+    /// The frame's background and its producers, lowered from the records the order draws (all,
+    /// or all but the overlay's), with the frame's registry settled: everything drawing makes
+    /// before its labels' plan and before anything rasterizes, and how long each stage took.
+    /// Refused as [`Stream::render`] refuses.
+    pub(crate) fn lowered(
+        &self,
+        width: u32,
+        height: u32,
+        without_overlay: bool,
+    ) -> Result<Lowered, DrawError> {
+        let mut clock = Clock::start();
+        let drawn = |e: &OrderEntry| self.drawn(e, without_overlay);
         check_size(width, height)?;
         let view = self.view.as_ref().ok_or(DrawError::NoView)?;
         if let LightModel::Other { code, .. } = &view.light {
@@ -1129,6 +1212,7 @@ impl Stream {
                 })?
             }
         };
+        clock.lap("check");
         let (mut meshes, mut paths, mut clouds) = (Vec::new(), Vec::new(), Vec::new());
         for (order, e) in self.order.iter().enumerate() {
             if !drawn(e) {
@@ -1233,10 +1317,12 @@ impl Stream {
                 _ => unreachable!("drawing refused every other record"),
             }
         }
+        clock.lap("records");
         // The meshes' triangles and the paths are offered to one registry, which settles once all
         // are in (`Lowering::coplanar`); then the triangles take their identities.
         let mut registry = crate::depth::Registry::new(view);
         let mut meshes = mesh::lower(view, width, height, &meshes, &mut registry);
+        clock.lap("meshes");
         let mut lowering = path::Lowering::new(view, width, height);
         // The soft light's corner normals of a face group whose writer did not decide them, found
         // from the points the stream holds.
@@ -1253,6 +1339,7 @@ impl Stream {
             }
         }
         let planes = lowering.coplanar(&paths, &mut registry);
+        clock.lap("registry");
         // Settled, it holds the flat records the producers' fragments carry.
         let registry = std::sync::Arc::new(registry);
         meshes.identify(&registry);
@@ -1260,18 +1347,82 @@ impl Stream {
             lowering.path(draw, plane);
         }
         let paths = lowering.finish(&registry);
+        clock.lap("paths");
         let blocks = points::lower(view, width, height, &clouds);
-        let mut producers: Vec<&dyn Producer> = vec![&meshes, &paths, &blocks];
-        producers.extend_from_slice(extra);
+        clock.lap("points");
+        Ok(Lowered {
+            frame,
+            meshes,
+            paths,
+            blocks,
+            registry,
+            stages: clock.stages,
+        })
+    }
+
+    /// The labels' plan of the frame whose lowered paths are `paths` among `producers`
+    /// ([`crate::label_plan::plan`]): `None` where it draws no label or labels are not placed.
+    pub(crate) fn plan_of(
+        &self,
+        width: u32,
+        height: u32,
+        without_overlay: bool,
+        paths: &path::Paths,
+        producers: &[&dyn Producer],
+    ) -> Option<crate::label_plan::LabelPlan> {
+        let view = self.view.as_ref()?;
         let entries: Vec<Option<&Record>> = self
             .order
             .iter()
-            .map(|e| drawn(e).then(|| &self.records[&e.slot]))
+            .map(|e| {
+                self.drawn(e, without_overlay)
+                    .then(|| &self.records[&e.slot])
+            })
             .collect();
-        let plan = (!self.plain_labels)
-            .then(|| crate::label_plan::plan(view, width, height, &entries, &paths, &producers))
-            .flatten();
-        Ok(f(frame, &producers, plan.as_ref()))
+        (!self.plain_labels)
+            .then(|| crate::label_plan::plan(view, width, height, &entries, paths, producers))
+            .flatten()
+    }
+
+    /// Per order index, what the prepared frame's `entries` table holds
+    /// ([`crate::prepared::EntryRow`]), with the member objects of `instances` records, from the
+    /// frame drawn without the overlay's entries and its labels' `plan`.
+    pub(crate) fn entry_rows(
+        &self,
+        plan: Option<&crate::label_plan::LabelPlan>,
+    ) -> (Vec<crate::prepared::EntryRow>, Vec<u32>) {
+        let mut rows = Vec::with_capacity(self.order.len());
+        let mut members = Vec::new();
+        let labels = plan.map(|p| p.label_of()).unwrap_or(&[]);
+        for (at, e) in self.order.iter().enumerate() {
+            let record = &self.records[&e.slot];
+            let first = members.len() as u32;
+            let mut per_member = 0;
+            if let Body::Instances(body) = &record.body {
+                per_member = match record
+                    .geometry
+                    .shape_a
+                    .and_then(|k| self.shapes.get(&k))
+                    .map(|s| s.data())
+                {
+                    Some(ShapeData::Mesh { triangles, .. }) => triangles.len().max(1) as u32,
+                    _ => 3,
+                };
+                members.extend_from_slice(&body.objects);
+            }
+            rows.push(crate::prepared::EntryRow {
+                slot: e.slot,
+                object: record.object,
+                part: e.part,
+                kind: record.kind.code(),
+                drawn: self.drawn(e, true),
+                overlay: is_overlay(record),
+                label: labels.get(at).copied().unwrap_or(0),
+                members: [first, members.len() as u32],
+                per_member,
+            });
+        }
+        (rows, members)
     }
 
     /// Per slot of `slots`, how each path its record draws lies, decided from the points the
