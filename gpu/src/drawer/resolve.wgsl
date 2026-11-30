@@ -54,7 +54,8 @@ override STRIDE: u32 = 12u;
 // The most fragments one pixel's resolve holds: a shader's running time must be bounded, and the
 // resolve keeps each fragment and every pair's order in its own memory. A pixel holding more is
 // refused by name, with its count.
-const N: u32 = 64u;
+const N: u32 = 128u;
+const PAIR_WORDS: u32 = N * N / 32u;
 const RES_WORDS: u32 = 12u;
 const SPLIT: u32 = 0x80000000u;
 const AREA: u32 = 0x10000u;
@@ -96,8 +97,8 @@ var<private> flat: bool;
 var<private> undecided: bool;
 // The pixel's pairwise orders: bit a * N + b set where `a` is in front of `b`, and where depth
 // decided that pair.
-var<private> fronts: array<u32, 128>;
-var<private> strongs: array<u32, 128>;
+var<private> fronts: array<u32, PAIR_WORDS>;
+var<private> strongs: array<u32, PAIR_WORDS>;
 var<private> ord: array<u32, N>;
 var<private> no: u32;
 // The fragments the sub-samples are ranked among, once ranked, in that order.
@@ -107,7 +108,7 @@ var<private> ranked_samples: bool;
 var<private> rk_out: array<u32, N>;
 var<private> rk_left: array<u32, N>;
 var<private> rk_in: array<u32, N>;
-var<private> shown: array<u32, 2>;
+var<private> shown: array<u32, N / 32u>;
 var<private> unit_start: array<u32, N>;
 var<private> unit_end: array<u32, N>;
 var<private> nu: u32;
@@ -322,7 +323,7 @@ fn set_bit(table: u32, a: u32, b: u32) {
 // otherwise from the order points both cover: depth where every one that is not a tie agrees,
 // the majority where they disagree, paint order where none decides.
 fn pair_orders() {
-    for (var i = 0u; i < 128u; i++) {
+    for (var i = 0u; i < PAIR_WORDS; i++) {
         fronts[i] = 0u;
         strongs[i] = 0u;
     }
@@ -518,8 +519,9 @@ fn is_shown(i: u32) -> bool {
 // that hides the pixel (opaque and covering it whole, and with `tile_end` > `tile_start`, also the
 // members of the unit `ord[tile_start..tile_end]`).
 fn show(tile_start: u32, tile_end: u32) {
-    shown[0] = 0u;
-    shown[1] = 0u;
+    for (var w = 0u; w < N / 32u; w++) {
+        shown[w] = 0u;
+    }
     for (var k = 0u; k < 16u; k++) {
         let m = rank_point(k);
         for (var q = 0u; q < m; q++) {

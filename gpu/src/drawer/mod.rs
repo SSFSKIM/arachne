@@ -54,7 +54,7 @@ const RESOLVE: &str = include_str!("resolve.wgsl");
 
 /// The most fragments one pixel's resolve holds (`resolve.wgsl`'s `N`): a shader's loops must be
 /// bounded, and the resolve keeps each fragment and every pair's order in its own memory.
-pub const LOOP_BOUND: u32 = 64;
+pub const LOOP_BOUND: u32 = 128;
 /// The most edges of one path layer reaching into one pixel that the exact arm sorts
 /// (`coverage.wgsl`'s `MOST_EDGES`).
 pub const MOST_EDGES: u32 = 128;
@@ -1343,6 +1343,12 @@ impl Drawer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bounds_named_here_are_the_shaders_own() {
+        assert!(RESOLVE.contains(&format!("const N: u32 = {LOOP_BOUND}u;")));
+        assert!(LISTS.contains(&format!("const MOST_EDGES: u32 = {MOST_EDGES}u;")));
+    }
 
     #[test]
     fn an_adapter_without_fragment_stores_or_vertex_storage_is_refused_by_name() {

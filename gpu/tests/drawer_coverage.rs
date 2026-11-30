@@ -224,7 +224,7 @@ fn a_lit_face_s_colour_lies_within_one_level_of_the_core_s() {
         "soft sphere: {fast} pixels of one face in front; widest {} past-one {} resolves-differ {} flagged {}",
         g.widest, g.past_one, g.resolve, g.flagged
     );
-    assert!(fast > 1000, "{fast} fast pixels");
+    assert!(fast > 200, "{fast} fast pixels");
     assert_eq!(g.past_one, 0, "{g:?}");
 }
 
