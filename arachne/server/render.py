@@ -10,7 +10,10 @@ request's deadline ending the process before the claim) leaves ``out`` as
 it was, and the rename is atomic, so ``out`` is only ever the file before
 or the render. A render is a render as the command line makes it: the
 scene's own recorder, at the quality's pixel size and frame rate, the plays
-it leaves out executed all the same, as ``-n first,last`` executes them.
+before its range executed all the same, as ``-n first,last`` executes them;
+but it carries the route the session's complete record chose, and so ends
+at its range's last play, where the command line executes the rest of the
+script to choose one (:meth:`.CairoRenderer.carry`).
 With a typesetting directory named, it typesets nothing the session's
 execution did; with none, it typesets into its own media directory, as the
 command line does.
@@ -55,6 +58,7 @@ from ..timeline.execution import (
 )
 
 if TYPE_CHECKING:
+    from ..compose.session import Route
     from ..scene.scene import Scene
     from ..timeline.record import Record
 
@@ -140,6 +144,7 @@ def render(
     linted: bool = False,
     workers: int | str | None = None,
     running: Callable[[subprocess.Popen[bytes] | None], None] = lambda _: None,
+    route: Route | None = None,
 ) -> Rendered:
     """Render ``scene`` of ``file`` (a real path, ``named`` so by the
     caller) under ``config`` (the session's), at ``quality`` (else the
@@ -154,6 +159,8 @@ def render(
     session judged. ``workers``: how many processes draw it (by default,
     as ``config`` says); above 1, it runs in a process of its own, which
     ``running`` is told of while it runs, and ``None`` once it has ended.
+    ``route``: the route the session's complete record chose, which the
+    render draws on (:meth:`.CairoRenderer.carry`).
     """
     out.parent.mkdir(parents=True, exist_ok=True)
     media = Path(tempfile.mkdtemp(prefix=f".{out.name}.", dir=out.parent))
@@ -183,10 +190,12 @@ def render(
         options["render_workers"] = count
         if count > 1:
             video, timeline, summary = _in_a_process(
-                file, scene, options, named, media, running
+                file, scene, options, named, media, running, route
             )
         else:
-            video, timeline, summary = rendered(Path(file), scene, options, named)
+            video, timeline, summary = rendered(
+                Path(file), scene, options, named, route
+            )
         checked, divergence = _check(summary, reference, plays)
         if checked.status == "checked":
             judged = "lint" if linted else "own"
@@ -202,15 +211,20 @@ def render(
 
 
 def rendered(
-    path: Path, scene: str, options: dict[str, Any], named: str
+    path: Path,
+    scene: str,
+    options: dict[str, Any],
+    named: str,
+    route: Route | None = None,
 ) -> tuple[Path, list[dict[str, Any]], ExecutionSummary]:
-    """Render ``scene`` of ``path`` under ``options``, in this process: its
-    video, the plays its execution played and the summary of it.
+    """Render ``scene`` of ``path`` under ``options``, carrying ``route``, in
+    this process: its video, the plays its execution played and the summary
+    of it.
     """
     with tempconfig(options):
         settings = global_config.copy()
     with tempconfig(settings):
-        made, record = _execute(path, scene, settings, named)
+        made, record = _execute(path, scene, settings, named, route)
         summary = summarize(record)
     video = Path(made.renderer.file_writer.movie_file_path)
     return video, api_json.timeline(record), summary
@@ -223,6 +237,7 @@ def _in_a_process(
     named: str,
     media: Path,
     running: Callable[[subprocess.Popen[bytes] | None], None],
+    route: Route | None = None,
 ) -> tuple[Path, list[dict[str, Any]], ExecutionSummary]:
     """:func:`rendered`, in a process started for it, in a session of its
     own (so that its group, its workers among it, can be ended at once):
@@ -236,6 +251,7 @@ def _in_a_process(
         "scene": scene,
         "options": options,
         "named": named,
+        "route": route_form(route),
         "result": os.fspath(result),
         "failure": os.fspath(failure),
     }
@@ -319,15 +335,36 @@ def _raised(pickled: bytes) -> BaseException:
     return error
 
 
-def _execute(path: Path, scene: str, settings: Any, named: str) -> tuple[Scene, Record]:
+def route_form(route: Route | None) -> dict[str, Any] | None:
+    """``route`` as a render's process is handed it (:func:`route_from`)."""
+    if route is None:
+        return None
+    return {"name": route.name, "form": route.form()}
+
+
+def route_from(form: dict[str, Any] | None) -> Route | None:
+    """The route :func:`route_form` made ``form`` of."""
+    if form is None:
+        return None
+    from ..compose.session import Route
+
+    return Route.from_form(form["name"], form["form"])
+
+
+def _execute(
+    path: Path, scene: str, settings: Any, named: str, route: Route | None = None
+) -> tuple[Scene, Record]:
     """Execute and render ``scene`` of ``path`` under ``settings``, recorded
-    by the scene's own recorder, as the command line renders it; what it
-    raises is raised as it was, explained (:func:`~arachne.errors.explain_on`).
+    by the scene's own recorder, as the command line renders it, carrying
+    ``route``; what it raises is raised as it was, explained
+    (:func:`~arachne.errors.explain_on`).
     """
     made: list[Scene] = []
 
     def own(instance: Scene) -> Any:
         made.append(instance)
+        if route is not None:
+            instance.renderer.carry(route)
         return instance._arachne_timeline
 
     try:

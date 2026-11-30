@@ -411,6 +411,14 @@ lifted.
   frame, and only for options written that way by hand. Direction: read the count the opened encoder applies,
   or decode the lists as FFmpeg does before capping
   (`tests/test_scene_rendering/test_hold_gaps.py::test_threads_asked_for_are_capped_at_the_share`).
+- **Many workers may run more x264 threads than there are processors.** libx264's thread count is pinned to four
+  frame threads on every host (`X264_THREADS`, `arachne/_config/video_encoder.py`), so its bytes do not depend on
+  the runner, and `with_thread_share` leaves that pinned count alone: a render with N workers encodes on up to
+  N × 4 threads (N × 4 × `max_inflight_encoders` when that is set above its default of 1), which may compete for
+  the processors with drawing. What it may cost is wall time, not a frame.
+  Direction: if a measurement shows the cost, divide the frame threads by an amount fixed per render (from the
+  worker count asked for), never per host
+  (`tests/test_scene_rendering/test_hold_gaps.py::test_libx264_s_pinned_threads_are_not_capped`).
 
 ## What a frame drawn from the record reads (`arachne/timeline/record.py`)
 
@@ -662,15 +670,13 @@ lifted.
 
 ## Render workers (`arachne/renderer/cairo_renderer.py`)
 
-- **A frame the script reads from the camera itself while plays wait for the workers is not one process's.** With
-  `render_workers` above 1, a drawn play's frames wait until the scene has run. A frame read through the renderer
-  (`update_frame`, `show_frame`, `render`, `get_frame`, `freeze_current_frame`), whenever it comes, draws the render
-  in this process from then on, the waiting plays first. A read from the camera does not reach the renderer:
-  `camera.get_image()`, `camera.pixel_array`, a mobject drawn into the scene's camera (`capture_mobject`,
-  `Mobject.get_image(camera)`) read or draw over a pixel array the waiting plays have not been drawn into, mapped
-  around the frame centre of that moment. Reproduced by `CameraImageGot` (`tests/renderer/test_workers.py`, an expected failure). Direction: a
-  camera told by its renderer that plays wait, which hands the read to it first, and leaves the record's own draws
-  alone.
+- **Camera code an updater puts in place while a play runs is found at the next play.** A render draws each play once
+  its scene's record is complete, unless the scene's code draws through its camera (a replaced camera method or
+  display function, a camera class of its own), which is looked for as each play begins: from that play on, the
+  render is drawn as it runs, and the plays that waited are drawn with the engine's camera they began with. A camera
+  method replaced by an updater midway through a waiting play is therefore not in that play's later frames, where
+  drawing it as it ran would show it. No engine path does this. Direction: look for camera code at each capture,
+  as the record notes it (`Record.camera_replaced`), and draw from the capture it was first found at.
 
 ## Test output
 

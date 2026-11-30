@@ -41,12 +41,13 @@ class PoseThenDeclaration(Scene):
         self.wait(0.25)
 
 
-def _render() -> tuple[Scene, list[list[np.ndarray]]]:
-    """Render :class:`PoseThenDeclaration` executed twice on one scene
-    object, nothing written: the scene, and the frames each execution drew.
+def _render(again: bool) -> tuple[Scene, list[list[np.ndarray]]]:
+    """Render :class:`PoseThenDeclaration`, nothing written, executed twice on one
+    scene object when ``again``: the scene, and the frames each execution
+    drew.
     """
     executions: list[list[np.ndarray]] = []
-    PoseThenDeclaration.again = True
+    PoseThenDeclaration.again = again
     with tempconfig(
         {**SMALL, "frame_rate": 30, "dry_run": True, "disable_caching": True}
     ):
@@ -75,16 +76,19 @@ def _render() -> tuple[Scene, list[list[np.ndarray]]]:
 
 
 def test_a_renewed_execution_settles_a_pose_made_before_its_declaration():
-    scene, (first, renewed) = _render()
-    # The first execution stopped after the pose: its frames are the pose's,
-    # the lid opening across them.
-    pose = len(first)
-    assert pose > 2
-    assert not np.array_equal(first[0], first[-1])
-    # The renewed execution draws the lid opening as the first did.
+    scene, (first, renewed) = _render(again=True)
+    _, (alone,) = _render(again=False)
+    # The first execution stopped before its record was complete: it drew
+    # nothing, its plays waiting for it.
+    assert first == []
+    # The renewed execution draws the lid opening, then the wait, as an
+    # execution of its own does.
+    pose = 15
+    assert len(renewed) == len(alone) > pose
+    assert not np.array_equal(alone[0], alone[pose - 1])
     differing = [
         k
-        for k, (a, b) in enumerate(zip(first, renewed[:pose], strict=True))
+        for k, (a, b) in enumerate(zip(alone, renewed, strict=True))
         if not np.array_equal(a, b)
     ]
     assert differing == []

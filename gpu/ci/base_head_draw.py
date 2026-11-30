@@ -1,6 +1,7 @@
 """One pass of ``base_head.sh``: renders ``cpu_bytes_scenes`` at 480 x 270 into ``<roots>``, and
-draws each through a session's ``frame``, with the engine of ``<tree>``; writes what a comparison
-of two commits reads.
+the scenes of the render-worker tests whose scripts read a frame they show (:data:`FRAME_READS`,
+from ``<tree>``'s tests), and draws each through a session's ``frame``, with the engine of
+``<tree>``; writes what a comparison of two commits reads.
 
 ``python base_head_draw.py <tree> <roots> <out.json>``, from ``<tree>``, with the interpreter of
 the environment made from it. A second pass into the same ``<roots>`` finds the cache the first
@@ -8,7 +9,9 @@ left.
 
 The JSON holds, per scene: the sha256 of every raw frame as it reaches the file writer (``frames``)
 or as the session returns it (``session``); each play's partial-movie key (``keys``); each look-up
-of the cache and whether it found the segment (``lookups``). And ``files``: every file the renders
+of the cache and whether it found the segment (``lookups``); per segment encoder, the processors
+the process may run on as it is made and as its first frame is encoded, when x264 opens and sizes
+its threads (``encoders``, evidence only). And ``files``: every file the renders
 published under ``videos/`` and ``images/`` of each scene's media directory, by path, with the
 sha256 of its bytes once ``<roots>`` is written as ``<roots>`` in them (the concat manifest names
 the segments by their absolute paths).
@@ -20,9 +23,21 @@ import hashlib
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+
+#: Scenes whose scripts read a frame mid-script, through the renderer or from the camera, and show
+#: it in later plays: the pixels they read are drawn before their record is complete.
+FRAME_READS = (
+    "FrameRead",
+    "FrameGot",
+    "CameraImageGot",
+    "FrameReadFirst",
+    "SkippedStaticFrameGot",
+    "SkippedCentreSnapshot",
+)
 
 
 def digest(pixels) -> str:
@@ -59,7 +74,9 @@ def main() -> None:
     import arachne
     from arachne import tempconfig
     from arachne.scene.scene_file_writer import SceneFileWriter
+    from arachne.scene.video_segment_encoder import VideoSegmentEncoder
     from arachne.session import Session
+    from tests.renderer import workers_scenes
 
     assert Path(arachne.__file__).resolve().is_relative_to(tree), arachne.__file__
 
@@ -81,12 +98,46 @@ def main() -> None:
         lookups.append([key, found])
         return found
 
+    encoders: list[list] = []
+    made_encoder, encoded = (
+        VideoSegmentEncoder.__init__,
+        VideoSegmentEncoder.write_frame,
+    )
+
+    def processors(at: str) -> list:
+        affinity = (
+            len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
+        )
+        thread = threading.current_thread().name.rstrip("0123456789")
+        return [at, thread, os.cpu_count(), affinity, threading.active_count()]
+
+    def noted_encoder(self, *args, **kwargs):
+        made_encoder(self, *args, **kwargs)
+        encoders.append(processors("made"))
+
+    def noted_encode(self, pixels, *, repeat=1):
+        if not getattr(self, "_noted", False):
+            self._noted = True
+            encoders.append(processors("first frame"))
+        return encoded(self, pixels, repeat=repeat)
+
+    VideoSegmentEncoder.__init__ = noted_encoder
+    VideoSegmentEncoder.write_frame = noted_encode
     SceneFileWriter.write_frame = hashed_write_frame
     SceneFileWriter.save_image = hashed_save_image
     SceneFileWriter.is_already_cached = noted_is_already_cached
 
-    result: dict[str, dict] = {"frames": {}, "session": {}, "keys": {}, "lookups": {}}
-    for scene in scenes.SCENES:
+    listed = [(scenes, scene) for scene in scenes.SCENES] + [
+        (workers_scenes, getattr(workers_scenes, name)) for name in FRAME_READS
+    ]
+    result: dict[str, dict] = {
+        "frames": {},
+        "session": {},
+        "keys": {},
+        "lookups": {},
+        "encoders": {},
+    }
+    for module, scene in listed:
         name = scene.__name__
         config = {
             "pixel_width": 480,
@@ -100,10 +151,12 @@ def main() -> None:
         result["frames"][name] = written[:]
         result["keys"][name] = list(made.renderer.animations_hashes)
         result["lookups"][name] = lookups[:]
+        result["encoders"][name] = encoders[:]
         written.clear()
         lookups.clear()
+        encoders.clear()
 
-        session = Session.open(Path(scenes.__file__), name, config=config)
+        session = Session.open(Path(module.__file__), name, config=config)
         try:
             result["session"][name] = [
                 digest(np.asarray(session.frame(t))) for t in scenes.INSTANTS

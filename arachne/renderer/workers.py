@@ -21,10 +21,12 @@ from __future__ import annotations
 
 __all__ = ["WorkerFailed", "WorkerReport", "ranges", "run", "threads_alive"]
 
+import base64
 import contextlib
 import gc
 import json
 import os
+import pickle
 import shutil
 import signal
 import sys
@@ -60,7 +62,9 @@ class WorkerFailed(RuntimeError):
     """A worker of :func:`run` failed: ``index``, its task's; ``kind``, the
     qualified name of the exception it raised (``None`` when it died
     without raising, by a signal or an exit status); ``message``, what it
-    raised; ``trace``, its traceback as the worker formatted it.
+    raised; ``trace``, its traceback as the worker formatted it; ``error``,
+    the exception itself, made again here, where it pickles (``None``
+    otherwise).
     """
 
     def __init__(
@@ -71,12 +75,14 @@ class WorkerFailed(RuntimeError):
         kind: str | None = None,
         message: str | None = None,
         trace: str | None = None,
+        error: BaseException | None = None,
     ) -> None:
         super().__init__(why)
         self.index = index
         self.kind = kind
         self.message = message
         self.trace = trace
+        self.error = error
 
 
 def ranges(costs: Sequence[int], workers: int) -> list[tuple[int, int]]:
@@ -166,6 +172,7 @@ def _work(task: Callable[[], dict[str, Any]], out: Path) -> None:
                 "kind": f"{kind.__module__}.{kind.__qualname__}",
                 "message": str(error),
                 "trace": "".join(traceback.format_exception(error)),
+                "pickled": _pickled(error),
             }
         made = out.with_suffix(".part")
         made.write_text(json.dumps(found))
@@ -211,6 +218,28 @@ def _read(path: Path) -> dict[str, Any]:
     return found if isinstance(found, dict) else {}
 
 
+def _pickled(error: BaseException) -> str | None:
+    """``error`` pickled, as text, or ``None`` where it does not pickle."""
+    try:
+        return base64.b64encode(pickle.dumps(error)).decode("ascii")
+    except Exception:  # noqa: BLE001 (an error that does not pickle is told by its text)
+        return None
+
+
+def _unpickled(text: Any) -> BaseException | None:
+    """The exception a worker of this render pickled (:func:`_pickled`), or
+    ``None``.
+    """
+    if not isinstance(text, str):
+        return None
+    try:
+        # Written by a worker this process forked, into its own directory.
+        made = pickle.loads(base64.b64decode(text))  # noqa: S301
+    except Exception:  # noqa: BLE001 (a class this process can't make)
+        return None
+    return made if isinstance(made, BaseException) else None
+
+
 def _failure(index: int, status: int, found: dict[str, Any]) -> WorkerFailed:
     """How worker ``index`` failed: what it raised, else how it died."""
     if "kind" in found:
@@ -220,6 +249,7 @@ def _failure(index: int, status: int, found: dict[str, Any]) -> WorkerFailed:
             kind=found["kind"],
             message=found["message"],
             trace=found.get("trace"),
+            error=_unpickled(found.get("pickled")),
         )
     if os.WIFSIGNALED(status):
         number = os.WTERMSIG(status)

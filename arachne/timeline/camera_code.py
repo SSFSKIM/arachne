@@ -19,6 +19,7 @@ from __future__ import annotations
 
 __all__ = [
     "Replaced",
+    "as_the_engine_made",
     "display_funcs_rewired",
     "drawn_cameras",
     "engine_installed",
@@ -29,10 +30,9 @@ __all__ = [
 ]
 
 import contextlib
-import functools
 import types
 import weakref
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -170,7 +170,8 @@ def replaced_methods(camera: Any) -> tuple[Replaced, ...]:
 
 #: The camera's display function for each kind of mobject, as
 #: ``Camera.__init__`` makes them: the engine's method of that name, bound to
-#: the camera; the do-nothing function for any other mobject (``None``).
+#: the camera; the one do-nothing function, the same for every camera, for
+#: any other mobject (``None``: :func:`arachne.camera.camera.display_plain_mobjects`).
 _DISPLAY_METHODS = {
     "VMobject": "display_multiple_vectorized_mobjects",
     "PMobject": "display_multiple_point_cloud_mobjects",
@@ -179,19 +180,21 @@ _DISPLAY_METHODS = {
 }
 
 
-@functools.cache
-def _nothing_code() -> types.CodeType:
-    """The code of the do-nothing display function ``Camera.__init__``
-    makes: the one function it defines.
+def _is_display_plain(func: Any) -> bool:
+    """Whether ``func`` is the engine's display of plain mobjects
+    (:func:`arachne.camera.camera.display_plain_mobjects`), by identity with
+    the function as its module defined it, frozen at import, and of the
+    engine's own code: a camera made after scene code rebinds the module's
+    name holds a function of its own, which is not it.
     """
-    from arachne.camera.camera import Camera
+    from arachne.camera import camera
+    from arachne.timeline.frozen import engine_code
 
-    (code,) = (
-        const
-        for const in Camera.__init__.__code__.co_consts
-        if isinstance(const, types.CodeType)
+    return (
+        type(func) is types.FunctionType
+        and func is camera._ENGINE_PLAIN_DISPLAY
+        and engine_code(func)
     )
-    return code
 
 
 def _engine_method(kind: type, name: str) -> Any:
@@ -261,11 +264,9 @@ def _replaced_displays(camera: Any) -> list[Replaced]:
         # other object can answer the reads below as the engine's does and
         # still run its own code when called.
         if method is None:
-            # The do-nothing lambda Camera.__init__ makes, by its code: a
-            # wrapper can copy its name and module, not its code.
-            engine = (
-                type(func) is types.FunctionType and func.__code__ is _nothing_code()
-            )
+            # The one do-nothing function, by identity: a wrapper can copy
+            # its name and module, not be it.
+            engine = _is_display_plain(func)
         else:
             # Bound to this camera, as the engine defined it: one bound to
             # another camera (a shallow copy shares the original's
@@ -281,3 +282,108 @@ def _replaced_displays(camera: Any) -> list[Replaced]:
                 Replaced(f"display_funcs[{name}]", "display_funcs", kind, func)
             )
     return changed
+
+
+@contextlib.contextmanager
+def as_the_engine_made(cameras: Iterable[Any]) -> Iterator[None]:
+    """Within, every method and display function of ``cameras`` the scene's
+    code replaced (:func:`replaced_methods`) is the engine's again; after,
+    each is what the scene left. A renderer that draws the plays it kept
+    waiting, each recorded while its cameras ran the engine's code alone,
+    draws them within, as they would have been drawn as they ran, whatever
+    the script did to its cameras since.
+    """
+    undo: list[Callable[[], None]] = []
+    try:
+        for camera in cameras:
+            tables = False
+            for each in replaced_methods(camera):
+                if each.form == "display_funcs":
+                    if not tables:
+                        tables = True
+                        undo.append(_engine_displays(camera))
+                elif each.form == "instance":
+                    undo.append(_engine_instance(camera, each.name))
+                else:
+                    undo.append(_engine_member(each.owner, each.name))
+        yield
+    finally:
+        for step in reversed(undo):
+            step()
+
+
+def _engine_member(klass: type, name: str) -> Callable[[], None]:
+    """Put back what the engine class ``klass`` held as ``name``; the undoing."""
+    from .frozen import class_members
+
+    taken = class_members(klass)
+    own = vars(klass)
+    had, held = name in own, own.get(name)
+    if name in taken:
+        setattr(klass, name, taken[name])
+    else:
+        delattr(klass, name)
+
+    def undo() -> None:
+        if had:
+            setattr(klass, name, held)
+        elif name in vars(klass):
+            delattr(klass, name)
+
+    return undo
+
+
+def _engine_instance(camera: Any, name: str) -> Callable[[], None]:
+    """Take the callable the scene put on ``camera`` as ``name`` away; the
+    undoing.
+    """
+    held = vars(camera).pop(name)
+
+    def undo() -> None:
+        vars(camera)[name] = held
+
+    return undo
+
+
+def _engine_displays(camera: Any) -> Callable[[], None]:
+    """Give ``camera`` the table of display functions ``Camera.__init__``
+    makes, in place of the one the scene's code changed, its plain entry
+    running the code the engine compiled for it; the undoing, which puts
+    that table back, the same object, and the entry's code as it was.
+    """
+    from arachne.camera.camera import _ENGINE_PLAIN_CODE, _ENGINE_PLAIN_DISPLAY
+    from arachne.mobject.mobject import Mobject
+    from arachne.mobject.types.image_mobject import AbstractImageMobject
+    from arachne.mobject.types.point_cloud_mobject import PMobject
+    from arachne.mobject.types.vectorized_mobject import VMobject
+
+    kind = type(camera)
+    kinds = {
+        "VMobject": VMobject,
+        "PMobject": PMobject,
+        "AbstractImageMobject": AbstractImageMobject,
+        "Mobject": Mobject,
+    }
+    table: dict[type, Any] = {}
+    for name, method in _DISPLAY_METHODS.items():
+        table[kinds[name]] = (
+            _ENGINE_PLAIN_DISPLAY
+            if method is None
+            else types.MethodType(_engine_method(kind, method), camera)
+        )
+    own = vars(camera)
+    had, held = "display_funcs" in own, own.get("display_funcs")
+    own["display_funcs"] = table
+    # The entry is one function every camera shares, so code the scene put
+    # in it in place is in the table above too: the engine's goes back in.
+    code = _ENGINE_PLAIN_DISPLAY.__code__
+    _ENGINE_PLAIN_DISPLAY.__code__ = _ENGINE_PLAIN_CODE
+
+    def undo() -> None:
+        _ENGINE_PLAIN_DISPLAY.__code__ = code
+        if had:
+            own["display_funcs"] = held
+        else:
+            own.pop("display_funcs", None)
+
+    return undo

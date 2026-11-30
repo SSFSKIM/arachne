@@ -8,6 +8,7 @@ import copy
 import itertools as it
 import operator as op
 import pathlib
+import weakref
 from collections.abc import Callable, Iterable
 from functools import reduce
 from typing import TYPE_CHECKING, Any, Self
@@ -19,6 +20,7 @@ from PIL import Image
 from arachne._config import config, logger
 from arachne.constants import *
 from arachne.mobject.mobject import Mobject
+from arachne.mobject.three_d._mesh import core_only
 from arachne.mobject.types.point_cloud_mobject import PMobject
 from arachne.mobject.types.vectorized_mobject import VMobject
 from arachne.mobject.values import FrozenBackground, adopt, freeze
@@ -57,6 +59,100 @@ CAP_STYLE_MAP = {
     CapStyleType.BUTT: cairo.LineCap.BUTT,
     CapStyleType.SQUARE: cairo.LineCap.SQUARE,
 }
+
+
+def _core_only_refusal(mobject: Mobject, camera: Camera | None) -> Exception:
+    """``render.core_only`` for ``mobject``, an object only the core draws,
+    handed to ``camera`` (``None``: to the display of plain mobjects): a
+    camera draws with Cairo, and drawing it there would draw nothing. It
+    names the object and the line that made it, reading nothing of either
+    but their type and origin.
+    """
+    from arachne.lint.raised import RaisedFinding
+    from arachne.timeline.origins import ORIGINS
+
+    origin = ORIGINS.get(mobject)
+    kind = type(mobject).__name__
+    subject = kind if origin is None else f"{kind} {origin.id}"
+    asked = (
+        "the display of plain mobjects"
+        if camera is None
+        else f"a {type(camera).__name__}"
+    )
+    cause = f"{asked}, which draws with Cairo, was asked to draw or place it"
+    return RaisedFinding(
+        "render.core_only",
+        f"{subject} is an object only the core draws, and this frame would be"
+        f" drawn another way: {cause}",
+        detail={"subject": subject, "cause": cause},
+        line=None if origin is None else origin.scene_line,
+    )
+
+
+def display_plain_mobjects(
+    batch: list[Mobject], pixel_array: PixelArray
+) -> list[Mobject]:
+    """A camera's display of plain mobjects (``display_funcs[Mobject]``),
+    which draws nothing: ``batch`` as it is, or ``render.core_only`` for the
+    first of it only the core draws. One function for every camera, so that
+    whether a camera's entry is the engine's is told by identity.
+    """
+    for mobject in batch:
+        if core_only(mobject):
+            raise _core_only_refusal(mobject, None)
+    return batch
+
+
+#: :func:`display_plain_mobjects` as this module defined it, frozen at import:
+#: what the camera-code detector and a segment's key recognise as the engine's
+#: entry, whatever the module's name is bound to later.
+_ENGINE_PLAIN_DISPLAY = display_plain_mobjects
+
+#: The code of :func:`display_plain_mobjects` as this module compiled it:
+#: what a renderer drawing plays that waited puts back in the shared entry
+#: (:func:`arachne.timeline.camera_code.as_the_engine_made`), whatever code
+#: scene code put in its place since.
+_ENGINE_PLAIN_CODE = display_plain_mobjects.__code__
+
+
+#: Per camera, by id: the camera, weakly, and what a read of its picture
+#: calls first, weakly (:func:`_on_picture_read`).
+_picture_reads: dict[
+    int, tuple[weakref.ref[Camera], weakref.WeakMethod[Callable[[], object]]]
+] = {}
+
+
+def _on_picture_read(camera: Camera, call: Callable[[], object] | None) -> None:
+    """Have the next read of ``camera``'s picture call ``call`` (a bound
+    method) first, once, unless ``call`` is ``None``, which forgets it: its
+    ``pixel_array``, and every read made through it (``get_image``, a
+    capture, a mobject's ``get_image`` of it). A renderer whose plays wait
+    to be drawn draws them there, so that the picture read is the one they
+    leave.
+    """
+    key = id(camera)
+    if call is None:
+        _picture_reads.pop(key, None)
+        return
+
+    def gone(ref: weakref.ref[Camera]) -> None:
+        entry = _picture_reads.get(key)
+        if entry is not None and entry[0] is ref:
+            del _picture_reads[key]
+
+    _picture_reads[key] = (weakref.ref(camera, gone), weakref.WeakMethod(call))
+
+
+def _read_picture(camera: Camera) -> None:
+    """Call what a read of ``camera``'s picture calls first, if anything."""
+    entry = _picture_reads.get(id(camera))
+    if entry is None or entry[0]() is not camera:
+        return
+    # Once: what it calls draws through the camera.
+    del _picture_reads[id(camera)]
+    call = entry[1]()
+    if call is not None:
+        call()
 
 
 class Camera:
@@ -168,7 +264,7 @@ class Camera:
             VMobject: self.display_multiple_vectorized_mobjects,  # type: ignore[dict-item]
             PMobject: self.display_multiple_point_cloud_mobjects,  # type: ignore[dict-item]
             AbstractImageMobject: self.display_multiple_image_mobjects,  # type: ignore[dict-item]
-            Mobject: lambda batch, pa: batch,  # Do nothing
+            Mobject: display_plain_mobjects,  # Do nothing
         }
 
         self.init_background()
@@ -241,12 +337,17 @@ class Camera:
         ------
         :exc:`TypeError`
             When mobject is not an instance of a class that can be rendered.
+        :exc:`~arachne.lint.raised.RaisedFinding`
+            ``render.core_only``, when mobject is an object only the core
+            draws (a mesh): a camera would draw it as nothing.
         """
         # We have to check each type in turn because we are dealing with
         # super classes.  For example, if square = Square(), then
         # type(square) != VMobject, but isinstance(square, VMobject) == True.
         for _type in self.display_funcs:
             if isinstance(mobject, _type):
+                if _type is Mobject and core_only(mobject):
+                    raise _core_only_refusal(mobject, self)
                 return _type
         raise TypeError(f"Displaying an object of class {_type} is not supported")
 
@@ -322,6 +423,27 @@ class Camera:
         # record cannot rebuild that one, so the record keeps it.
         self._built_background: FrozenBackground = self._background
 
+    @property
+    def pixel_array(self) -> PixelArray:
+        """The camera's picture: what it drew last. Read while its renderer's
+        plays wait to be drawn (:func:`_on_picture_read`), it is drawn first.
+        """
+        if _picture_reads:
+            _read_picture(self)
+        # Its storage, read as a plain attribute is: the read of
+        # ``pixel_array`` itself, not a read of the camera's whole state.
+        try:
+            return object.__getattribute__(self, "__dict__")["pixel_array"]
+        except KeyError:
+            raise AttributeError(
+                f"{type(self).__name__!r} object has no attribute 'pixel_array'"
+            ) from None
+
+    @pixel_array.setter
+    def pixel_array(self, value: PixelArray) -> None:
+        # Kept where a plain attribute is: the camera's state is read whole.
+        object.__getattribute__(self, "__dict__")["pixel_array"] = value
+
     def get_image(
         self, pixel_array: PixelArray | list | tuple | None = None
     ) -> Image.Image:
@@ -387,7 +509,7 @@ class Camera:
             # Set in place
             np.copyto(self.pixel_array, converted_array, casting="unsafe")
         else:
-            self.pixel_array: PixelArray = converted_array.copy()
+            self.pixel_array = converted_array.copy()
 
     def set_background(
         self, pixel_array: PixelArray | list | tuple, convert_from_floats: bool = False
@@ -507,7 +629,12 @@ class Camera:
                     use_z_index=self.use_z_index,
                 )
                 mobjects = list_difference_update(mobjects, all_excluded)
-        return list(mobjects)
+        shown = list(mobjects)
+        # Refused before anything is drawn or sorted, with or without points.
+        for mobject in shown:
+            if core_only(mobject):
+                raise _core_only_refusal(mobject, self)
+        return shown
 
     def is_in_frame(self, mobject: Mobject) -> bool:
         """Checks whether the passed mobject is in

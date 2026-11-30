@@ -590,6 +590,9 @@ def test_tex_template_file(tmp_path):
 
 
 def test_from_to_animations_only_first_animation(config):
+    """The animations past the range are skipped, and the script runs to its
+    end all the same: its whole record chooses how the range is drawn.
+    """
     config: ManimConfig
     config.from_animation_number = 0
     config.upto_animation_number = 0
@@ -607,7 +610,8 @@ def test_from_to_animations_only_first_animation(config):
     scene = SceneWithTwoAnimations()
     scene.render()
 
-    assert scene.after_first_animation is False
+    assert scene.after_first_animation is True
+    assert scene.renderer.animations_hashes[1] is None
 
 
 # The speed levers: one option each, and the switch that turns them all off

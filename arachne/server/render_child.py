@@ -5,7 +5,7 @@ The session server starts it for a render drawn by workers
 (:mod:`.render`): a process with one thread and none of the registry's
 locks, from which the render's workers are forked. The request names the
 scene's file and class, the render's options, the name the caller gave the
-file, and two paths: ``result``, where the render's video, the plays its
+file, the route it carries, and two paths: ``result``, where the render's video, the plays its
 execution played and the summary of that execution are written as JSON
 once it is whole; ``failure``, where what it raised is written instead
 (:func:`.render.failure`), with exit status 1.
@@ -21,7 +21,7 @@ from typing import Any
 
 
 def main() -> int:
-    from .render import failure, rendered
+    from .render import failure, rendered, route_from
 
     request: dict[str, Any] = json.loads(sys.stdin.read())
     try:
@@ -30,6 +30,7 @@ def main() -> int:
             request["scene"],
             request["options"],
             request["named"],
+            route_from(request["route"]),
         )
     except BaseException as error:  # noqa: BLE001 (every failure is the server's to answer)
         _write(Path(request["failure"]), failure(error))

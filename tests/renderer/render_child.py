@@ -20,7 +20,8 @@ the render did and wrote:
   the grid;
 - ``session``: with ``session`` in the run, the frames a session of the
   scene draws at each instant of the grid;
-- ``error``, ``error_type``: what the render raised, if it did; then
+- ``error``, ``error_type``: what the render raised, if it did, and
+  ``error_code``, ``error_line``, a raised finding's code and line; then
   ``movie_exists`` and ``left``, the files left in the segment directory,
   ``children``, the processes the render started that are still alive;
   and ``movie_sha``, the movie file's digest.
@@ -276,7 +277,12 @@ def render(scene_class: type, settings: dict, run: dict) -> dict:
     from arachne.manager import Manager
     from arachne.timeline.clock import exact
 
-    out: dict = {"error": None, "error_type": None}
+    out: dict = {
+        "error": None,
+        "error_type": None,
+        "error_code": None,
+        "error_line": None,
+    }
     with tempconfig(settings):
         scene = scene_class()
         manager = Manager(scene)
@@ -309,6 +315,9 @@ def render(scene_class: type, settings: dict, run: dict) -> dict:
         except BaseException as error:  # noqa: BLE001
             out["error"] = str(error)
             out["error_type"] = type(error).__name__
+            # A finding of the lint's table: its code and the line it names.
+            out["error_code"] = getattr(error, "code", None)
+            out["error_line"] = getattr(error, "line", None)
         finally:
             COUNTING[0] = False
         renderer = scene.renderer

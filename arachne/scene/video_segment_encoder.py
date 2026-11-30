@@ -9,7 +9,11 @@ from pathlib import Path
 import av
 import numpy as np
 
-from arachne._config.video_encoder import VideoEncoderSpec
+from arachne._config.video_encoder import (
+    VideoEncoderSpec,
+    opened_options,
+    opened_threads,
+)
 from arachne.typing import RGBAPixelArray
 
 __all__ = ["VideoSegmentEncoder"]
@@ -47,8 +51,15 @@ class VideoSegmentEncoder:
             stream = container.add_stream(
                 self.spec.codec,
                 rate=self.spec.frame_rate,
-                options=dict(self.spec.options),
+                options=opened_options(self.spec),
             )
+            threads = opened_threads(self.spec)
+            if threads is not None:
+                # Before the encoder opens; threads the options ask for
+                # still set the count.
+                count, kind = threads
+                stream.codec_context.thread_count = count
+                stream.codec_context.thread_type = kind
             stream.pix_fmt = self.spec.pixel_format
             stream.width = self.spec.width
             stream.height = self.spec.height
