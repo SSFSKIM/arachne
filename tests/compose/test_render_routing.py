@@ -41,6 +41,7 @@ from .compose_scenes import (
     CameraReplacedThenBlur,
     CameraSwappedMidScript,
     DeclaredUnseen,
+    DisplayEntryReplaced,
     DisplayPatchedAndLeft,
     FrameGot,
     FrameGotThenBlur,
@@ -532,13 +533,17 @@ def test_a_camera_chosen_before_any_play_leaves_the_render_waiting(tmp_path, no_
 
 
 @pytest.mark.parametrize(
-    "scene", [CameraSwappedMidScript, DisplayPatchedAndLeft], ids=lambda s: s.__name__
+    "scene",
+    [CameraSwappedMidScript, DisplayPatchedAndLeft, DisplayEntryReplaced],
+    ids=lambda s: s.__name__,
 )
 def test_cameras_the_script_changes_draw_each_play_as_it_was_called(
     tmp_path, monkeypatch, scene
 ):
-    """A camera put in the renderer's place midway, or a display's camera
-    changed and taken off the scene's camera: every frame is the one drawing
+    """A camera put in the renderer's place midway, a display's camera
+    changed and taken off the scene's camera, or an entry of a camera's
+    display table replaced (the plays before drawn with the table as the
+    engine made it, the plain entry the one function): every frame is the one drawing
     each play as the script called it draws, byte for byte.
     """
     monkeypatch.setattr(scene, "live", True)

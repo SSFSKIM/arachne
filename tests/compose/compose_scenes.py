@@ -28,6 +28,7 @@ from arachne import (
     Triangle,
     ValueTracker,
     VGroup,
+    VMobject,
     ZoomedScene,
     config,
 )
@@ -710,6 +711,26 @@ class CameraSwappedMidScript(Scene):
         self.add(square)
         self.play(square.animate.shift(LEFT), run_time=0.2)
         self.renderer.camera = Camera(background_color=RED)
+        self.play(square.animate.shift(RIGHT), run_time=0.2)
+
+
+class DisplayEntryReplaced(Scene):
+    """A square moves; then the script makes the camera's display of
+    vectorized mobjects draw nothing, and the square moves again. The play
+    before waited, so it is drawn once the next begins, with the display
+    table as the engine made it. With ``live`` set, as
+    :class:`CameraCodeMidScript`'s.
+    """
+
+    live = False
+
+    def construct(self):
+        if type(self).live:
+            self.renderer.get_frame()
+        square = Square()
+        self.add(square)
+        self.play(square.animate.shift(LEFT), run_time=0.2)
+        self.camera.display_funcs[VMobject] = lambda batch, pixel_array: batch
         self.play(square.animate.shift(RIGHT), run_time=0.2)
 
 

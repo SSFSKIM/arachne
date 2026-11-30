@@ -350,6 +350,7 @@ def _engine_displays(camera: Any) -> Callable[[], None]:
     makes, in place of the one the scene's code changed; the undoing, which
     puts that one back, the same object.
     """
+    from arachne.camera.camera import _ENGINE_PLAIN_DISPLAY
     from arachne.mobject.mobject import Mobject
     from arachne.mobject.types.image_mobject import AbstractImageMobject
     from arachne.mobject.types.point_cloud_mobject import PMobject
@@ -365,7 +366,7 @@ def _engine_displays(camera: Any) -> Callable[[], None]:
     table: dict[type, Any] = {}
     for name, method in _DISPLAY_METHODS.items():
         table[kinds[name]] = (
-            types.FunctionType(_nothing_code(), {})
+            _ENGINE_PLAIN_DISPLAY
             if method is None
             else types.MethodType(_engine_method(kind, method), camera)
         )
