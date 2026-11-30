@@ -5,29 +5,33 @@
 //! stroke over its own fill seen nearly edge-on; two meshes sharing a face; a surface's inner
 //! edges over a bright background; two strokes crossing on no identity, which `lines` ties; a
 //! see-through triangle fanned past the guard band. In each, the frame lies within one level of the core's and
-//! takes its resolves outside the pixels the drawer flags, and those are fewer than 0.02% of the
-//! frame; at named pixels (where the core decided a pair by majority, by depth, the deepest pixel,
+//! takes its resolves outside the pixels the drawer flags; no pixel is flagged for its order, and
+//! each pixel flagged for its coverage holds a record whose area lies at one of the core's
+//! thresholds (or past the exact port's bounds); at named pixels (where the core decided a pair by majority, by depth, the deepest pixel,
 //! one resolved sample by sample) and the pixels around them, each fragment's depths and bound
 //! are the core's bit for bit, each order point's rank and each pair's order are the core's; and
 //! every pixel's leaves are the core's contributor report's. Every state of the core's fixtures
 //! without labels is drawn whole the same way. Fragments of one `(order, sub)` keep the core's
-//! input sequence whichever order their lists arrive in. With no core reference, two linked
-//! see-through tori whose triangles are listed from another start draw the same frame and leaves.
+//! input sequence whichever order their lists arrive in. With no core reference, two crossing
+//! see-through height fields whose triangles are listed from another start draw the same frame and
+//! leaves at every pixel, as do two linked see-through tori wherever the core's own frame and leaves
+//! hold still. At a sample a fill's edge passes within a hair of, the fringe's depths are the core's.
 
 mod drawer_support;
 
 use std::collections::BTreeMap;
 
+use arachne_core::composite::sample_point;
 use arachne_core::depth::PLANE_GRID;
 use arachne_core::diagnostics::Pixel;
 use arachne_core::order::Decided;
 use arachne_core::probes;
 use arachne_core::stream::Stream;
 use arachne_core::xf::*;
-use arachne_gpu::drawer::{Drawer, ReportedLeaf, Tuning, UNDECIDED};
-use drawer_support::core_common::flat_view;
+use arachne_gpu::drawer::{COVERAGE, Drawer, ReportedLeaf, Tuning, UNDECIDED};
+use drawer_support::core_common::{flat_view, three_d_view};
 use drawer_support::core_common::streams::every_state;
-use drawer_support::{CoreFrame, core_frame, drawer, gap};
+use drawer_support::{CoreFrame, core_frame, coverage_flags_are_meant, drawer, gap, layer_edges};
 
 const W: u32 = 160;
 const H: u32 = 90;
@@ -149,9 +153,7 @@ fn scenes() -> Vec<(String, u32, u32, Stream)> {
     // Two strokes crossing at a point on no identity, each rising along itself by its own fraction
     // of the input grid, seen from straight above (the core's `crossing_lines`, one frame): their
     // keys part only by what the snap does to them, and `lines` ties them within their shares.
-    // At three times the side: the flags its thin strokes' rounded areas leave are a count of
-    // pixels along their edges, which a small frame makes a large share of.
-    out.push(("lines-crossing-on-no-identity".into(), 3 * W, 3 * H, crossing_lines(3)));
+    out.push(("lines-crossing-on-no-identity".into(), W, H, crossing_lines(3)));
     // A see-through triangle from the frame's centre reaching far past the guard band: the core
     // clips it there and fans the rest from its first corner, so the rows of the fan, sharing one
     // `(order, sub)`, meet along lines from the centre across the frame.
@@ -171,7 +173,7 @@ fn scenes() -> Vec<(String, u32, u32, Stream)> {
 /// of 2^-14, coded on no plane, drawn A then B.
 fn crossing_lines(frame: u32) -> Stream {
     const GRID: f64 = 1.0 / 16384.0;
-    let mut view = probes::view(3 * W, 3 * H, 0.0, -90f64.to_radians());
+    let mut view = probes::view(W, H, 0.0, -90f64.to_radians());
     view.input_grid = GRID;
     let turn = 0.3 + 0.07 * f64::from(frame);
     let lift = 0.3 + 0.37 * GRID * f64::from(frame);
@@ -338,7 +340,7 @@ fn same_leaves(name: &str, stream: &Stream, w: u32, h: u32, ours: &[ReportedLeaf
         .contributors(0, 0, w, h)
         .unwrap_or_else(|e| panic!("{name}: {e}"));
     let mut by_pixel: BTreeMap<(u32, u32), Vec<Seen>> = BTreeMap::new();
-    let flagged = |x: u32, y: u32| flags[(y * w + x) as usize] & UNDECIDED != 0;
+    let flagged = |x: u32, y: u32| flags[(y * w + x) as usize] & (UNDECIDED | COVERAGE) != 0;
     for l in ours {
         if flagged(l.x, l.y) {
             continue;
@@ -375,8 +377,8 @@ fn same_leaves(name: &str, stream: &Stream, w: u32, h: u32, ours: &[ReportedLeaf
 }
 
 /// The frame within one level of the core's and its resolves the core's outside the flagged
-/// pixels, fewer than 0.02% of the frame; the trace at `windows` the core's; the leaves the
-/// core's. Returns the core's frame.
+/// pixels; no pixel flagged for its order, each flagged for its coverage for what the flag says;
+/// the trace at `windows` the core's; the leaves the core's. Returns the core's frame.
 fn same_as_core(name: &str, stream: &Stream, w: u32, h: u32, traced: usize) -> CoreFrame {
     let core = core_frame(stream, w, h).unwrap_or_else(|| panic!("{name}: no prepared frame"));
     assert!(core.data.labels.is_none(), "{name}: a labels table");
@@ -385,13 +387,13 @@ fn same_as_core(name: &str, stream: &Stream, w: u32, h: u32, traced: usize) -> C
         .draw_reported(&core.data)
         .unwrap_or_else(|e| panic!("{name}: {e}"));
     let drawn = &reported.drawn;
-    let g = gap(&core, drawn, w, UNDECIDED);
+    let g = gap(&core, drawn, w, UNDECIDED | COVERAGE);
     // A pixel whose resolve or bytes are not the core's is traced alone first, so a failure names
     // what the drawer read there apart from the core.
     let apart: Vec<(u32, u32)> = (0..w * h)
         .filter(|&p| {
             let p = p as usize;
-            drawn.flags[p] & UNDECIDED == 0
+            drawn.flags[p] & (UNDECIDED | COVERAGE) == 0
                 && (core.resolves[p] != drawn.resolves[p]
                     || (0..4).any(|k| core.rgba[4 * p + k].abs_diff(drawn.rgba[4 * p + k]) > 1))
         })
@@ -418,24 +420,22 @@ fn same_as_core(name: &str, stream: &Stream, w: u32, h: u32, traced: usize) -> C
     }
     let leaves = same_leaves(name, stream, w, h, &reported.leaves, &drawn.flags);
     println!(
-        "{name}: widest {} past-one {} resolves-differ {} flagged {} undecided {} deepest {} \
+        "{name}: widest {} past-one {} resolves-differ {} flagged: order {} coverage {}; deepest {} \
          batches {} leaves {leaves} draw {:?}",
         g.widest,
         g.past_one,
         g.resolve,
-        g.flagged,
         drawn.stats.undecided,
+        drawn.stats.coverage,
         drawn.stats.deepest,
         drawn.stats.batches,
         drawn.stats.draw
     );
     assert_eq!(g.past_one, 0, "{name}: {g:?}");
     assert_eq!(g.resolve, 0, "{name}: {g:?}");
-    assert!(
-        g.flagged * 5000 < u64::from(w * h),
-        "{name}: {} flagged pixels, 0.02% of the frame or more",
-        g.flagged
-    );
+    assert_eq!(drawn.stats.undecided, 0, "{name}: an order the drawer could not decide");
+    assert!(drawn.flags.iter().all(|f| f & UNDECIDED == 0), "{name}: a pixel flagged for its order");
+    coverage_flags_are_meant(name, &core.data, &mut d, drawn, w, h);
     let plain = d.draw_data(&core.data).unwrap();
     assert!(plain.rgba == drawn.rgba, "{name}: the reported draw's frame differs");
     if traced > 0 {
@@ -452,7 +452,7 @@ fn same_as_core(name: &str, stream: &Stream, w: u32, h: u32, traced: usize) -> C
                 if at.0 < window[0] || at.0 >= window[2] || at.1 < window[1] || at.1 >= window[3] {
                     continue;
                 }
-                if pixel.entries.is_empty() || traced.flags[(at.1 * w + at.0) as usize] & UNDECIDED != 0 {
+                if pixel.entries.is_empty() || traced.flags[(at.1 * w + at.0) as usize] & (UNDECIDED | COVERAGE) != 0 {
                     continue;
                 }
                 let what = format!("{name}: pixel {},{} (named {x},{y})", at.0, at.1);
@@ -520,7 +520,7 @@ fn fragments_of_one_order_and_sub_keep_the_core_s_input_sequence_however_their_l
                 if at.0 < window[0] || at.0 >= window[2] || at.1 < window[1] || at.1 >= window[3] {
                     continue;
                 }
-                if pixel.entries.is_empty() || traced.flags[(at.1 * w + at.0) as usize] & UNDECIDED != 0 {
+                if pixel.entries.is_empty() || traced.flags[(at.1 * w + at.0) as usize] & (UNDECIDED | COVERAGE) != 0 {
                     continue;
                 }
                 let what = format!("{name} reverse {reverse}: pixel {},{}", at.0, at.1);
@@ -592,12 +592,117 @@ fn per_pixel(r: &arachne_gpu::drawer::Reported) -> Vec<Drawn1> {
     out
 }
 
-/// Without the core as a reference: one closed see-through surface, its triangles listed from
-/// another start, draws the same bytes, resolves and flags and reports the same leaves at every
-/// pixel, so nothing the drawer decides follows the sequence fragments arrive in past what the
-/// core's own order makes of it. Where the core's own frame or report moves with the start (a
-/// tie its paint order breaks: a triangle's `sub` is its place in the list), the pixel is
-/// counted and left out.
+/// A height field over [-2.4, 2.4] x [-1.6, 1.6] on an `n` by `n` grid, rising `tilt` a unit of x
+/// and waving by `phase`, its triangles listed from `start` on, each from another of its corners:
+/// the same triangles, listed and wound from another place.
+fn wavy(n: usize, tilt: f64, phase: f64, start: usize) -> Shape {
+    let mut positions = Vec::new();
+    for j in 0..=n {
+        for i in 0..=n {
+            let x = -2.4 + 4.8 * i as f64 / n as f64;
+            let y = -1.6 + 3.2 * j as f64 / n as f64;
+            let z = tilt * x + 0.35 * libm::sin(1.7 * x + phase) * libm::cos(1.3 * y);
+            positions.push([x, y, z]);
+        }
+    }
+    let at = |i: usize, j: usize| (j * (n + 1) + i) as u32;
+    let mut cells = Vec::new();
+    for j in 0..n {
+        for i in 0..n {
+            cells.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+            cells.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+        }
+    }
+    let k = cells.len();
+    let triangles = (0..k)
+        .map(|t| {
+            let tri = cells[(t + start) % k];
+            let r = (t + start) % 3;
+            [tri[r], tri[(r + 1) % 3], tri[(r + 2) % 3]]
+        })
+        .collect();
+    Shape::new(ShapeData::Mesh {
+        positions,
+        triangles,
+        normals: None,
+    })
+}
+
+/// Two see-through height fields tilted against each other, crossing along a wavy line, seen from
+/// 30 degrees off straight above: neither folds over itself on screen, so no pixel holds two
+/// fragments of one field that overlap, and nothing the core decides follows a triangle's place
+/// in its list.
+fn crossing_fields(start: usize) -> Stream {
+    let a = wavy(14, 0.3, 0.0, start);
+    let b = wavy(14, -0.3, 1.1, start);
+    let ra = probes::mesh_record(1, &a, RED, false);
+    let rb = probes::mesh_record(2, &b, BLUE, false);
+    stream_of(probes::view(W, H, 30f64.to_radians(), -40f64.to_radians()), &[(a, ra), (b, rb)])
+}
+
+/// The core's leaves of every pixel of `stream`, as the object map reads them.
+fn core_leaves(s: &Stream) -> BTreeMap<(u32, u32), Vec<Seen>> {
+    let mut by: BTreeMap<(u32, u32), Vec<Seen>> = BTreeMap::new();
+    for ((x, y), pixel) in s.contributors(0, 0, W, H).unwrap() {
+        let seen = pixel
+            .leaves
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let above = pixel.leaves[i + 1..].iter().any(|o| o.object != l.object);
+                (l.object, l.part, l.shown, above, pixel.crossing)
+            })
+            .collect();
+        by.insert((x, y), seen);
+    }
+    by
+}
+
+/// Without the core as a reference, over the whole frame: two crossing see-through height fields
+/// whose triangles are listed from another start, and the same listing's lists arriving reversed,
+/// draw the same bytes, resolves and flags and report the same leaves at every pixel. Equality is
+/// expected everywhere (the core's own frame and leaves are checked to hold still), so no pixel is
+/// left out.
+#[test]
+fn two_crossing_height_fields_listed_from_another_start_draw_the_same_frame_at_every_pixel() {
+    let (first, second) = (crossing_fields(0), crossing_fields(11));
+    let (ca, cb) = (
+        core_frame(&first, W, H).expect("a prepared frame"),
+        core_frame(&second, W, H).expect("a prepared frame"),
+    );
+    assert!(
+        ca.rgba == cb.rgba && ca.resolves == cb.resolves && core_leaves(&first) == core_leaves(&second),
+        "the core's own frame or leaves move with the start: the scene does not test what it says"
+    );
+    let mut d = drawer(W, H);
+    let base = per_pixel(&d.draw_reported(&ca.data).unwrap());
+    let mut draws = vec![("another start", per_pixel(&d.draw_reported(&cb.data).unwrap()))];
+    d.tune(Tuning {
+        reverse: true,
+        ..Tuning::default()
+    });
+    draws.push(("another start, lists reversed", per_pixel(&d.draw_reported(&cb.data).unwrap())));
+    let both = base.iter().filter(|p| p.3.len() > 1).count();
+    println!("crossing fields: {both} pixels with more than one leaf");
+    assert!(both >= 500, "{both} pixels with more than one leaf: the scene tests too little");
+    for (what, ours) in draws {
+        let moved: Vec<usize> = (0..(W * H) as usize).filter(|&p| base[p] != ours[p]).collect();
+        assert!(
+            moved.is_empty(),
+            "{what}: {} pixels differ, first {:?}: {:?} against {:?}",
+            moved.len(),
+            moved.first().map(|&p| (p as u32 % W, p as u32 / W)),
+            moved.first().map(|&p| &base[p]),
+            moved.first().map(|&p| &ours[p])
+        );
+    }
+}
+
+/// Against the core, where it holds still: one closed see-through surface, its triangles listed
+/// from another start, draws the same bytes, resolves and flags and reports the same leaves at
+/// every pixel where the core's own frame and report do not move with the start (a tie its paint
+/// order breaks: a triangle's `sub` is its place in the list); those pixels are counted and left
+/// out.
 #[test]
 fn a_closed_surface_wound_from_another_start_draws_the_same_frame_and_leaves() {
     let (first, second) = (linked_tori(0), linked_tori(7));
@@ -605,22 +710,6 @@ fn a_closed_surface_wound_from_another_start_draws_the_same_frame_and_leaves() {
         core_frame(&first, W, H).expect("a prepared frame"),
         core_frame(&second, W, H).expect("a prepared frame"),
     );
-    let core_leaves = |s: &Stream| {
-        let mut by: BTreeMap<(u32, u32), Vec<Seen>> = BTreeMap::new();
-        for ((x, y), pixel) in s.contributors(0, 0, W, H).unwrap() {
-            let seen = pixel
-                .leaves
-                .iter()
-                .enumerate()
-                .map(|(i, l)| {
-                    let above = pixel.leaves[i + 1..].iter().any(|o| o.object != l.object);
-                    (l.object, l.part, l.shown, above, pixel.crossing)
-                })
-                .collect();
-            by.insert((x, y), seen);
-        }
-        by
-    };
     let (la, lb) = (core_leaves(&first), core_leaves(&second));
     let mut d = drawer(W, H);
     let ours_a = per_pixel(&d.draw_reported(&ca.data).unwrap());
@@ -656,4 +745,124 @@ fn a_closed_surface_wound_from_another_start_draws_the_same_frame_and_leaves() {
         "{overlapping} pixels hold both tori where the core holds still: the scene tests too little"
     );
     assert_eq!(moved, 0, "the drawer moves with the start: first {first_moved:?}");
+}
+
+/// A filled triangle on a sloped plane, moved `shift` along x, over a see-through sheet behind it,
+/// in the turned view: a path whose depths are read at its outline where an order point lies
+/// outside it (the core's fringe).
+fn tilted_fill(shift: f64) -> Stream {
+    let plane = |x: f64, y: f64| 0.4 * x + 0.25 * y - 0.2;
+    let corners = [[-1.5, -1.0], [1.8, -0.4], [0.2, 1.6]];
+    let mut points = Vec::new();
+    for i in 0..3 {
+        let (a, b) = (corners[i], corners[(i + 1) % 3]);
+        for t in [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0] {
+            let (x, y) = (a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t);
+            points.push([x + shift, y, plane(x, y)]);
+        }
+    }
+    let shape = Shape::new(ShapeData::Path { points });
+    let mut r = Record::new(RecordKind::Path, 1, 101);
+    r.geometry.shape_a = Some(shape.key());
+    r.paint.fill = Paint::One([0.9, 0.5, 0.1, 1.0]);
+    r.depth.space = Space::World;
+    let back = sheet(2, [[-3.0, -2.0, -1.5], [3.0, -2.0, -1.5], [3.0, 2.0, -1.5], [-3.0, 2.0, -1.5]], 2, BLUE);
+    stream_of(three_d_view(W, H), &[(shape, r), back])
+}
+
+/// Each order point's place in its pixel, in 1/256 pixel (`composite::sample_fixed`).
+const SFX: [u32; 16] = [8, 120, 184, 216, 40, 72, 136, 232, 24, 104, 168, 200, 56, 88, 152, 248];
+const SFY: [u32; 16] = [24, 8, 40, 56, 120, 72, 88, 104, 168, 136, 184, 152, 216, 200, 248, 232];
+
+/// Whether edge `i` of the fill moved `shift` lies left of order point `k` of pixel `(x, y)`, read
+/// as the core reads it (64 bits) and as a 32-bit reading of the layer's edges from its box's
+/// corner reads it (the list pass's winding).
+fn left_of(shift: f64, i: usize, x: u32, y: u32, k: usize) -> (bool, bool) {
+    let data = tilted_fill(shift).prepared(W, H).expect("prepared").export();
+    let l = &data.layers[0];
+    let e = layer_edges(&data, 0)[i];
+    let [px, py] = sample_point(x, y, k);
+    let exact = e.x_at(py) < px;
+    let (bx, by) = (f64::from(l.bbox[0]), f64::from(l.bbox[1]));
+    let (ox, oy) = ((x - l.bbox[0]) as f32, (y - l.bbox[1]) as f32);
+    let (x0, y0) = ((e.x0 - bx) as f32 - ox, (e.y0 - by) as f32 - oy);
+    let (x1, y1) = ((e.x1 - bx) as f32 - ox, (e.y1 - by) as f32 - oy);
+    let (qx, qy) = (SFX[k] as f32 / 256.0, SFY[k] as f32 / 256.0);
+    let at = if qy <= y0 {
+        x0
+    } else if qy >= y1 {
+        x1
+    } else {
+        x0 + (qy - y0) * (x1 - x0) / (y1 - y0)
+    };
+    (exact, at < qx)
+}
+
+/// The shift in `[lo, hi]` where `left` turns, by bisection (`left(lo) != left(hi)`).
+fn turn(mut lo: f64, mut hi: f64, left: impl Fn(f64) -> bool) -> f64 {
+    let at_lo = left(lo);
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        if left(mid) == at_lo {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Where a fill's edge passes within a hair of an order point, between where the core's 64-bit
+/// edge crosses it and where a 32-bit reading of the edge does: the point lies inside the outline
+/// by one reading and outside by the other, and the fringe's depth there (the plane at the point,
+/// or at the outline's nearest point) is the core's, bit for bit.
+#[test]
+fn at_an_order_point_on_a_fill_s_edge_the_fringe_reads_the_core_s_depths() {
+    let data = tilted_fill(0.0).prepared(W, H).expect("prepared").export();
+    let edges = layer_edges(&data, 0);
+    let mut found = None;
+    'search: for (i, e) in edges.iter().enumerate() {
+        if e.y1 - e.y0 < 6.0 {
+            continue;
+        }
+        let y = ((e.y0 + e.y1) / 2.0).floor() as u32;
+        for k in 0..16 {
+            let py = sample_point(0, y, k)[1];
+            let x = e.x_at(py).floor() as u32;
+            let (lo, hi) = (-0.2, 0.2);
+            let ends = [left_of(lo, i, x, y, k), left_of(hi, i, x, y, k)];
+            if ends[0].0 == ends[1].0 || ends[0].1 == ends[1].1 {
+                continue;
+            }
+            let s64 = turn(lo, hi, |s| left_of(s, i, x, y, k).0);
+            let s32 = turn(lo, hi, |s| left_of(s, i, x, y, k).1);
+            let mid = 0.5 * (s64 + s32);
+            // Far enough apart for a 32-bit division's last place not to move the 32-bit turn
+            // past the middle.
+            if (s64 - s32).abs() > 1e-8 {
+                let (exact, rough) = left_of(mid, i, x, y, k);
+                if exact != rough {
+                    found = Some((mid, x, y, k, s64, s32));
+                    break 'search;
+                }
+            }
+        }
+    }
+    let (shift, x, y, k, s64, s32) = found.expect("an order point the two readings of an edge part on");
+    println!("fringe: pixel {x},{y} point {k}: shift {shift:e} between the 64-bit turn {s64:e} and the 32-bit {s32:e}");
+    let stream = tilted_fill(shift);
+    let core = core_frame(&stream, W, H).expect("a prepared frame");
+    let report = stream.resolve_trace(0, 0, W, H, true).expect("the core's trace");
+    let core_pixel = report.get(&(x, y)).expect("the core lists the pixel");
+    assert!(core_pixel.entries.len() >= 2, "the fill and the sheet behind it");
+    let mut d = drawer(W, H);
+    let (traced, ours) = d
+        .draw_resolve_traced(&core.data, [x, y, x + 1, y + 1])
+        .expect("the drawer's trace");
+    assert_eq!(traced.flags[(y * W + x) as usize] & UNDECIDED, 0, "pixel {x},{y} flagged for its order");
+    same_trace(
+        &format!("fringe pixel {x},{y}"),
+        core_pixel,
+        ours.get(&(x, y)).expect("the drawer traces the pixel"),
+    );
 }
