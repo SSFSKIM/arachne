@@ -371,7 +371,13 @@ fn same_as_core(name: &str, stream: &Stream, w: u32, h: u32, traced: usize) -> C
                 .draw_resolve_traced(&core.data, [x, y, x + 1, y + 1])
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             let what = format!("{name}: pixel {x},{y}, apart from the core's");
-            same_trace(&what, &report[&(x, y)], &ours[&(x, y)]);
+            let core_pixel = report
+                .get(&(x, y))
+                .unwrap_or_else(|| panic!("{what}: the core lists no fragment there"));
+            let t = ours
+                .get(&(x, y))
+                .unwrap_or_else(|| panic!("{what}: the drawer drew no fragment there; the core's {core_pixel:?}"));
+            same_trace(&what, core_pixel, t);
         }
     }
     let leaves = same_leaves(name, stream, w, h, &reported.leaves, &drawn.flags);
@@ -402,7 +408,7 @@ fn same_as_core(name: &str, stream: &Stream, w: u32, h: u32, traced: usize) -> C
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         for (x, y) in named(&report).into_iter().take(traced) {
             let window = [x.saturating_sub(3), y.saturating_sub(3), (x + 5).min(w), (y + 5).min(h)];
-            let (_, ours) = d
+            let (traced, ours) = d
                 .draw_resolve_traced(&core.data, window)
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             let mut pixels = 0;
@@ -410,7 +416,7 @@ fn same_as_core(name: &str, stream: &Stream, w: u32, h: u32, traced: usize) -> C
                 if at.0 < window[0] || at.0 >= window[2] || at.1 < window[1] || at.1 >= window[3] {
                     continue;
                 }
-                if pixel.entries.is_empty() {
+                if pixel.entries.is_empty() || traced.flags[(at.1 * w + at.0) as usize] & UNDECIDED != 0 {
                     continue;
                 }
                 let what = format!("{name}: pixel {},{} (named {x},{y})", at.0, at.1);
@@ -473,12 +479,12 @@ fn fragments_of_one_order_and_sub_keep_the_core_s_input_sequence_however_their_l
                 reverse,
                 ..Tuning::default()
             });
-            let (_, ours) = d.draw_resolve_traced(&core.data, window).unwrap();
+            let (traced, ours) = d.draw_resolve_traced(&core.data, window).unwrap();
             for (at, pixel) in &report {
                 if at.0 < window[0] || at.0 >= window[2] || at.1 < window[1] || at.1 >= window[3] {
                     continue;
                 }
-                if pixel.entries.is_empty() {
+                if pixel.entries.is_empty() || traced.flags[(at.1 * w + at.0) as usize] & UNDECIDED != 0 {
                     continue;
                 }
                 let what = format!("{name} reverse {reverse}: pixel {},{}", at.0, at.1);

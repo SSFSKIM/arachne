@@ -92,10 +92,11 @@ pub const MOST_TRACED: u32 = 64;
 pub const MOST_EDGES: u32 = 128;
 /// A pixel the resolve could not decide as the core's would. The ordering step evaluates every
 /// decision in the core's own arithmetic, so it sets none for the order. The exact arm's list pass
-/// reads a layer's area in 32 bits, so where it takes a layer as covering the pixel whole while an
-/// edge reaches into the pixel, the core's 64-bit area may fall short of whole, and with it the
-/// fast path, the hiding and the units that read it: such a pixel, where it matters (more than one
-/// fragment, or an opaque one), is flagged, its colour as made.
+/// reads a layer's area in 32 bits, snapped within 1e-5 of 0 and 1 (the core's 64-bit area within
+/// 1e-9). Where it takes a layer as covering the pixel whole, or not at all, while an edge reaches
+/// into the pixel, the core's area may be neither, and with it the fast path, the hiding and the
+/// units can differ: a whole one is flagged where it matters (more than one fragment, or an opaque
+/// one), an empty one always, and the colour stays as made.
 pub const UNDECIDED: u8 = 1;
 
 const PARAM_BYTES: u64 = 64;
@@ -1707,6 +1708,11 @@ impl Drawer {
                         _ => (data.blocks[row as usize].order, r[2]),
                     };
                     let area = r[4] & 0x10000 != 0;
+                    // A near-empty layer's record is no fragment (`lists.wgsl`'s NEAR_EMPTY).
+                    if r[4] & 0x80000 != 0 {
+                        next = r[0];
+                        continue;
+                    }
                     list.push(Listed {
                         kind,
                         row,

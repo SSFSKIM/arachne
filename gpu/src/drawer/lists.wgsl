@@ -55,8 +55,11 @@ const KIND_BLOCK: u32 = 2u;
 const SPLIT: u32 = 0x80000000u;
 const AREA: u32 = 0x10000u;
 const FULL: u32 = 0x20000u;
-// A layer's record whose area is whole though an edge reaches into the pixel (`Covered::near`).
+// A layer's record whose area is whole, or empty, though an edge reaches into the pixel
+// (`Covered::near`). An empty one is listed only to tell the resolve that the core's area there
+// may not be empty; the resolve draws nothing of it.
 const NEAR_FULL: u32 = 0x40000u;
+const NEAR_EMPTY: u32 = 0x80000u;
 const LAYER_WORDS: u32 = 12u;
 const BLOCK_WORDS: u32 = 8u;
 const ERROR_EDGES: u32 = 2u;
@@ -275,10 +278,12 @@ fn fs_layer(in: LayerOut) -> @location(0) vec4<u32> {
             report(ERROR_BANDS, at.x, at.y, covered.bands, P.chunk_base + in.local);
             discard;
         }
-        if (covered.area <= 0.0) {
+        if (covered.area <= 0.0 && !covered.near) {
             discard;
         }
-        flags = covered.mask | AREA | select(0u, FULL, covered.area >= 1.0) | select(0u, NEAR_FULL, covered.near);
+        flags = covered.mask | AREA | select(0u, FULL, covered.area >= 1.0)
+            | select(0u, NEAR_FULL, covered.near && covered.area >= 1.0)
+            | select(0u, NEAR_EMPTY, covered.area <= 0.0);
     } else {
         let mask = layer_mask(h, band_of(h, at.y), origin);
         if (mask == 0u) {

@@ -113,6 +113,10 @@ const PASS_TRANSPARENT: u32 = 0x100000u;
 // `MF_NEAR_FULL`): whether the core's 64-bit area is whole there is not known.
 const NEAR_FULL: u32 = 0x200000u;
 const MF_NEAR_FULL: u32 = 0x40000u;
+// A record listed only to say that a layer's 32-bit area here is empty though an edge reaches
+// into the pixel (the list pass's NEAR_EMPTY): the core's may not be, so the pixel is flagged; the
+// resolve draws nothing of it.
+const MF_NEAR_EMPTY: u32 = 0x80000u;
 const KIND_TRI: u32 = 0u;
 const KIND_LAYER: u32 = 1u;
 const KIND_BLOCK: u32 = 2u;
@@ -1665,10 +1669,15 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
     // The list, in the core's input sequence.
     var next = pix[2u * p];
     n = 0u;
+    var near_empty = false;
     for (var i = 0u; i < count && next != 0u; i++) {
         let rec = next - 1u;
-        load(n, rec);
         next = pool[rec * STRIDE];
+        if ((pool[rec * STRIDE + 4u] & MF_NEAR_EMPTY) != 0u) {
+            near_empty = true;
+            continue;
+        }
+        load(n, rec);
         var at = n;
         let f = F[n];
         let key = sequence_key(f);
@@ -1700,7 +1709,13 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
     n = kept;
     pxu = x;
     pyu = y;
-    undecided = false;
+    undecided = near_empty;
+    if (n == 0u) {
+        // Only a near-empty layer: nothing drawn, the pixel flagged.
+        pix[2u * P.width * P.height + p] = 0x100u;
+        atomicAdd(&control[6], 1u);
+        discard;
+    }
     flat = false;
     let tracing = P.mode == MODE_TRACE && x >= P.wx0 && x < P.wx1 && y >= P.wy0 && y < P.wy1;
     if (n > 1u || tracing) {

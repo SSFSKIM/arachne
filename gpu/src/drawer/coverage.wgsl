@@ -40,8 +40,8 @@ struct Covered {
     // The bands' budget ran out before the row was covered: the budget; 0 otherwise. No area is
     // returned then.
     bands: u32,
-    // Whole (`area` 1) though an edge reaches into the pixel: the core's 64-bit area, snapped
-    // within 1e-9 rather than SNAP32, may fall short of whole there.
+    // Whole or empty (`area` 1 or 0) though an edge reaches into the pixel: the core's 64-bit
+    // area, snapped within 1e-9 rather than SNAP32, may be neither there.
     near: bool,
 }
 
@@ -293,6 +293,6 @@ fn cover(h: u32, y: u32, origin: vec2<f32>) -> Covered {
         sum += out.cells[s];
     }
     out.area = snapped(sum / 16.0);
-    out.near = n > 0u && out.area >= 1.0;
+    out.near = n > 0u && (out.area >= 1.0 || out.area <= 0.0);
     return out;
 }
