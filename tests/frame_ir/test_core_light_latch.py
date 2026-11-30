@@ -173,9 +173,7 @@ def test_a_live_painter_draws_in_the_light_the_recorded_ones_do(built, tmp_path)
     assert changed.lights == [None] * len(changed.lights)
 
 
-def test_the_painters_of_a_deferred_render_draw_in_the_light_it_ran_in(
-    built, tmp_path
-):
+def test_the_painters_of_a_deferred_render_draw_in_the_light_it_ran_in(built, tmp_path):
     """The scene's play ran under the soft light and the config is CE's again
     when its frames are drawn after the scene, here in the render's own
     process (one play to draw): its painters are given the light it was keyed
