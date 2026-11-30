@@ -532,6 +532,9 @@ fn d_to_f32_rne(a: vec2<u32>) -> u32 {
     }
     let n = d64_norm(a);
     let fe = bitcast<i32>(n.z) - 896;
+    if (fe >= 255) {
+        return sign | 0x7f800000u;
+    }
     let sig = n.xy;
     var s = 29u;
     if (fe < 1) {

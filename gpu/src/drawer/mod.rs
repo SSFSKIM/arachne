@@ -109,11 +109,11 @@ pub const MOST_EDGES: u32 = 128;
 pub const UNDECIDED: u8 = 1;
 /// A pixel holding a fragment whose coverage the exact arm could not decide as the core's: a path
 /// layer's cells are the core's own (`scanline::cell_areas` in soft binary64), but its area is the
-/// core's sum along its tile row, read as the cells' mean within a margin (at least 2^-29, with the
-/// two sums' rounding bound); where the margin holds two readings of a decision the core takes on
-/// the area (listed or not, whole or not, its 8-bit coverage), or the pixel is past the port's
-/// bounds (24 edges, 32 crossings in an interval, 96 entries in a row) and read in 32 bits, the
-/// pixel is flagged. Its colour is the drawer's.
+/// core's sum along its tile row, read as the mean of the cells' sums before their snap within a
+/// bound on the two sums' rounding; where the bound holds two readings of a decision the core
+/// takes on the area (listed or not, whole or not, its 8-bit coverage), or the pixel is past the
+/// port's bounds (24 edges, 32 crossings in an interval, 96 entries in a row) and read in 32 bits,
+/// the pixel is flagged. Its colour is the drawer's.
 pub const COVERAGE: u8 = 2;
 
 const PARAM_BYTES: u64 = 64;

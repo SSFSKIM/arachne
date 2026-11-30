@@ -103,9 +103,10 @@ pub fn layer_edges(data: &PreparedData, row: u32) -> Vec<Edge> {
         .collect()
 }
 
-/// What a record flagged unsure means: its area (the mean of its cells' 64-bit areas, as an f32)
-/// lies within 1e-6 of a threshold of a decision the core takes on its own area (its snap to
-/// empty, 1e-9; whole, where `as f32` rounds to 1; a step of its 8-bit coverage), or its pixel
+/// What a record flagged unsure means: its area (the mean of its cells' 64-bit sums, as an f32)
+/// lies at a threshold of a decision the core takes on its own area (within 1e-8 of its snap to
+/// empty, 1e-9; within 1e-6, past the f32's rounding, of 1, where `as f32` rounds to whole, or of a
+/// step of its 8-bit coverage), or its pixel
 /// holds more of its layer's edges (`edges`) than the exact port reads (24 near it, or a row of
 /// more than 8 that may cross past its 32 crossings or 96 entries).
 pub fn unsure_is_meant(g: &Listed, edges: &[Edge], x: u32, y: u32) -> bool {
@@ -114,7 +115,7 @@ pub fn unsure_is_meant(g: &Listed, edges: &[Edge], x: u32, y: u32) -> bool {
     let (top, bottom) = (f64::from(y), f64::from(y) + 1.0);
     let row = edges.iter().filter(|e| e.y0 < bottom && e.y1 > top);
     let local = row.clone().filter(|e| e.x_min() < f64::from(x) + 1.0).count();
-    near(1e-9)
+    (a - 1e-9).abs() < 1e-8
         || near(1.0)
         || (0..255).any(|k| near((f64::from(k) + 0.5) / 255.0))
         || local > 24

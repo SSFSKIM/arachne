@@ -1,12 +1,12 @@
 // A path layer's exact coverage of one pixel, as the core computes it, for the list pass of the
 // exact arm: the 16 cells' areas (`scanline::cell_areas`, the core's `cover` over the pixel
 // magnified four times, ported operation by operation in soft binary64, `f64.wgsl`), and what the
-// core's own area of the pixel decides. That
-// area is a sum along the core's tile row (`scanline::cover` over the tile, entries summed left to
-// right from the tile's left side), which no one pixel can replay; it is read as the cells' mean,
-// which differs from it by at most the cells' snap and both sums' rounding (`area_margin`), and
-// each decision the core takes on it (listed or not, whole or not, its 8-bit coverage) is taken
-// where the whole margin falls on one side, and left `UNSURE` otherwise.
+// core's own area of the pixel decides. That area is a sum along the core's tile row
+// (`scanline::cover` over the tile, entries summed left to right from the tile's left side), which
+// no one pixel can replay; it is read as the mean of the cells' sums before their snap, which
+// differs from it by at most both sums' rounding (`sum_rounding`), and each decision the core takes
+// on it (listed or not, whole or not, its 8-bit coverage) is taken where that margin falls on one
+// side, and left `UNSURE` otherwise.
 //
 // An edge row in a layer's chunk: x0, y0, x1, y1 as 32-bit floats in the layer's coordinates, its
 // winding, then x0, y0, x1, y1 as the core's 64-bit floats, two words each (`upload.rs`).
@@ -51,8 +51,10 @@ var<private> en_key: array<i32, CELL_ENTRIES>;
 var<private> en_val: array<vec2<u32>, CELL_ENTRIES>;
 var<private> en_n: u32;
 var<private> cell_fail: bool;
-// The cells' 64-bit areas, by row then column (`cell_areas`'s `cells`).
+// The cells' 64-bit areas, by row then column (`cell_areas`'s `cells`), and each cell's sum
+// before the snap (0 where no run of the row reaches it).
 var<private> cells64: array<vec2<u32>, 16>;
+var<private> raw64: array<vec2<u32>, 16>;
 
 // Edge `at`'s 64-bit coordinate `k` (x0, y0, x1, y1).
 fn e64(at: u32, k: u32) -> vec2<u32> {
@@ -78,7 +80,8 @@ fn lc_x_at(i: u32, y: vec2<u32>) -> vec2<u32> {
     if (d_ge(y, lc_y1[i])) {
         return lc_x1[i];
     }
-    return d_add(lc_x0[i], d_div(d_mul(d_sub(y, lc_y0[i]), d_sub(lc_x1[i], lc_x0[i])), d_sub(lc_y1[i], lc_y0[i])));
+    let t = d_mul(d_sub(y, lc_y0[i]), d_sub(lc_x1[i], lc_x0[i]));
+    return d_add(lc_x0[i], d_div(t, d_sub(lc_y1[i], lc_y0[i])));
 }
 
 fn c_push(key: i32, v: vec2<u32>) {
@@ -365,13 +368,15 @@ fn exact_cells(h: u32, band: vec2<u32>, x: u32, y: u32) -> bool {
     }
     for (var s = 0u; s < 16u; s++) {
         cells64[s] = C_ZERO;
+        raw64[s] = C_ZERO;
     }
     for (var row = 0u; row < 4u; row++) {
         let top = d_from_u32(row);
         let bottom = d_from_u32(row + 1u);
         c_act_n = 0u;
         for (var i = 0u; i < lc_n; i++) {
-            if (d_lt(lc_y0[i], bottom) && d_gt(lc_y1[i], top) && d_lt(d_min(lc_x0[i], lc_x1[i]), C_HI)) {
+            let reaches = d_lt(d_min(lc_x0[i], lc_x1[i]), C_HI);
+            if (d_lt(lc_y0[i], bottom) && d_gt(lc_y1[i], top) && reaches) {
                 c_act[c_act_n] = i;
                 c_act_n += 1u;
             }
@@ -435,6 +440,9 @@ fn exact_cells(h: u32, band: vec2<u32>, x: u32, y: u32) -> bool {
             if (x0 >= x1) {
                 continue;
             }
+            for (var col = x0; col < x1; col++) {
+                raw64[row * 4u + u32(col)] = sum;
+            }
             var area = sum;
             if (d_gt(sum, C_ONE_SNAP)) {
                 area = C_ONE;
@@ -449,20 +457,18 @@ fn exact_cells(h: u32, band: vec2<u32>, x: u32, y: u32) -> bool {
     return true;
 }
 
-// The rounding of the two sums that make the core's area of a pixel and its cells' 64-bit areas
-// (the margin of their mean is this and 2^-29, past the cells' snap of at most SNAP = 1e-9 each):
-// the core's along its tile row, `rows` edges of which `pairs` may cross, its entries at the
-// `width` cells from its left side less one to the pixel, and the cells' own, four magnified rows
-// of seven cells. A row of `e` edges is cut into at most 2e + 1 intervals, each into at most
-// `pairs` + 1 bands (a band ends at a swap of two edges' order); each band's at most e boundary
-// edges make at most two entries at any one cell, each at most its band's height (the heights sum
-// to the row's, 1) and rounded within 16 units of the last place. So at most
-// k = (2e + 1)(pairs + 1) e cells entries are summed, every running sum within 1 + 2e (the row's
-// sum up to a cell is that cell's area, in [0, 1], before the cell's own entries), and the sum
-// rounds within k (1 + 2e) + 16 e cells units. Each boundary's x is read where coordinates lie
-// within 2^17 of the frame's corner (the guard band, 65536 pixels): rounded within 2^-35 of a
-// pixel, across x or along y, it moves the area by at most 2^-35 a boundary edge. Doubled, in units
-// of 2^-53.
+// The rounding of the two sums that make the core's area of a pixel and the mean of its cells' sums
+// before their snap: the core's along its tile row, `rows` edges of which `pairs` may cross, its
+// entries at the `width` cells from its left side less one to the pixel, and the cells' own, four
+// magnified rows of seven cells. A row of `e` edges is cut into at most 2e + 1 intervals, each into
+// at most `pairs` + 1 bands (a band ends at a swap of two edges' order); each band's at most e
+// boundary edges make at most two entries at any one cell, each at most its band's height (the
+// heights sum to the row's, 1) and rounded within 16 units of the last place. So at most k = (2e +
+// 1)(pairs + 1) e cells entries are summed, every running sum within 1 + 2e (the row's sum up to a
+// cell is that cell's area, in [0, 1], before the cell's own entries), and the sum rounds within k
+// (1 + 2e) + 16 e cells units. Each boundary's x is read where coordinates lie within 2^17 of the
+// frame's corner (the guard band, 65536 pixels): rounded within 2^-35 of a pixel, across x or along
+// y, it moves the area by at most 2^-35 a boundary edge. Doubled, in units of 2^-53.
 fn sum_rounding(rows: u32, pairs: u32, width: u32) -> f32 {
     let e = f32(rows);
     let cells = e * f32(width + 30u);
@@ -497,16 +503,17 @@ struct Decided {
     bits: u32,
 }
 
-// The core's decisions on its area, from `cells64`'s mean and its sums' rounding.
+// The core's decisions on its area, from the mean of the cells' sums before their snap (the
+// pixel's area but for the two sums' rounding) and that rounding.
 fn decide_area(rounding: f32) -> Decided {
-    let margin = 0x1p-29f + rounding;
     var sum = C_ZERO;
     for (var s = 0u; s < 16u; s++) {
-        sum = d_add(sum, cells64[s]);
+        sum = d_add(sum, raw64[s]);
     }
     let mean = d_mul(sum, C_SIXTEENTH);
-    // The margin as a binary64 and one more 2^-48, past the rounding of mean -/+ margin.
-    let wide = d_add(d_from_f32(margin), vec2<u32>(0u, 0x3cf00000u));
+    // The rounding as a binary64 and one more 2^-48, past the rounding of the mean and of
+    // mean -/+ margin.
+    let wide = d_add(d_from_f32(rounding), vec2<u32>(0u, 0x3cf00000u));
     let low = area_reading(d_sub(mean, wide));
     let high = area_reading(d_add(mean, wide));
     return Decided((high & 0x200u) != 0u, low == high, core_area_bits(mean));

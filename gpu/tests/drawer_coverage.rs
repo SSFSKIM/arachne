@@ -286,7 +286,7 @@ fn point_blocks_lie_within_one_level_of_the_core_and_coincident_points_draw_as_t
 /// between two of them: coverage at every pixel it crosses and no order point inside. Strips 1e-6,
 /// 1e-9 and 3e-10 of a pixel high across the frame, a quarter of the way into a pixel row: no edge
 /// reaches into the pixels along them, their sides end inside the row, and their areas lie above,
-/// at and below the core's snap (1e-9) to empty.
+/// at and below the core's snap (1e-9) to empty; each listed, or not, as the core lists it.
 fn cell_outlines() -> Vec<(&'static str, Shape, Record)> {
     let mut out = outlines();
     let (s, r) = record(
@@ -411,7 +411,7 @@ fn a_path_s_traced_cells_and_area_are_the_core_s_and_its_flags_mean_what_they_sa
         assert_eq!(drawn.stats.coverage, unsure as u64, "{name}: the flags counted");
         assert_eq!(drawn.stats.undecided, 0, "{name}: an order undecided");
         // The collapsed stroke covers nothing on either side (the existing test's own case).
-        if name != "collapsed" && name != "strip-3e-10" {
+        if name != "collapsed" && !name.starts_with("strip-") {
             assert!(both > 20, "{name}: {both} pixels");
         }
         if name == "between-order-points" {
@@ -420,8 +420,16 @@ fn a_path_s_traced_cells_and_area_are_the_core_s_and_its_flags_mean_what_they_sa
                 "{name}: {no_point} pixels with no order point"
             );
         }
+        // The strips off the snap are decided without a flag: the margin is the sums' rounding,
+        // far below their distance from it. The one on it may be flagged, for what the flag says.
+        if name == "strip-1e-6" || name == "strip-3e-10" {
+            assert_eq!(unsure, 0, "{name}: {unsure} flagged");
+        }
         if name == "strip-1e-6" {
-            assert!(both > 150 && unsure == 0, "{name}: {both} pixels listed, {unsure} flagged");
+            assert!(both > 150, "{name}: {both} pixels listed");
+        }
+        if name == "strip-3e-10" {
+            assert_eq!(both, 0, "{name}: {both} pixels listed below the snap");
         }
     }
 }
