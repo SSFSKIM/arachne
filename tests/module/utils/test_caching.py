@@ -104,3 +104,21 @@ def test_clear_segment_cache_removes_only_recognized_segments(tmp_path):
 
 def test_clear_segment_cache_accepts_missing_directory(tmp_path):
     assert clear_segment_cache(tmp_path / "missing") == 0
+
+
+def test_prune_segment_cache_evicts_uncached_segments_before_reusable_ones(tmp_path):
+    """A segment drawn uncached is never looked up again: when the cache is over
+    its limit, it goes before any segment a later render can reuse, however
+    recently that was accessed.
+    """
+    reusable = tmp_path / "0123abcd.mp4"
+    uncached = tmp_path / "uncached_00001_on.mp4"
+    reusable.touch()
+    uncached.touch()
+    os.utime(reusable, (1, 1))
+    os.utime(uncached, (2, 2))
+
+    prune_segment_cache(tmp_path, 1)
+
+    assert reusable.exists()
+    assert not uncached.exists()
