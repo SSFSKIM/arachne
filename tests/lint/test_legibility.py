@@ -248,3 +248,29 @@ def test_a_point_cloud_over_text_is_unmeasured_as_before(run, session_of):
     ]
     assert clouds
     assert all(leaf.unit is None for leaf in clouds)
+
+
+# -- occlusion reads paint on paint ----------------------------------------------------
+
+
+def test_a_speck_on_a_letter_s_fill_covers_it(run):
+    assert [f.code for f in run("FilledIUnderASpeck").findings] == ["occlusion.glyph"]
+
+
+def test_a_speck_inside_an_outlined_letter_covers_nothing(run):
+    assert run("StrokedIUnderASpeck").findings == ()
+
+
+def test_a_picture_is_mapped_through_its_four_corners(run):
+    assert run("LabelBesideATrapezoid").findings == ()
+    assert [f.code for f in run("LabelInsideATrapezoid").findings] == [
+        "occlusion.glyph"
+    ]
+
+
+def test_a_gradient_that_paints_at_any_stop_is_not_read(run):
+    assert run("WhiteOverAGradientClearAtFirst").findings == ()
+
+
+def test_in_3d_a_projected_picture_is_not_asked_beside_a_fixed_one(run):
+    assert _legibility(run("FixedLabelOverAProjectedPicture")) == []
