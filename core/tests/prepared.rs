@@ -5,6 +5,7 @@
 mod common;
 
 use arachne_core::prepared::{PREPARED_VERSION, PreparedData};
+use arachne_core::project::FrameMap;
 use arachne_core::stream::{DrawError, Stream};
 use arachne_core::xf::*;
 
@@ -163,20 +164,27 @@ fn the_preparation_s_clock_names_its_stages_in_order() {
             "check", "records", "meshes", "registry", "paths", "points", "labels", "entries"
         ]
     );
+    // The stages are a breakdown of the preparation's wall time, which also holds the work
+    // between them.
     let sum: std::time::Duration = p.stages().iter().map(|(_, d)| *d).sum();
-    assert_eq!(p.preparation(), sum);
+    assert!(sum <= p.preparation(), "{sum:?} > {:?}", p.preparation());
 }
 
 fn within(range: [u32; 2], len: usize) -> bool {
     range[0] <= range[1] && range[1] as usize <= len
 }
 
+/// Whether `starts` and `items` are bins over `tiles` tiles of rows `0..rows`, each listing its
+/// rows once, ascending: the order the rasterizer visits them is their row order.
 fn bins_hold(starts: &[u32], items: &[u32], tiles: usize, rows: usize) -> bool {
     starts.len() == tiles + 1
         && starts[0] == 0
         && starts.windows(2).all(|w| w[0] <= w[1])
         && *starts.last().unwrap() as usize == items.len()
         && items.iter().all(|&i| (i as usize) < rows)
+        && starts
+            .windows(2)
+            .all(|w| items[w[0] as usize..w[1] as usize].is_sorted_by(|a, b| a < b))
 }
 
 #[test]
@@ -380,5 +388,160 @@ fn an_entry_names_the_leaf_its_fragments_are_read_as() {
                 assert_eq!(e.per_member, 0, "{name}");
             }
         }
+    }
+}
+
+#[test]
+fn an_instances_entry_s_stride_names_the_members_the_core_reports_as_leaves() {
+    let mut checked = 0;
+    for (name, w, h, stream) in states() {
+        if !name.starts_with("instances-") {
+            continue;
+        }
+        let d = stream.prepared(w, h).unwrap().export();
+        // Per instances entry, the members its triangles' and layers' sub-orders name by the
+        // export's stride.
+        let mut named = std::collections::BTreeMap::<u32, std::collections::BTreeSet<u32>>::new();
+        let subs = d
+            .triangles
+            .iter()
+            .map(|t| (t.order, t.sub))
+            .chain(d.layers.iter().map(|l| (l.order, l.sub)));
+        for (order, sub) in subs {
+            let e = &d.entries[order as usize];
+            if e.per_member == 0 {
+                continue;
+            }
+            let members = &d.entry_objects[e.members[0] as usize..e.members[1] as usize];
+            let member = members.get((sub / e.per_member) as usize);
+            assert!(member.is_some(), "{name}: sub-order {sub} names no member");
+            named.entry(order).or_default().insert(*member.unwrap());
+        }
+        assert!(!named.is_empty(), "{name}: no instances entry drawn");
+        // The leaves the core reports over the frame (`leaf_of`, through its contributors): every
+        // member it reports is one the stride names, and it reports several.
+        let reported: std::collections::BTreeSet<u32> = stream
+            .contributors(0, 0, w, h)
+            .unwrap()
+            .values()
+            .flat_map(|p| p.leaves.iter().map(|l| l.object))
+            .collect();
+        for (order, by_stride) in &named {
+            let e = &d.entries[*order as usize];
+            let members = &d.entry_objects[e.members[0] as usize..e.members[1] as usize];
+            let seen: Vec<u32> = members
+                .iter()
+                .copied()
+                .filter(|m| reported.contains(m))
+                .collect();
+            assert!(seen.len() >= 2, "{name}: {} members reported", seen.len());
+            for m in seen {
+                assert!(
+                    by_stride.contains(&m),
+                    "{name}: member {m} is reported but the stride names no row of it"
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 2, "{checked} instances entries checked");
+}
+
+/// A flat view whose frame and mapping centres are off the origin, so a map's offset depends on
+/// the size it is taken at.
+fn off_centre_view(width: u32, height: u32) -> View {
+    let mut view = common::flat_view(width, height, [0.1, 0.1, 0.1, 1.0]);
+    view.frame_center = [0.25, 0.125, 0.0];
+    view.mapping_centre = [0.5, -0.25, 0.0];
+    view
+}
+
+#[test]
+fn the_view_s_maps_are_taken_at_the_size_the_frame_is_drawn_at() {
+    let view = off_centre_view(160, 90);
+    let corners = [
+        [-3.0, -2.0, 0.0],
+        [2.5, -1.5, 0.0],
+        [3.0, 2.0, 0.0],
+        [-2.0, 1.5, 0.0],
+    ];
+    let shape = common::meshes::quad(corners);
+    let record = common::meshes::mesh_record(1, &shape, [0.9, 0.6, 0.1, 1.0], Space::Screen);
+    let stream = common::meshes::stream_of(view.clone(), &[(shape, record)], &[1]);
+    let mut maps = Vec::new();
+    for (w, h) in [(160, 90), (320, 180), (96, 54)] {
+        let d = stream.prepared(w, h).unwrap().export();
+        let of = |kind| {
+            let m = FrameMap::of_kind(&view, kind, w, h);
+            [m.xx, m.yy, m.x0, m.y0]
+        };
+        assert_eq!(d.view.map_paths, of(RecordKind::Path), "{w} x {h}");
+        assert_eq!(d.view.map_points, of(RecordKind::Points), "{w} x {h}");
+        // The paths' map puts the quad's corners where the lowering put its triangles' corners.
+        let [xx, yy, x0, y0] = d.view.map_paths;
+        let at: Vec<[f64; 2]> = corners
+            .iter()
+            .map(|p| [(xx * p[0] + x0) * 256.0, (yy * p[1] + y0) * 256.0])
+            .collect();
+        assert_eq!(d.triangles.len(), 2, "{w} x {h}");
+        for t in &d.triangles {
+            for c in t.corners {
+                assert!(
+                    at.iter().any(|a| (a[0] - c[0] as f64).abs() <= 0.501
+                        && (a[1] - c[1] as f64).abs() <= 0.501),
+                    "{w} x {h}: corner {c:?} is at none of {at:?}"
+                );
+            }
+        }
+        maps.push(d.view.map_paths);
+    }
+    assert!(maps[0] != maps[1] && maps[1] != maps[2], "{maps:?}");
+}
+
+#[test]
+fn a_triangle_cut_by_the_guard_band_is_several_rows_in_the_order_the_core_draws_them() {
+    // A triangle reaching about 225,000 pixels to the right: the guard band (65,536 pixels) cuts
+    // it into a quadrilateral, fanned into two triangles of one order and sub-order.
+    let shape = Shape::new(ShapeData::Mesh {
+        positions: vec![[-6.0, -3.5, 0.0], [-6.0, 3.5, 0.0], [20000.0, 0.0, 0.0]],
+        triangles: vec![[0, 1, 2]],
+        normals: None,
+    });
+    let stream = common::meshes::stream_of(
+        common::flat_view(160, 90, [0.1, 0.1, 0.1, 1.0]),
+        &[(
+            shape.clone(),
+            common::meshes::mesh_record(1, &shape, [0.9, 0.6, 0.1, 0.5], Space::Screen),
+        )],
+        &[1],
+    );
+    let d = stream.prepared(160, 90).unwrap().export();
+    assert!(d.triangles.len() >= 2, "{} rows", d.triangles.len());
+    let first = &d.triangles[0];
+    for t in &d.triangles {
+        assert_eq!(
+            (t.order, t.sub, t.surface),
+            (first.order, first.sub, first.surface)
+        );
+    }
+    // Two rows sharing that key are told apart by their index alone.
+    assert!(d.triangles[0].corners != d.triangles[1].corners);
+    // Every tile visits the pieces it holds in row order, which is the order the core's
+    // rasterizer visits them, and the pieces reach the frame's tiles.
+    let tiles = (160u32.div_ceil(64) * 90u32.div_ceil(64)) as usize;
+    let bins = &d.triangle_bins;
+    assert!(bins_hold(
+        &bins.starts,
+        &bins.items,
+        tiles,
+        d.triangles.len()
+    ));
+    assert!(bins.starts.windows(2).any(|w| w[1] - w[0] >= 2));
+    // And the frame drawn through them is the one the core drew before.
+    for threads in [1, 4] {
+        assert!(
+            stream.prepared(160, 90).unwrap().rasterize(threads)
+                == stream.render_under_overlay_unprepared(160, 90, threads)
+        );
     }
 }

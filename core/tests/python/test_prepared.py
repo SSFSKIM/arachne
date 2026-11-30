@@ -105,7 +105,9 @@ def test_the_prepared_frame_is_the_frame_drawn_under_the_overlay():
             assert clock["prepare"] >= 0, name
             assert clock["rasterize"] >= 0, name
             assert [stage for stage, _ in clock["stages"]] == STAGES, name
-            assert sum(s for _, s in clock["stages"]) <= clock["prepare"] + 1e-6, name
+            # The stages are a breakdown of the preparation's wall time, which also holds the
+            # work between them (a nanosecond's slack for the seconds' rounding).
+            assert sum(s for _, s in clock["stages"]) <= clock["prepare"] + 1e-9, name
 
 
 def test_two_preparations_of_one_state_are_equal_and_leave_it_drawing_the_same():
@@ -180,3 +182,11 @@ def test_a_frame_drawing_refuses_is_refused_by_its_preparation_with_the_same_err
     assert str(prepared.value) == str(drawn.value)
     with pytest.raises(ac.Unsupported):
         stream.draw_clocked(4, 4)
+    # No thread is refused before the frame is prepared, as drawing refuses it, and so is a size
+    # out of range before no thread.
+    for width, threads in ((4, 0), (0, 0)):
+        with pytest.raises(ac.XfError) as drawn:
+            stream.draw(width, 4, threads=threads, overlay=False)
+        with pytest.raises(ac.XfError) as clocked:
+            stream.draw_clocked(width, 4, threads=threads)
+        assert str(clocked.value) == str(drawn.value)
