@@ -27,7 +27,7 @@ import contextlib
 import functools
 import sys
 import weakref
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any
@@ -46,6 +46,7 @@ from .xf import (
 if TYPE_CHECKING:
     from arachne.camera.camera import Camera
     from arachne.mobject.mobject import Mobject
+    from arachne.timeline.origins import Origin
 
 
 #: The tallies :func:`batching` holds open, innermost last.
@@ -318,10 +319,15 @@ class FrameStream:
     """Turns frames into XF deltas for one drawer, keeping what it sent.
 
     Make one per drawing process (after any fork) and feed it the frames in
-    the order they are drawn.
+    the order they are drawn. ``origins`` gives each object drawn its origin,
+    which names its slot: a record's own
+    (:meth:`~arachne.timeline.record.Record.origin`), which another
+    execution in the process leaves as it was; the process's origin table
+    when none is given.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, origins: Callable[[Any], Origin] | None = None) -> None:
+        self.origins = origins
         self._slots: dict[int, tuple[Any, int]] = {}
         self._cache: dict[int, _Cached] = {}
         self._held: dict[int, Record] = {}
@@ -377,12 +383,19 @@ class FrameStream:
             return found[1]
         slot = len(self._slots)
         self._slots[id(mob)] = (mob, slot)
-        from arachne.timeline.origins import origin_of
+        self._name(slot, mob, objects)
+        return slot
 
-        origin = origin_of(mob)
+    def _name(self, slot: int, mob: Any, objects: list[tuple[int, str, str]]) -> None:
+        """Name the new ``slot`` by ``mob``'s origin: its stable id and line."""
+        if self.origins is not None:
+            origin = self.origins(mob)
+        else:
+            from arachne.timeline.origins import origin_of
+
+            origin = origin_of(mob)
         line = origin.source_line
         objects.append((slot, origin.id, "" if line is None else str(line)))
-        return slot
 
     # Sources (XF 1.5): what each record was drawn from, which nothing drawn
     # reads.
