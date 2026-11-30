@@ -992,6 +992,14 @@ _APART = 2.0
 #: allows the same arithmetic over another array to move it by: a million
 #: times what the few operations it takes can.
 _SLACK = 1e-6
+#: The projection scales (factor times zoom) :func:`joinless` clears: CE
+#: rounds the scale before it scales a point, so a scale near the least
+#: floats moves by a whole part of itself with its depth's last bit, and one
+#: near the largest overflows what it scales.
+_SCALES = (2.0**-500, 2.0**500)
+#: What a value of the least magnitudes may move by however it is rounded:
+#: a few of the least normal floats.
+_TINY = 2.0**-1000
 
 
 def joinless(ends: np.ndarray, view: Mapping[str, Any]) -> np.ndarray:
@@ -1033,17 +1041,25 @@ def joinless(ends: np.ndarray, view: Mapping[str, Any]) -> np.ndarray:
             focal = float(camera.get_focal_distance())
             rotated = offset @ np.asarray(camera.get_rotation_matrix()).T
             depth = focal - rotated[:, 2]
-            steady = (depth > 1e-3 * (abs(focal) + size)) & (focal > 0)
             # The projection's factor is at most focal / depth, exponential
-            # or not.
-            reach = size * np.abs(focal / depth) * abs(float(camera.get_zoom()))
+            # or not; its scale is not cleared outside a normal range.
+            scale = np.abs(focal / depth) * abs(float(camera.get_zoom()))
+            steady = (
+                (depth > 1e-3 * (abs(focal) + size))
+                & (focal > 0)
+                & (scale >= _SCALES[0])
+                & (scale <= _SCALES[1])
+            )
+            reach = size * scale
         else:
             placed = points
             steady = np.ones(len(points), dtype=bool)
             reach = np.abs(points[:, :2]).sum(axis=1)
         x = (xx * placed[:, 0] + x0) * 256.0
         y = (yy * placed[:, 1] + y0) * 256.0
-        slack = _SLACK * (256.0 * max(abs(xx), abs(yy)) * reach + np.abs(x) + np.abs(y))
+        slack = _SLACK * (
+            256.0 * max(abs(xx), abs(yy)) * (reach + _TINY) + np.abs(x) + np.abs(y)
+        )
         x, y, slack = x.reshape(n, 2), y.reshape(n, 2), slack.reshape(n, 2)
         margin = _APART + slack.sum(axis=1)
         apart = (np.abs(x[:, 0] - x[:, 1]) > margin) | (
