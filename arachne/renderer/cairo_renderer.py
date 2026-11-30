@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from arachne.utils.hashing import get_hash_from_play_call
 
-from .. import config, logger
+from .. import config, logger, numeric_policy
 from .._config.video_encoder import video_encoder_fingerprint, with_thread_share
 from ..camera.camera import Camera
 from ..mobject.mobject import Mobject, _AnimationBuilder
@@ -122,6 +122,12 @@ class CairoRenderer:
         or sectioned output, a GIF, no video, one play to draw, a camera
         whose drawing runs code no record holds, or a thread alive beside
         the render's. ``None`` when it asked for none, or they drew it.
+
+    numeric : dict
+        The arithmetic the render runs, as NumPy and OpenBLAS report it
+        (:func:`.numeric_policy.at_render`): with a ``render.numeric_policy``
+        finding when NumPy loaded before Arachne could set its policy, and
+        what is in force differs from it. Forked workers run the same.
     """
 
     capabilities = RendererCapabilities(live_preview=False)
@@ -178,6 +184,7 @@ class CairoRenderer:
     ) -> None:
         self.file_writer: Any = self._file_writer_class(file_writer_settings)
         self._scene = weakref.ref(scene)
+        self.numeric = numeric_policy.at_render()
         self._deferred = None
         if config.render_workers > 1:
             reason = self._no_workers(self.file_writer.output_spec)
