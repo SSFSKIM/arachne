@@ -10,7 +10,7 @@ source "$(dirname "$0")/toolchain.sh"
 export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_INCREMENTAL=0
 export ARACHNE_GPU_TEST_MODE=software
 echo "--- the GPU crate (gpu/)"
-cargo test --release -- --nocapture
+cargo test --release --no-fail-fast -- --nocapture
 echo "--- the GPU crate's lock, as this build left it"
 git --no-pager diff --stat -- Cargo.lock
 git --no-pager diff -- Cargo.lock
