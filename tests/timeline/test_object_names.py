@@ -6,10 +6,13 @@ ran since.
 
 from __future__ import annotations
 
+import gc
+import weakref
 from pathlib import Path
 
 import pytest
 
+from ..frame_ir import camera_scenes
 from . import reuse_scenes
 from .test_restore import RESTORE_SCENES, _state_plays, _unsampled
 
@@ -96,3 +99,58 @@ def test_a_restored_frame_names_its_objects_by_its_own_execution_s_origins(
     first = session_of("DetachedTracker", RESTORE_SCENES, **SETTINGS)
     session_of("StillWait", SCENES, **SETTINGS)
     assert restored_names(first) == alone
+
+
+def test_a_changed_camera_s_replay_names_its_objects_by_its_own_execution_s_origins(
+    session_of, monkeypatch
+):
+    """A frame replayed through a camera the scene's code changed (described
+    from what the camera produced, :mod:`arachne.frame_ir.live`) names the
+    objects its record holds as it does with no other execution after its
+    own.
+    """
+    pytest.importorskip("arachne_core")
+    from arachne.frame_ir.painter import IrCairoPainter
+
+    sent = []
+    draw = IrCairoPainter.draw
+
+    def drawn(painter, delta):
+        sent.append(delta)
+        return draw(painter, delta)
+
+    monkeypatch.setattr(IrCairoPainter, "draw", drawn)
+    scenes = Path(camera_scenes.__file__)
+
+    def first_names(session) -> list[str]:
+        sent.clear()
+        session.frame(0)
+        return sorted({name for delta in sent for _, name, _ in delta.objects})
+
+    alone = first_names(session_of("PatchedSolids", scenes, **SETTINGS))
+    assert alone
+    first = session_of("PatchedSolids", scenes, **SETTINGS)
+    session_of("StillWait", SCENES, **SETTINGS)
+    assert first_names(first) == alone
+
+
+def test_a_closed_stream_lets_go_of_the_origins_it_named_by():
+    """A stream closed holds nothing of the record whose origins named its
+    objects (a painter is often kept past its drawing).
+    """
+    from arachne.frame_ir.extract import FrameStream
+    from arachne.timeline.origins import origin_of
+
+    class Named:
+        def origin(self, mob):
+            return origin_of(mob)
+
+    named = Named()
+    held = weakref.ref(named)
+    stream = FrameStream(origins=named.origin)
+    del named
+    gc.collect()
+    assert held() is not None
+    stream.close()
+    gc.collect()
+    assert held() is None
