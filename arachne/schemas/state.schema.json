@@ -95,7 +95,7 @@
     }
   },
   "$defs": {
-    "schema_version": {"const": "1.1"},
+    "schema_version": {"const": "1.2"},
     "time": {"description": "Seconds of scene time.", "type": "number"},
     "exact": {
       "description": "An exact instant or rate, the rational \"n/d\".",

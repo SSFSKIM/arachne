@@ -110,7 +110,7 @@ def test_every_form_is_at_the_one_version():
     """The forms move together: a field added to one is a minor version of
     every one.
     """
-    assert api_json.SCHEMA_VERSION == "1.1"
+    assert api_json.SCHEMA_VERSION == "1.2"
     for form in api_json.FORMS:
         assert api_json.schema(form)["$defs"]["schema_version"] == {
             "const": api_json.SCHEMA_VERSION

@@ -11,6 +11,7 @@ from arachne.utils.testing.declared_probe import (
     BakedNumber,
     DeclaredProbe,
     ProbeGrid,
+    ProbeRamp,
     bake_rows,
 )
 
@@ -143,6 +144,22 @@ class TwoPointField(Scene):
         plain = Square().shift(RIGHT * 3)
         self.add(grid, linear, flow, plain)
         self.wait(3)
+
+
+class RampField(Scene):
+    """A field declared by its formula, ``1 + 2 x + 15 t`` in K over all of
+    space, read exactly, beside the two-cell grid read nearest. The scene
+    lasts 1 s.
+    """
+
+    def construct(self):
+        field = bake_rows(TWO_CELLS, channel="temperature", unit="K")
+        grid = ProbeGrid(
+            field, channel="temperature", unit="K", origin=(-1, 0, 0), spacing=2
+        )
+        ramp = ProbeRamp(channel="temperature", unit="K", level=1, slope=2, rate=15)
+        self.add(grid, ramp)
+        self.wait(1)
 
 
 class Malformed(Scene):

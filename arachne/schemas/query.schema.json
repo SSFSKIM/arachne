@@ -115,7 +115,7 @@
     }
   },
   "$defs": {
-    "schema_version": {"const": "1.1"},
+    "schema_version": {"const": "1.2"},
     "time": {"description": "Seconds of scene time.", "type": "number"},
     "exact": {
       "description": "An exact instant or rate, the rational \"n/d\".",
@@ -155,7 +155,7 @@
       }
     },
     "point_read": {
-      "description": "A probe and its answer: value (with its unit, the interpolation the object declares, the grid cells read and the instant it is of), outside (the object's domain, or a time before or after the scene or outside the span a stored simulation covers), or unknown (no such object, no such channel, or no value at a point).",
+      "description": "A probe and its answer: value (with its unit, the interpolation the object declares, the grid cells read and the instant the request names; exact, a value evaluated from the object's declaration and not read from samples, reads no cells and says how the value was computed, not at which instant), outside (the object's domain, or a time before or after the scene or outside the span a stored simulation covers), or unknown (no such object, no such channel, or no value at a point).",
       "type": "object",
       "additionalProperties": false,
       "required": ["id", "channel", "position", "space", "result"],
@@ -182,7 +182,7 @@
           ]
         },
         "unit": {"type": "string", "minLength": 1},
-        "interpolation": {"enum": ["nearest", "linear"]},
+        "interpolation": {"enum": ["nearest", "linear", "exact"]},
         "cells": {
           "type": "array",
           "items": {"type": "array", "items": {"type": "integer"}}
@@ -192,6 +192,8 @@
         "outside": {"enum": ["domain", "time"]},
         "unknown": {"enum": ["id", "channel", "not_point_readable"]}
       },
+      "if": {"required": ["interpolation"], "properties": {"interpolation": {"const": "exact"}}},
+      "then": {"properties": {"cells": {"maxItems": 0}}},
       "oneOf": [
         {
           "properties": {"result": {"const": "value"}},

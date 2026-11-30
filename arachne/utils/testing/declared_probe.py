@@ -10,6 +10,8 @@ the engine's, so the hook of :mod:`arachne.quantities` serves them:
   channel at the instant's tick;
 - :class:`ProbeGrid`, a square standing for a grid of cells whose values a
   bake holds by tick: a point source, read nearest or linear;
+- :class:`ProbeRamp`, a square standing for a field its declaration gives by
+  a formula: a point source, read exactly;
 - :func:`bake_rows`, which puts a bake of given rows into the record of the
   scene running now.
 
@@ -23,6 +25,7 @@ __all__ = [
     "BakedNumber",
     "DeclaredProbe",
     "ProbeGrid",
+    "ProbeRamp",
     "bake_rows",
 ]
 
@@ -39,6 +42,7 @@ from arachne import quantities
 from arachne.mobject.geometry.polygram import Square
 from arachne.quantities import At, PointRead, Quantity
 from arachne.timeline.bake import BakeContent, BakeIdentity, BakeRef, Channel, bakes_of
+from arachne.timeline.clock import TICK_RATE
 from arachne.timeline.recorder import running
 
 #: The prefix of the probes' names.
@@ -196,6 +200,50 @@ def _plain(found: np.ndarray) -> float | tuple[float, ...]:
 
 
 quantities.point_source(ProbeGrid, channels=_grid_channels, value_at=_grid_value)
+
+
+class ProbeRamp(Square):
+    """A square standing for a scalar field over all of space, its channel
+    ``channel`` (in ``unit``) declared by the formula
+    ``level + slope * x + rate * t``, with ``x`` in scene units and ``t`` the
+    last 60 Hz tick at or before the instant, in seconds. Its value is
+    evaluated from the declaration, not read from samples: ``"exact"``, with
+    no cells. It has no grid, so a position in ``"grid"`` space has no value.
+    """
+
+    def __init__(
+        self,
+        *,
+        channel: str,
+        unit: str,
+        level: float = 0.0,
+        slope: float = 0.0,
+        rate: float = 0.0,
+        **kwargs: Any,
+    ):
+        super().__init__(side_length=0.5, **kwargs)
+        self.channel = channel
+        self.unit = unit
+        self.level = float(level)
+        self.slope = float(slope)
+        self.rate = float(rate)
+
+
+def _ramp_value(
+    held: Mapping[str, Any],
+    at: At,
+    channel: str,
+    position: tuple[float, ...],
+    space: str,
+) -> PointRead:
+    if space == "grid":
+        return PointRead("unknown", why="not_point_readable")
+    late = held["rate"] * at.tick / TICK_RATE
+    value = held["level"] + held["slope"] * position[0] + late
+    return PointRead("value", value, interpolation="exact")
+
+
+quantities.point_source(ProbeRamp, channels=_grid_channels, value_at=_ramp_value)
 
 
 def bake_rows(

@@ -65,7 +65,7 @@
   },
   "$defs": {
     "schema_version": {
-      "const": "1.1"
+      "const": "1.2"
     },
     "time": {
       "description": "Seconds of scene time.",
