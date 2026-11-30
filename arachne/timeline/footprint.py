@@ -21,9 +21,10 @@ into displays (a ``MultiCamera``), or for a scene or an instant the record
 cannot draw, every call raises :class:`ReplayUnsupported`, and so does
 making a :class:`SessionFrames` or :class:`ReplayMaps` of such a session. A
 frame on the ``gpu`` route is drawn again as the session draws it, its runs
-by Cairo. The changed set (:func:`changed_between`) answers on every draw
-path of the ``cpu`` route, the same for one scene on each: it is read from
-the record, never from pixels.
+by Cairo. The changed set (:func:`changed_between`) and the moved set
+(:func:`moved_between`, how far each drawable's own box moved) answer on
+every draw path of the ``cpu`` route, the same for one scene on each: they
+are read from the record, never from pixels.
 
 The core reports which leaves it composited at each pixel
 (:meth:`~arachne.frame_ir.core_painter.CorePainter.contributors`), with the
@@ -52,6 +53,7 @@ __all__ = [
     "changed_between",
     "drawables",
     "frame_without",
+    "moved_between",
     "object_map",
     "reported_frame",
 ]
@@ -61,7 +63,7 @@ import contextlib
 import hashlib
 import math
 from collections import OrderedDict
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from fractions import Fraction
 from types import MappingProxyType
@@ -79,7 +81,7 @@ from arachne.camera.projection import (
     record_view,
     render_mapping_centre,
 )
-from arachne.frame_ir.contributors import LiveFrame
+from arachne.frame_ir.contributors import LiveFrame, PixelContributors
 from arachne.frame_ir.extract import FrameStream
 from arachne.frame_ir.painter import camera_path, fell_back
 from arachne.mobject.mobject import Mobject
@@ -111,6 +113,9 @@ class ReplayUnsupported(Exception):
 #: A drawable's box when it paints nothing.
 _NO_BOX: Box = (0, 0, 0, 0)
 
+#: A box in pixels as floats: ``x0, y0, x1, y1``, y down.
+_Span = tuple[float, float, float, float]
+
 
 @dataclass
 class _Seen:
@@ -125,7 +130,11 @@ class _Seen:
     states (itself, then the leaves it paints), and ``evaluated`` the
     content key of those an evaluated instant changed, as evaluated there.
     ``inside`` says of each drawable painted whether the box of what it
-    paints, unclipped, lies inside the frame.
+    paints, unclipped, lies inside the frame. ``ink`` holds that box of
+    each drawable painted, in pixels as floats, kept to the frame, ``None``
+    where it paints nothing; ``content`` the content identity of each media
+    object painted (:func:`_content_identity`); ``size`` the frame's width
+    and height in pixels.
     """
 
     pixels: np.ndarray | None = None
@@ -135,6 +144,9 @@ class _Seen:
     groups: set[str] = field(default_factory=set)
     resolved: dict[str, set[str]] = field(default_factory=dict)
     inside: dict[str, bool] = field(default_factory=dict)
+    ink: dict[str, _Span | None] = field(default_factory=dict)
+    content: dict[str, str] = field(default_factory=dict)
+    size: tuple[int, int] | None = None
     order: list[str] = field(default_factory=list)
     versions: dict[str, tuple[NodeState | None, ...]] = field(default_factory=dict)
     evaluated: dict[str, bytes] = field(default_factory=dict)
@@ -364,6 +376,7 @@ class _Filter:
             if owner is not None:
                 painted.setdefault(id(owner), []).append(leaf)
         seen = self.seen
+        seen.size = (camera.pixel_width, camera.pixel_height)
         for key, owner in drawn.items():
             origin = self.record.origin(owner)
             name = origin.id
@@ -373,6 +386,20 @@ class _Filter:
                 found = pixel_box(camera, view, owner, ink=True)
             box = _pixel_box(found, camera.pixel_width, camera.pixel_height)
             seen.boxes[name] = _union(seen.boxes.get(name), box)
+            # What the drawable paints itself: the leaves it owns here (a
+            # surface's faces), none of what else its family holds, which is
+            # drawn as drawables of their own.
+            own = found if owner is painted[key][0] else None
+            if own is None:
+                for leaf in painted[key]:
+                    own = _span_union(own, member_box(camera, view, leaf, ink=True))
+            seen.ink[name] = _span_union(
+                seen.ink.get(name),
+                _kept_to(own, camera.pixel_width, camera.pixel_height),
+            )
+            identity = _content_identity(owner)
+            if identity is not None:
+                seen.content[name] = identity
             # A point cloud's ink is boxed from its points on the frame only
             # (:func:`~arachne.camera.projection.pixel_box`): never known
             # inside.
@@ -519,6 +546,53 @@ def _pixel_box(
     x1 = max(clamp(math.ceil(found[2]) + 1, width), x0)
     y1 = max(clamp(math.ceil(found[3]) + 1, height), y0)
     return (x0, y0, x1, y1)
+
+
+def _kept_to(found: _Span | None, width: int, height: int) -> _Span | None:
+    """A box of floats kept to the frame, ``None`` for none: a side outside
+    the frame stands on its edge (:func:`_outside` tells a box kept to
+    nothing).
+    """
+    if found is None:
+        return None
+    x0, y0, x1, y1 = (float(value) for value in found)
+    return (
+        min(max(x0, 0.0), width),
+        min(max(y0, 0.0), height),
+        min(max(x1, 0.0), width),
+        min(max(y1, 0.0), height),
+    )
+
+
+def _outside(span: _Span) -> bool:
+    """Whether a box kept to the frame holds none of it: the drawable lies
+    wholly outside the frame.
+    """
+    return not (span[0] < span[2] and span[1] < span[3])
+
+
+def _span_union(a: _Span | None, b: _Span | None) -> _Span | None:
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+
+
+def _content_identity(mob: Mobject) -> str | None:
+    """What decides the picture a media object shows, ``None`` for anything
+    else: the frame digest its asset's manifest lists for the frame on
+    display, the digest of that frame's decoded pixels, which the decoder
+    checks them against (:mod:`arachne.mobject.media.frames`). Two indices
+    listing one file share it.
+    """
+    from arachne.mobject.media.objects import MediaObject
+
+    if not isinstance(mob, MediaObject):
+        return None
+    media = mob._asset.manifest.media
+    assert media is not None
+    return media.frames[mob._frame].digest
 
 
 def _union(a: Box | None, b: Box) -> Box:
@@ -741,8 +815,15 @@ def changed_between(
     holds fixed-orientation mobjects at.
     """
     quality = session._current_draw_quality()
-    a = _watch(session, exact(t0), quality)
-    b = _watch(session, exact(t1), quality)
+    return _changed(
+        _watch(session, exact(t0), quality), _watch(session, exact(t1), quality)
+    )
+
+
+def _changed(a: _Seen, b: _Seen) -> ChangedSet:
+    """The changed set between two instants, from what each painted
+    (:func:`changed_between`).
+    """
     changed = set(a.versions).symmetric_difference(b.versions)
     undecided: set[str] = set()
     for name in set(a.versions) & set(b.versions):
@@ -756,6 +837,55 @@ def changed_between(
     changed |= _reordered(a.order, b.order)
     camera = not a.camera.same(b.camera)
     return ChangedSet(frozenset(changed), frozenset(undecided), camera)
+
+
+def moved_between(
+    session: Session,
+    t0: Fraction | float,
+    t1: Fraction | float,
+    quality: str | None = None,
+) -> Mapping[str, float]:
+    """How far each drawable painted at both ``t0`` and ``t1`` moved between
+    their frames drawn at ``quality``, for a session on any draw path, read
+    from the record and never from pixels: a frame painted from an earlier
+    state paints the earlier place, so no painted box is read.
+
+    A drawable's move is the largest shift of any side of the box of what
+    it paints itself (a leaf's own draw, none of its children's; a surface's
+    faces), in pixels of the frame at ``quality`` (the size the scene was
+    executed at when ``None``), each box kept to the frame: a drawable
+    outside the frame at both instants has not moved. A media object
+    whose content identity differs between the instants (the digest of the
+    frame on display's decoded pixels, as its asset's manifest lists it, not
+    the frame's index) moved by ``math.inf``. A drawable that paints nothing
+    at one of the instants, or is drawn at one only, has no move and is not
+    listed. The camera moving moves every drawable's box.
+    """
+    return _moved(
+        _watch(session, exact(t0), quality), _watch(session, exact(t1), quality)
+    )
+
+
+def _moved(a: _Seen, b: _Seen) -> dict[str, float]:
+    """The moved set between two instants, from what each painted
+    (:func:`moved_between`), at one size.
+    """
+    assert None in (a.size, b.size) or a.size == b.size, (a.size, b.size)
+    moved: dict[str, float] = {}
+    for name in sorted(set(a.ink) & set(b.ink)):
+        before, after = a.ink[name], b.ink[name]
+        if before is None or after is None:
+            continue
+        if a.content.get(name) != b.content.get(name):
+            moved[name] = math.inf
+            continue
+        if _outside(before) and _outside(after):
+            # Outside the frame at both: nothing of it moved in the frame,
+            # wherever the sides kept to its edges went.
+            moved[name] = 0.0
+            continue
+        moved[name] = max(abs(x - y) for x, y in zip(before, after, strict=True))
+    return moved
 
 
 def _reordered(first: Sequence[str], second: Sequence[str]) -> set[str]:
@@ -841,6 +971,39 @@ def _render_grid(
     return fps, tuple(instants), tuple(plays)
 
 
+class _Watches:
+    """What a session's frames at the last few instants asked paint, noted
+    from the record at one quality (:func:`_watch`), kept by instant: the
+    changed set and the moved set of a pair of frames read both frames, and
+    consecutive pairs share one. Nothing is kept past a change of the
+    session's record.
+    """
+
+    #: Instants kept.
+    keep = 4
+
+    def __init__(self, session: Session, quality: str | None) -> None:
+        self.session = session
+        self.quality = quality
+        self._record: Record | None = None
+        self._kept: OrderedDict[Fraction, _Seen] = OrderedDict()
+
+    def seen(self, t: Fraction) -> _Seen:
+        record = self.session.record
+        if record is not self._record:
+            self._kept.clear()
+            self._record = record
+        found = self._kept.get(t)
+        if found is None:
+            found = _watch(self.session, t, self.quality)
+            self._kept[t] = found
+            while len(self._kept) > self.keep:
+                self._kept.popitem(last=False)
+        else:
+            self._kept.move_to_end(t)
+        return found
+
+
 class SessionFrames:
     """A session's frames as a render writes them (``arachne_compare.Frames``):
     each play's frames of the global grid at the frame rate the render draws
@@ -878,7 +1041,16 @@ class ReplayMaps:
     chooses the ids it examines; :meth:`map` examines them on one side, so
     an id chosen for what one side shows is examined on the other too.
     :meth:`changed` is the candidate's changed set between two of its
-    frames, the comparator's ``changed``.
+    frames, the comparator's ``changed``, and :meth:`moved` its moved set
+    (:func:`moved_between`), the comparator's ``moved``.
+
+    A footprint :meth:`map` gives is ``whole`` when the box of what its
+    drawable paints, unclipped, lies inside the frame and meets the box of
+    no other drawable the frame lists (:func:`drawables`): nothing else can
+    hide any of it or be drawn over it, so the pixels its removal changes
+    are its whole picture. Otherwise ``whole`` is ``None``: not known; so
+    it is for every footprint of a frame on the ``gpu`` route, or under a
+    camera that paints a picture behind (:func:`_removal_shows_whole`).
     """
 
     def __init__(
@@ -890,6 +1062,7 @@ class ReplayMaps:
             "reference": SessionFrames(reference, quality),
             "candidate": SessionFrames(candidate, quality),
         }
+        self._watches = _Watches(candidate, quality)
 
     def boxes(self, frame: int) -> tuple[Mapping[str, Box], Mapping[str, Box]]:
         return (
@@ -907,16 +1080,77 @@ class ReplayMaps:
 
     def map(self, side: str, frame: int, ids: Sequence[str] | None) -> ObjectMap:
         session = self.sessions[side]
-        t = self.frames[side].instant(frame)
+        t = exact(self.frames[side].instant(frame))
         if ids is None:
             ids = list(drawables(session, t, self.quality))
-        return object_map(session, t, ids, self.quality)
+        seen = _draw(session, t, self.quality, ids, watch=True)
+        found = _map(session, t, self.quality, seen, ids)
+        if not _removal_shows_whole(session, seen):
+            return found
+        return _alone_whole(found, seen)
 
     def changed(self, i: int, j: int) -> ChangedSet:
         frames = self.frames["candidate"]
-        return changed_between(
-            self.sessions["candidate"], frames.instant(i), frames.instant(j)
+        return _changed(
+            self._watches.seen(exact(frames.instant(i))),
+            self._watches.seen(exact(frames.instant(j))),
         )
+
+    def moved(self, i: int, j: int) -> Mapping[str, float]:
+        frames = self.frames["candidate"]
+        return _moved(
+            self._watches.seen(exact(frames.instant(i))),
+            self._watches.seen(exact(frames.instant(j))),
+        )
+
+
+def _removal_shows_whole(session: Session, seen: _Seen) -> bool:
+    """Whether the pixels a drawable's removal changes in the frame ``seen``
+    noted can be all of its picture: on the ``cpu`` route, under a camera
+    that paints one colour behind everything. A stack on the ``gpu`` route
+    composes layers (masks, blurs, windows) over leaves after the capture
+    filter noted them, and a picture painted behind (a background image or
+    array) can hold a drawable's own colours where it stands; neither is
+    read here, so no footprint is known whole there.
+    """
+    from arachne.compose.session import route_of
+
+    if route_of(session).name != "cpu":
+        return False
+    view = seen.camera
+    inputs = view.inputs if view is not None else None
+    if inputs is None:
+        return False
+    return (
+        inputs.background is None
+        and dict(inputs.values).get("background_image") is None
+    )
+
+
+def _alone_whole(found: ObjectMap, seen: _Seen) -> ObjectMap:
+    """``found`` with each footprint ``whole`` whose drawable's box, as
+    ``seen`` noted it, lies inside the frame and meets no other drawable's
+    box there (:class:`ReplayMaps`).
+    """
+    boxes = {name: box for name, box in seen.boxes.items() if box != _NO_BOX}
+    objects = {}
+    for name, footprint in found.objects.items():
+        box = boxes.get(name)
+        if (
+            box is not None
+            and seen.inside.get(name, False)
+            and not any(
+                _meets(box, other) for key, other in boxes.items() if key != name
+            )
+        ):
+            footprint = replace(footprint, whole=True)
+        objects[name] = footprint
+    return ObjectMap(found.size, objects, complete=found.complete)
+
+
+def _meets(a: Box, b: Box) -> bool:
+    """Whether two half-open boxes share a pixel."""
+    return bool(a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3])
 
 
 #: Why a frame has no report of its own (:class:`ReportUnavailable`).
@@ -980,7 +1214,12 @@ class ReportedFrame:
     leaf. ``map`` is complete: a
     footprint for every drawable the frame's stream orders, a pixel in it
     where a leaf of the drawable is reported shown, and examined and empty
-    where none is (:func:`reported_frame`). ``overlay`` holds the drawables
+    where none is (:func:`reported_frame`). ``core_map`` is the map of
+    ``core_pixels``, from the same draw's report: the core's own leaves
+    before Cairo's overlay is composited over them, reduced as ``map`` is,
+    so a surface under an opaque overlay leaf is shown there, and a
+    drawable of ``overlay`` is examined and empty; it is ``map`` itself
+    where the frame has no overlay leaf. ``overlay`` holds the drawables
     Cairo painted over the core's frame (fixed in the frame, images, fills
     through a background image). ``deltas`` holds every XF delta the draw
     handed the core, in order, their geometry snapped: one, or one per
@@ -1009,6 +1248,7 @@ class ReportedFrame:
     pixels: np.ndarray = field(repr=False)
     core_pixels: np.ndarray = field(repr=False)
     map: ObjectMap = field(repr=False)
+    core_map: ObjectMap = field(repr=False)
     overlay: frozenset[str]
     delta: Delta = field(repr=False)
     deltas: tuple[Delta, ...] = field(repr=False)
@@ -1101,10 +1341,16 @@ def _unreportable(session: Session, quality: str | None) -> ReportUnavailable | 
 
 
 def _reported(
-    session: Session, t: Fraction, quality: str | None, parts: bool
+    session: Session,
+    t: Fraction,
+    quality: str | None,
+    parts: bool,
+    watched: Callable[[Fraction], _Seen] | None = None,
 ) -> tuple[np.ndarray | None, ReportedFrame | ReportUnavailable]:
     """The frame at ``t`` drawn by the core, and its report or why there is
-    none; the pixels are ``None`` where nothing was drawn.
+    none; the pixels are ``None`` where nothing was drawn. ``watched`` gives
+    what the record paints at an instant at ``quality`` (:func:`_watch`), as
+    a caller keeps it.
     """
     from arachne.compose.session import refuse_pictures
     from arachne.lint.raised import RaisedFinding
@@ -1127,14 +1373,19 @@ def _reported(
     pixels, answer = found
     if isinstance(answer, ReportUnavailable):
         return found
-    return pixels, _contained(session, t, quality, answer)
+    return pixels, _contained(session, t, quality, answer, watched)
 
 
 def _contained(
-    session: Session, t: Fraction, quality: str | None, answer: ReportedFrame
+    session: Session,
+    t: Fraction,
+    quality: str | None,
+    answer: ReportedFrame,
+    watched: Callable[[Fraction], _Seen] | None = None,
 ) -> ReportedFrame:
-    """``answer`` with a footprint ``whole`` only where the box of what its
-    drawable paints, unclipped, lies inside the frame, as the record says
+    """``answer`` with a footprint ``whole``, in its map and its core's map,
+    only where the box of what its drawable paints, unclipped, lies inside
+    the frame, as the record says
     (:func:`_watch`). Where the record's draw and the core's split a
     drawable differently (a surface drawn face by face on Cairo, or by a
     camera's own captures), a drawable the record does not note is inside
@@ -1142,7 +1393,10 @@ def _contained(
     under is; one noted nowhere is not whole.
     """
     try:
-        inside = _watch(session, t, quality).inside
+        if watched is None:
+            inside = _watch(session, t, quality).inside
+        else:
+            inside = watched(t).inside
     except ReplayUnsupported:
         inside = {}
     parents = _parents(session, (t,))
@@ -1161,17 +1415,20 @@ def _contained(
             False,
         )
 
-    objects = {}
-    for name, footprint in answer.map.objects.items():
-        owner = footprint.parent if footprint.parent is not None else name
-        if owner not in decided:
-            decided[owner] = noted(owner)
-        if footprint.whole and not decided[owner]:
-            footprint = replace(footprint, whole=False)
-        objects[name] = footprint
-    return replace(
-        answer, map=ObjectMap(answer.map.size, objects, complete=answer.map.complete)
-    )
+    def contained(found: ObjectMap) -> ObjectMap:
+        objects = {}
+        for name, footprint in found.objects.items():
+            owner = footprint.parent if footprint.parent is not None else name
+            if owner not in decided:
+                decided[owner] = noted(owner)
+            if footprint.whole and not decided[owner]:
+                footprint = replace(footprint, whole=False)
+            objects[name] = footprint
+        return ObjectMap(found.size, objects, complete=found.complete)
+
+    found = contained(answer.map)
+    core_map = found if answer.core_map is answer.map else contained(answer.core_map)
+    return replace(answer, map=found, core_map=core_map)
 
 
 def _no_static(play: PlayRecord) -> None:
@@ -1225,7 +1482,7 @@ def _draw_reported(
             sent,
         )
     try:
-        found, overlay, agree = _report_map(painter, drawing.record, parts)
+        found, core_map, overlay, agree = _report_map(painter, drawing.record, parts)
     except LiveFrame as error:
         return pixels, ReportUnavailable("partial_capture", str(error), sent)
     core_pixels = pixels
@@ -1254,6 +1511,7 @@ def _draw_reported(
         pixels=pixels,
         core_pixels=core_pixels,
         map=found,
+        core_map=core_map,
         overlay=overlay,
         delta=delta,
         deltas=sent,
@@ -1320,12 +1578,16 @@ def _slot_ids(painter: CorePainter, record: Record) -> dict[int, str]:
 
 def _report_map(
     painter: CorePainter, record: Record, parts: bool
-) -> tuple[ObjectMap, frozenset[str], bool]:
+) -> tuple[ObjectMap, ObjectMap, frozenset[str], bool]:
     """The complete map of the painter's last frame from its report, read in
-    tiles, the drawables of its overlay, by ``record``'s stable ids, and
+    tiles; the core's own map of that frame, from its report before Cairo's
+    overlay leaves are composited over it (the map itself where the frame
+    has none); the drawables of its overlay, by ``record``'s stable ids; and
     whether the stream's object table names every drawable of the frame as
     the map does.
     """
+    from arachne.frame_ir import contributors
+
     state = painter.state
     view = state.view
     assert view is not None
@@ -1345,82 +1607,131 @@ def _report_map(
         held.setdefault(stable, line or None)
         if parts and state.records[slot].kind == "face_group":
             groups.setdefault(stable, []).append(part)
-    overlay = frozenset(
-        objects[slot][0] for _, slot, _ in painter.core.overlay_entries()
-    )
-    shown: dict[str, list[int]] = {}
-    hidden: set[str] = set()
-    edge: set[str] = set()
-    last_x, last_y = width - 1, height - 1
+    entries = painter.core.overlay_entries()
+    overlay = frozenset(objects[slot][0] for _, slot, _ in entries)
+    composed = _Reduction(width, height, objects, groups, held)
+    core = _Reduction(width, height, objects, groups, held) if entries else None
+    reasons = contributors.round_cap_dots(painter.core) if entries else {}
     for y0 in range(0, height, _TILE):
         for x0 in range(0, width, _TILE):
             box = (x0, y0, min(x0 + _TILE, width), min(y0 + _TILE, height))
-            for (x, y), pixel in painter.contributors(box).items():
-                here: set[str] = set()
-                seen_here: set[str] = set()
-                leaves = pixel.leaves
-                owners = [objects.get(leaf.object, (leaf.id,))[0] for leaf in leaves]
-                mixed = len({o for o in owners if o is not None}) > 1
-                for index, (leaf, owner) in enumerate(zip(leaves, owners, strict=True)):
-                    if owner is None:
-                        continue
-                    held.setdefault(owner, None)
-                    face = f"{owner}/{leaf.part}" if owner in groups else None
-                    here.add(owner)
+            composed.add(painter.contributors(box))
+            if core is not None:
+                # The core's own leaves, as the painter reads them before it
+                # composites the overlay's over them.
+                core.add(
+                    contributors.with_reasons(
+                        contributors.from_core(
+                            painter.core.contributors(*box), state.objects
+                        ),
+                        reasons,
+                    )
+                )
+    found = composed.map(height, width)
+    return (
+        found,
+        found if core is None else core.map(height, width),
+        overlay,
+        agree,
+    )
+
+
+class _Reduction:
+    """A frame's report reduced to footprints tile by tile
+    (:func:`_report_map`): where each drawable, and with ``groups`` each of
+    their faces, is shown, and whether it is hidden by another drawable or
+    lies on the frame's outermost rows or columns.
+    """
+
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        objects: Mapping[int, tuple[str, str]],
+        groups: Mapping[str, list[int]],
+        held: Mapping[str, str | None],
+    ) -> None:
+        self.width, self.height = width, height
+        self.objects = objects
+        self.groups = groups
+        self.held = dict(held)
+        self.shown: dict[str, list[int]] = {}
+        self.hidden: set[str] = set()
+        self.edge: set[str] = set()
+
+    def add(self, found: Mapping[tuple[int, int], PixelContributors]) -> None:
+        objects, groups, held = self.objects, self.groups, self.held
+        shown, hidden, edge = self.shown, self.hidden, self.edge
+        width = self.width
+        last_x, last_y = width - 1, self.height - 1
+        for (x, y), pixel in found.items():
+            here: set[str] = set()
+            seen_here: set[str] = set()
+            leaves = pixel.leaves
+            owners = [objects.get(leaf.object, (leaf.id,))[0] for leaf in leaves]
+            mixed = len({o for o in owners if o is not None}) > 1
+            for index, (leaf, owner) in enumerate(zip(leaves, owners, strict=True)):
+                if owner is None:
+                    continue
+                held.setdefault(owner, None)
+                face = f"{owner}/{leaf.part}" if owner in groups else None
+                here.add(owner)
+                if face is not None:
+                    here.add(face)
+                if leaf.shown:
+                    seen_here.add(owner)
                     if face is not None:
-                        here.add(face)
-                    if leaf.shown:
-                        seen_here.add(owner)
-                        if face is not None:
-                            seen_here.add(face)
-                        continue
-                    if face is not None:
-                        hidden.add(face)
-                    # Hidden by another drawable (one above it, or one beside
-                    # it where the sub-samples order the leaves both ways),
-                    # not by itself alone.
-                    if (pixel.crossing and mixed) or any(
-                        other is not None and other != owner
-                        for other in owners[index + 1 :]
-                    ):
-                        hidden.add(owner)
-                at = y * width + x
-                for shown_name in seen_here:
-                    shown.setdefault(shown_name, []).append(at)
-                hidden |= here - seen_here
-                if x in (0, last_x) or y in (0, last_y):
-                    edge |= here
-    footprints: dict[str, Footprint] = {}
-    entries: list[tuple[str, str | None, str | None]] = []
-    for name, source in held.items():
-        entries.append((name, None, source))
-        entries.extend(
-            (f"{name}/{part}", name, source)
-            for part in sorted(set(groups.get(name, ())))
-        )
-    for name, parent, source in entries:
-        found = shown.get(name)
-        if not found:
+                        seen_here.add(face)
+                    continue
+                if face is not None:
+                    hidden.add(face)
+                # Hidden by another drawable (one above it, or one beside
+                # it where the sub-samples order the leaves both ways),
+                # not by itself alone.
+                if (pixel.crossing and mixed) or any(
+                    other is not None and other != owner
+                    for other in owners[index + 1 :]
+                ):
+                    hidden.add(owner)
+            at = y * width + x
+            for shown_name in seen_here:
+                shown.setdefault(shown_name, []).append(at)
+            hidden |= here - seen_here
+            if x in (0, last_x) or y in (0, last_y):
+                edge |= here
+
+    def map(self, height: int, width: int) -> ObjectMap:
+        footprints: dict[str, Footprint] = {}
+        entries: list[tuple[str, str | None, str | None]] = []
+        for name, source in self.held.items():
+            entries.append((name, None, source))
+            entries.extend(
+                (f"{name}/{part}", name, source)
+                for part in sorted(set(self.groups.get(name, ())))
+            )
+        for name, parent, source in entries:
+            found = self.shown.get(name)
+            if not found:
+                footprints[name] = Footprint(
+                    _NO_BOX,
+                    np.zeros((0, 0), dtype=bool),
+                    parent=parent,
+                    source=source,
+                    whole=False,
+                )
+                continue
+            ys, xs = np.divmod(np.asarray(found, dtype=np.int64), width)
+            box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+            mask = np.zeros((box[3] - box[1], box[2] - box[0]), dtype=bool)
+            mask[ys - box[1], xs - box[0]] = True
             footprints[name] = Footprint(
-                _NO_BOX,
-                np.zeros((0, 0), dtype=bool),
+                box,
+                mask,
                 parent=parent,
                 source=source,
-                whole=False,
+                whole=name not in self.hidden and name not in self.edge,
             )
-            continue
-        ys, xs = np.divmod(np.asarray(found, dtype=np.int64), width)
-        box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
-        mask = np.zeros((box[3] - box[1], box[2] - box[0]), dtype=bool)
-        mask[ys - box[1], xs - box[0]] = True
-        footprints[name] = Footprint(
-            box,
-            mask,
-            parent=parent,
-            source=source,
-            whole=name not in hidden and name not in edge,
-        )
-    return ObjectMap((height, width), footprints, complete=True), overlay, agree
+        return ObjectMap((height, width), footprints, complete=True)
 
 
 def _parents(session: Session, instants: Iterable[Fraction]) -> dict[str, str]:
@@ -1483,9 +1794,10 @@ class ReportedMaps:
     is asked whole; :meth:`map` answers ``None`` for a frame with no report,
     whose reason is kept in ``refused`` by side and frame number. Such a
     frame's pixels are the ones its draw made, where it made any.
-    :meth:`changed` is the candidate's changed set between two frames.
-    ``plays`` and ``fps`` are the candidate's. With ``parts``, faces are
-    entries of the maps (:func:`reported_frame`).
+    :meth:`changed` is the candidate's changed set between two frames, and
+    :meth:`moved` its moved set (:func:`moved_between`); neither draws a
+    frame. ``plays`` and ``fps`` are the candidate's. With ``parts``, faces
+    are entries of the maps (:func:`reported_frame`).
     """
 
     #: Frames kept per session.
@@ -1527,6 +1839,14 @@ class ReportedMaps:
         }
         self.plays: Sequence[tuple[int, int]] = self.frames["candidate"].plays
         self.fps: Fraction = self.frames["candidate"].fps
+        # What the record paints at each side's last few instants: a
+        # reported frame reads it, and so do the changed and moved sets.
+        watches = _Watches(reference, quality)
+        if candidate is not reference:
+            watches_candidate = _Watches(candidate, quality)
+        else:
+            watches_candidate = watches
+        self._watches = {"reference": watches, "candidate": watches_candidate}
 
     def _entry(
         self, side: str, frame: int
@@ -1536,9 +1856,10 @@ class ReportedMaps:
         if found is None:
             found = _reported(
                 self.sessions[side],
-                self.frames[side].instant(frame),
+                exact(self.frames[side].instant(frame)),
                 self.quality,
                 self.parts,
+                self._watches[side].seen,
             )
             kept[frame] = found
             while len(kept) > self.keep:
@@ -1581,8 +1902,9 @@ class ReportedMaps:
         """
         session = self.sessions["candidate"]
         frames = self.frames["candidate"]
-        a, b = frames.instant(i), frames.instant(j)
-        found = changed_between(session, a, b)
+        a, b = exact(frames.instant(i)), exact(frames.instant(j))
+        watches = self._watches["candidate"]
+        found = _changed(watches.seen(a), watches.seen(b))
         held: set[str] = set()
         for frame in (i, j):
             held.update(self._held["candidate"].get(frame, ()))
@@ -1599,3 +1921,20 @@ class ReportedMaps:
             return frozenset(out)
 
         return ChangedSet(held_for(found.ids), held_for(found.undecided), found.camera)
+
+    def moved(self, i: int, j: int) -> Mapping[str, float]:
+        """The candidate's moved set between frames ``i`` and ``j``, at the
+        size its frames are drawn at (:func:`moved_between`), by the ids the
+        record gives its drawables. It draws nothing. Where the maps name a
+        surface's faces and the record the surface, or the reverse, the move
+        stays under the record's id: a surface's box and its faces' boxes
+        move apart (a turning globe's box stands while its faces move), so
+        no move is given to another id, and the comparator counts a moved
+        drawable it finds no footprint for as untested.
+        """
+        frames = self.frames["candidate"]
+        watches = self._watches["candidate"]
+        return _moved(
+            watches.seen(exact(frames.instant(i))),
+            watches.seen(exact(frames.instant(j))),
+        )

@@ -36,6 +36,7 @@ CORE = {**FRAME, "draw_path": "core"}
 
 RED = (255, 0, 0)
 BLUE = (0, 0, 255)
+YELLOW = (255, 255, 0)
 
 
 def _id(session, t, type_name: str) -> str:
@@ -207,6 +208,32 @@ def test_the_core_s_frame_alone_differs_only_under_the_overlay(session_of):
     plain = footprint.reported_frame(session_of("Crossed", SCENES, **CORE), t)
     assert not plain.overlay
     np.testing.assert_array_equal(plain.core_pixels, plain.pixels)
+
+
+def test_the_core_s_own_map_shows_what_the_overlay_covers(session_of):
+    """Under an opaque label fixed in the frame, the map gives the pixels to
+    the label; the core's own map, of the core's frame alone from the same
+    draw, gives them to the surface, whose colour the core's frame holds
+    there. A frame with no overlay has one map.
+    """
+    session = session_of("Labelled", SCENES, **CORE)
+    t = Fraction(0)
+    surface, opaque = _id(session, t, "Surface"), _id(session, t, "Square")
+    found = footprint.reported_frame(session, t)
+    shape = found.pixels.shape[:2]
+    # Under the label, and beside it on the same face of the surface.
+    under, beside = (118, 189), (118, 203)
+    assert not _canvas(found.map.objects[surface], shape)[under]
+    on_core = _canvas(found.core_map.objects[surface], shape)
+    assert on_core[under]
+    assert on_core[beside]
+    label = found.core_map.objects.get(opaque)
+    assert label is None or label.empty
+    assert _near(found.pixels, YELLOW)[under]
+    assert not _near(found.core_pixels, YELLOW)[under]
+    assert _near(found.core_pixels, found.core_pixels[beside][:3])[under]
+    plain = footprint.reported_frame(session_of("Crossed", SCENES, **CORE), t)
+    assert plain.core_map is plain.map
 
 
 def test_a_whole_capture_of_a_camera_drawn_from_its_captures_is_reported(
