@@ -24,9 +24,9 @@ import pytest
 from arachne.lint import lint
 from arachne.lint.codes import CODES
 
-from . import image_scenes
+from . import legibility_scenes
 
-SCENES = Path(image_scenes.__file__)
+SCENES = Path(legibility_scenes.__file__)
 
 
 @pytest.fixture
@@ -113,7 +113,7 @@ def test_a_faded_picture_is_laid_over_the_background(run):
 
 def test_a_framed_picture_is_read_too(run):
     [found] = _legibility(run("WhiteOnAFramedPicture"))
-    assert found.objects[1].kind == "Framed"
+    assert found.objects[1].kind == "Group"
 
 
 def test_a_bare_exemption_naming_the_text_silences_it(run):
@@ -186,3 +186,65 @@ def test_hold_a_label_passing_over_is_not(run):
 def test_hold_a_bare_image_is_no_shape_that_leaves_or_strands_a_label(run):
     assert run("HoldBareImageSlidesHalfOff").findings == ()
     assert run("HoldLabelBesideABareImageThatLeaves").findings == ()
+
+
+# -- what lies behind a glyph, read in paint order ----------------------------------
+
+
+def test_a_clear_picture_shows_the_picture_under_it(run):
+    [found] = _legibility(run("WhiteUnderAClearPicture"))
+    # The clear picture is 1/255 opaque black: all but white behind.
+    assert found.detail["contrast"] == pytest.approx(1.0, abs=0.02)
+    assert run("BlackUnderAClearPicture").findings == ()
+
+
+def test_a_translucent_picture_is_laid_over_the_fill_under_it(run):
+    assert run("BlackOnATranslucentPictureOverWhite").findings == ()
+
+
+def test_a_picture_is_read_only_where_its_corners_hold_a_glyph(run):
+    [found] = _legibility(run("WhiteBesideATurnedPicture"))
+    assert found.detail["contrast"] == pytest.approx(1.0, abs=0.01)
+
+
+def test_a_halo_is_read_in_its_own_colour(run):
+    assert run("Haloed").findings == ()
+    assert _codes(run("WhiteHaloOnWhite")) == ["image.legibility"]
+
+
+def test_a_gradient_between_is_not_read(run):
+    assert run("WhiteOverAGradientOnWhite").findings == ()
+
+
+def test_hold_reads_each_frame_s_own_pixels(run):
+    [held] = _legibility(run("HoldWhiteOnWhiteRecolouredBlack"), held=True)
+    assert held.t_end - held.t_start >= 1
+    assert _legibility(run("HoldWhiteOnBlackRecolouredWhite"), held=True) == []
+
+
+# -- a bare image covers only where it paints over a glyph's ink ---------------------
+
+
+def test_a_speck_in_a_letter_s_counter_covers_nothing(run):
+    assert run("SpeckInTheCounterOfAnO").findings == ()
+
+
+def test_a_turned_bare_image_covers_text_inside_its_corners(run):
+    assert "occlusion.glyph" in _codes(run("TurnedBareImageOverText"))
+
+
+def test_a_point_cloud_over_text_is_unmeasured_as_before(run, session_of):
+    assert run("PointCloudOverText").findings == ()
+    session = session_of("PointCloudOverText", SCENES, frame_rate=15)
+    seen = []
+
+    def keep(context):
+        seen.extend(context.parts)
+        return ()
+
+    lint(session, rules=(keep,), at=[session.record.duration])
+    clouds = [
+        leaf for part in seen[0].parts for leaf in part.leaves if leaf.draw == "points"
+    ]
+    assert clouds
+    assert all(leaf.unit is None for leaf in clouds)
