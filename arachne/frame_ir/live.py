@@ -432,11 +432,7 @@ class _LiveStream(FrameStream):
             return found[1]
         slot = self._next_slot = getattr(self, "_next_slot", -1) + 1
         self._slots[id(mob)] = (mob, slot)
-        from arachne.timeline.origins import origin_of
-
-        origin = origin_of(mob)
-        line = origin.source_line
-        objects.append((slot, origin.id, "" if line is None else str(line)))
+        self._name(slot, mob, objects)
         return slot
 
 
