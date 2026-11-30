@@ -8,6 +8,7 @@ one whose device draws nothing (the drawing on a device is
 
 from __future__ import annotations
 
+import json
 import os
 import pickle
 from fractions import Fraction
@@ -58,7 +59,16 @@ from .compose_scenes import (
     TornDownAfterOnePlay,
     ZoomedPictureReadThenBlur,
 )
-from .conftest import PIN, SCENES, SMALL, clear, config_of, render, snapshot
+from .conftest import (
+    PIN,
+    SCENES,
+    SMALL,
+    clear,
+    config_of,
+    render,
+    run_child,
+    snapshot,
+)
 
 
 def test_with_no_gpu_a_late_blur_is_refused_after_a_real_cpu_hit_with_nothing_touched(
@@ -560,26 +570,61 @@ def test_a_moved_pin_is_pickled_and_made_again_whole():
     assert "Another Card" in str(moved)
 
 
-@pytest.mark.parametrize("render_workers", [1, 2], ids=["here", "by workers"])
 def test_a_device_opened_elsewhere_than_the_pin_fails_the_render_before_a_frame(
-    tmp_path, monkeypatch, unused_device, render_workers
+    tmp_path, monkeypatch, unused_device
 ):
     """The device opened to draw is not the pinned one: the render fails
     with both pins, before a frame is drawn (the compositor has no
-    ``draw``) or a movie written; from a worker, as itself.
+    ``draw``) or a movie written.
     """
     monkeypatch.setattr(device, "door", _Moved())
     monkeypatch.setenv(BLUR_LATER, "1")
-    with config_of(tmp_path, disable_caching=True, render_workers=render_workers):
+    with config_of(tmp_path, disable_caching=True):
         made = BlurredLater()
         with pytest.raises(device.PinMoved) as moved:
             made.render()
     assert (moved.value.pinned, moved.value.opened) == (PIN, ELSEWHERE)
-    writer = made.renderer.file_writer
-    assert not Path(writer.movie_file_path).exists()
-    if render_workers > 1:
-        assert made.renderer.worker_fallback is None
-        assert type(moved.value.__cause__).__name__ == "WorkerFailed"
+    assert not Path(made.renderer.file_writer.movie_file_path).exists()
+
+
+def test_a_worker_whose_device_opens_elsewhere_fails_the_render_as_itself(tmp_path):
+    """The same from the render's workers, in a fresh interpreter (whose
+    one thread is the render's, so that they are forked): the worker's
+    failure crosses to the render's process as itself, both pins whole.
+    """
+    code = f"""
+import json
+from pathlib import Path
+
+from arachne import tempconfig
+from arachne.compose import device
+from tests.compose.compose_scenes import BlurredLater
+from tests.compose.conftest import SMALL
+from tests.compose.test_render_routing import _Moved
+
+device.door = _Moved()
+media = {str(tmp_path / "media")!r}
+with tempconfig({{**SMALL, "media_dir": media, "disable_caching": True,
+                  "render_workers": 2}}):
+    made = BlurredLater()
+    try:
+        made.render()
+    except device.PinMoved as moved:
+        found = {{"pinned": moved.pinned, "opened": moved.opened,
+                  "cause": type(moved.__cause__).__name__}}
+    found["fallback"] = made.renderer.worker_fallback
+    found["movie"] = Path(made.renderer.file_writer.movie_file_path).exists()
+print(json.dumps(found))
+"""
+    # The render logs to standard output too: its answer is the last line.
+    found = json.loads(run_child(code, env={BLUR_LATER: "1"}).splitlines()[-1])
+    assert found == {
+        "pinned": PIN,
+        "opened": ELSEWHERE,
+        "cause": "WorkerFailed",
+        "fallback": None,
+        "movie": False,
+    }
 
 
 def test_a_camera_chosen_before_any_play_leaves_the_render_waiting(tmp_path, no_gpu):
