@@ -760,10 +760,10 @@ def test_a_turning_camera_projects_no_leaf_that_stands_in_no_run_for_its_joins(
 
 
 def test_the_gating_tally_counts_batchings_view_only_frames_and_projections():
-    """Under a turning camera an arrow field reads the gate open and asks
-    every leaf for its joins every frame, projecting its stroked shafts (its
-    tips are filled alone); leaves that repeat nowhere read it closed and ask
-    none.
+    """Under a turning camera an arrow field reads the gate open and decides
+    every leaf's joins every frame, all together: its shafts are of one
+    cubic, their ends apart, and its tips are filled alone. Leaves that
+    repeat nowhere read it closed and decide none.
     """
     with tempconfig(SMALL):
         counts = {}
@@ -788,8 +788,9 @@ def test_the_gating_tally_counts_batchings_view_only_frames_and_projections():
         "open_frames": 4,
         "open_leaves": 4 * leaves,
         "open_leaves_most": leaves,
-        "path_joins_calls": 4 * leaves,
-        "projections": 4 * shafts,
+        "path_joins_calls": 0,
+        "projections": 0,
+        "decided_together": 4 * leaves,
     }
     assert counts["lone"] == {
         "open": 0,
@@ -802,6 +803,7 @@ def test_the_gating_tally_counts_batchings_view_only_frames_and_projections():
         "open_leaves_most": 0,
         "path_joins_calls": 0,
         "projections": 0,
+        "decided_together": 0,
     }
 
 
@@ -853,21 +855,52 @@ def test_a_view_only_frame_that_moves_a_join_counts_its_leaves_once_and_its_rebu
 @pytest.mark.parametrize("stroked", [False, True], ids=["fill only", "stroked"])
 def test_a_call_that_decides_no_joins_is_counted_apart_from_a_projection(stroked):
     """Two squares of one shape read the gate open over two frames: each
-    frame asks both for their joins. Filled alone, a square has no joins to
-    decide, and none is projected; stroked, each ask projects it.
+    frame decides both squares' joins. Filled alone, a square has no joins
+    to decide, and its fields say so: none is asked alone. Stroked, a square
+    of several cubics is asked alone, and each ask projects it.
     """
     width = 4 if stroked else 0
     squares = [Square(fill_opacity=1, stroke_width=width) for _ in range(2)]
     counts = _turned(squares, 2)
     assert counts["open_frames"] == 2
-    assert counts["path_joins_calls"] == 4
+    assert counts["path_joins_calls"] == (4 if stroked else 0)
     assert counts["projections"] == (4 if stroked else 0)
+    assert counts["decided_together"] == (0 if stroked else 4)
+
+
+def _panned_squares():
+    """Three stroked squares of one shape (a run as they are) under a flat
+    view, then two frames that pan the view alone.
+    """
+    shape = Shape("path", Square(0.6).points)
+    first = Delta(view=dict(_VIEW), upload=[shape])
+    first.set = [(i + 1, Record("path", _leaf_fields(shape))) for i in range(3)]
+    first.order = [("moving", i + 1, 0) for i in range(3)]
+    pans = [
+        Delta(view=dict(_VIEW, frame_center=at, mapping_centre=at))
+        for at in [(0.25, 0.0, 0.0), (0.5, 0.1, 0.0)]
+    ]
+    return [first, *pans]
+
+
+def test_a_flat_camera_s_calls_project_nothing():
+    """On a flat camera Cairo decides a path's joins on its points as made:
+    every frame asks each square for its joins, and none is projected.
+    """
+    batched = Instancing()
+    with instancing.gating() as counts:
+        for delta in _panned_squares():
+            batched(delta)
+    assert counts["view_only_open"] == 2
+    assert counts["path_joins_calls"] == 9
+    assert counts["projections"] == 0
 
 
 def test_without_a_gating_scope_the_tally_asks_nothing_of_its_own(monkeypatch):
     """Whether a call projects is asked by :func:`.canonical.path_joins`
-    itself, and by the tally only within :func:`.instancing.gating`: outside
-    one, no leaf is asked beyond its call.
+    itself, and by the tally only within :func:`.instancing.gating`: the
+    same frames ask once more for each call the tally counts there, and no
+    more outside it.
     """
     from arachne.frame_ir import canonical
 
@@ -880,18 +913,48 @@ def test_without_a_gating_scope_the_tally_asks_nothing_of_its_own(monkeypatch):
         return real(fields, view)
 
     monkeypatch.setattr(canonical, "projects_joins", counted)
+    squares = [Square(), Square(), Square()]
     with tempconfig(SMALL):
         camera = ThreeDCamera()
         stream, batched = FrameStream(), Instancing()
         for index in range(2):
             camera.set_theta(-np.pi / 2 + 0.1 * index)
-            batched(stream.frame(camera, [("moving", [_field(3)])]))
+            batched(stream.frame(camera, [("moving", squares)]))
     assert calls
-    assert len(asked) == len(calls)
+    outside = len(asked)
     calls.clear()
     asked.clear()
-    counts = _turned([_field(3)], 2)
-    assert len(asked) == len(calls) + counts["path_joins_calls"] > len(calls)
+    counts = _turned(squares, 2)
+    assert counts["path_joins_calls"] == len(calls) > 0
+    assert len(asked) == outside + counts["path_joins_calls"]
+
+
+def test_a_batching_that_decides_no_joins_keeps_no_join_state():
+    """Once the gate closes, the batching decides no leaf's joins and keeps
+    nothing it decided them with; and outside a gating scope, it keeps no
+    list of the leaves it read the gate on.
+    """
+    with tempconfig(SMALL):
+        camera = ThreeDCamera()
+        field = _field(3)
+        lone = _no_run_scenes()["lone"]()
+        stream, batched = FrameStream(), Instancing()
+        camera.set_theta(-np.pi / 2)
+        batched(stream.frame(camera, [("moving", [field, lone])]))
+        entries = len(batched._in.order)
+        assert batched._gate
+        kept = [
+            name
+            for name, value in vars(batched).items()
+            if isinstance(value, list) and len(value) == entries
+        ]
+        assert kept == []
+        camera.set_theta(-np.pi / 2 + 0.1)
+        batched(stream.frame(camera, [("moving", [lone])], t=Fraction(1, 15)))
+        assert not batched._gate
+    assert batched._joins == {}
+    assert batched._joined == set()
+    assert batched._plan is None
 
 
 class _EveryLeafDecided(Instancing):
