@@ -549,6 +549,10 @@ class PointRead:
     ``as_of``, the instant the value is of), ``"outside"`` (``why``:
     ``"domain"`` or ``"time"``) or ``"unknown"`` (``why``: ``"id"``,
     ``"channel"`` or ``"not_point_readable"``).
+
+    ``interpolation`` is ``"nearest"`` or ``"linear"`` for a value read from
+    samples, with the ``cells`` read, or ``"exact"`` for a value evaluated
+    from the object's declaration, which reads no cell and names none.
     """
 
     result: str
@@ -568,6 +572,10 @@ _WHYS = {
 }
 
 
+#: How a value may have been read: from samples, or evaluated exactly.
+_INTERPOLATIONS = ("nearest", "linear", "exact")
+
+
 @dataclass(frozen=True, slots=True)
 class _PointReads:
     channels: Callable[[Mapping[str, Any]], Mapping[str, str]]
@@ -582,8 +590,10 @@ def point_source(
 ) -> None:
     """Register, for the engine class ``cls`` and its subclasses, how a value
     at a point is read: ``channels(held)``, each channel's unit by name, and
-    ``value_at(held, at, channel, position, space)``, a :class:`PointRead`.
-    Both read what they are handed, as a provider does.
+    ``value_at(held, at, channel, position, space)``, a :class:`PointRead`:
+    a value read from samples ``"nearest"`` or ``"linear"`` with its cells,
+    one evaluated from the declaration ``"exact"`` with none. Both read what
+    they are handed, as a provider does.
     """
     _engine_function(channels, "point source's channels")
     _engine_function(value_at, "point source's value_at")
@@ -678,8 +688,10 @@ def _point_checked(found: PointRead, unit: str, as_of: Fraction) -> PointRead:
         stored = _vector(found.value)
         finite = stored is not None and 1 <= len(stored) <= MAX_VECTOR
         finite = finite and all(map(math.isfinite, stored or ()))
-    if not finite or found.interpolation not in ("nearest", "linear"):
+    if not finite or found.interpolation not in _INTERPOLATIONS:
         raise ValueError(f"A point source answered {found!r}.")
+    if found.interpolation == "exact" and found.cells:
+        raise ValueError(f"A point source answered {found!r}: exact reads no cell.")
     return replace(
         found,
         value=stored,
