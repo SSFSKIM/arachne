@@ -53,8 +53,9 @@ struct Params {
 // `table` is binding 4 (`table.wgsl`).
 @group(0) @binding(5) var<storage, read_write> control: array<atomic<u32>>;
 // Per record of the pool, SCRATCH_WORDS: its fragment's rows of the pixel's pairwise orders (in
-// front, strong), and, for the first fragment of a leaf, the leaf's row of the contributor
-// report's `before`.
+// front, strong); for the first fragment of a leaf, the leaf's row of the contributor report's
+// `before`; its word for each other fragment of the pixel, what `relation` read at each order
+// point (REL_AT); its 16 depths (DEPTH_AT).
 @group(0) @binding(6) var<storage, read_write> scratch: array<u32>;
 // Per record of the pool, ROWS_WORDS: at each order point, the curve segment its depth is read
 // on (a stroke's), or the outline segment its fringe is read at (`outline.wgsl`; NONE: at the
@@ -72,8 +73,9 @@ override STRIDE: u32 = 12u;
 //   FRAGMENT_BYTES;
 // - fixed, at most FIXED_BYTES: the order points' offsets (136), the shown set (16), the private
 //   scalars, and the deepest chain of calls' own variables (the drawer's unit test measures it).
-// Nothing quadratic in the bound is private: the pairwise orders and the contributor report's
-// `before` live in `scratch`, a region per pool record, so their size follows the pool. N is a
+// Nothing quadratic in the bound is private: the pairwise orders, the relations they are made
+// from and the contributor report's `before` live in `scratch`, a region per pool record, so
+// their size follows the pool. N is a
 // multiple of 4 (four lane bytes a word) and below 255 (a lane byte holds an index, a count, or
 // 255 for none). The drawer's unit test measures this layout as naga lays it out
 // (`drawer::tests`).
