@@ -117,6 +117,10 @@ gates:
     paths: ["core/**", ".github/ci-kit.yml"]
     run: bash core/ci/oracle.sh test
     timeout: 20
+    # GitHub runs five hosted macOS jobs at a time for the whole account, shared with the account's other
+    # repositories, so a ci-gate push does not start this one: the pull request's run carries it, and
+    # `ci-gate --gates core-oracle-macos` runs it by name.
+    on: [pr, dispatch]
   # The oracle's independence, structurally: the job deletes from its own checkout everything
   # outside oracle_check.ISOLATED_CHECKOUT, .git included, before anything is built, and prints
   # what is left; then the oracle is built and tested there, and five plants reaching for core
