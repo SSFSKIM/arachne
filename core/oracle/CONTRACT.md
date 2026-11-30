@@ -713,8 +713,8 @@ Mesh triangles are keyed as follows, under a 3D camera:
 - **Fixed-orientation meshes** take their facing plane (below), with no registry handle.
 - **Offered triangles.** A projected triangle in world space whose three placed corners are all
   keyed planar, and whose alpha byte is not 0 (§1), is **offered** to the frame's registry (§7),
-  whether or not it has a plane of its own. (Below, under Paths: the core offers it whatever its
-  alpha, the deviation `invisible_registry_offer`.)
+  whether or not it has a plane of its own. (Below, under Paths: the core offered it whatever its
+  alpha until 99f221f8f, the deviation `invisible_registry_offer`.)
   - **Its plane.** It is the axis plane through its first corner where the corners share a
     coordinate within `max(tol, g)`, with `g` the view's `input_grid`. Otherwise it is the
     canonical plane of `(c1 − c0) × (c2 − c0)` through the first corner. It has no plane where that
@@ -748,17 +748,20 @@ and the fit finds a plane. Otherwise it is offered with no plane of its own.
 join nor split the identities of records that do. An invisible record on the plane of two visible
 ones changes neither their order nor their ties.
 
-**Deviation (`invisible_registry_offer`).** The core this contract describes offers a path to the
-registry before it drops its layers that paint nothing, and offers every mesh triangle whatever its
-alpha (`Lowering::coplanar`, `mesh::lower`). An invisible record offered there takes part in the
-partition: its flat identity can attach a visible record and so take it out of an identity it
-shared with another, or bring two visible records into one, and either can turn a tie into a
-depth decision or the reverse. Under a 3D camera, two overlapping lines on `z = 0` are an
-`ExactTie` decided by paint order; an invisible polygon on their plane attaches one of them, the
-pair is then decided by depth, and the lines' visible pixels change (witness W17, §12). The oracle
-builds its sets (§7) from painting records alone, so such a relation is a `mismatch`. Where the
-reported relation is inside the sets built with the invisible records offered too, the mismatch is
-counted under the name `invisible_registry_offer`, beside `zero_alpha_fragment`.
+**Deviation (`invisible_registry_offer`), fixed in the core.** The core this contract was first
+written against offered a path to the registry before it dropped its layers that paint nothing, and
+offered every mesh triangle whatever its alpha (`Lowering::coplanar`, `mesh::lower`). An invisible
+record offered there took part in the partition: its flat identity could attach a visible record
+and so take it out of an identity it shared with another, or bring two visible records into one,
+and either could turn a tie into a depth decision or the reverse. Under a 3D camera, two
+overlapping lines on `z = 0` are an `ExactTie` decided by paint order; an invisible polygon on their
+plane attached one of them, the pair was then decided by depth, and the lines' visible pixels
+changed (witness W17, §12). The core has offered only painting records since 9d5f65d24 (paths) and
+99f221f8f (mesh triangles), and W17's two scenes now agree. The oracle builds its sets (§7) from
+painting records alone, so such a relation is a `mismatch`. Where the reported relation is inside
+the sets built with the invisible records offered too, the mismatch is counted under the name
+`invisible_registry_offer`, beside `zero_alpha_fragment`: the name a core that offered them again
+would be counted under.
 
 **What it retains:**
 
@@ -3089,12 +3092,14 @@ the discrimination rests on which records are offered.
 
   Where both strokes cover a pixel the two lines are an `ExactTie` (both on the axis plane
   `z = 0` by the axis rule, every key one computation), decided by paint order. The core this
-  contract describes offers the invisible polygon; its identity attaches one line, and the pair is
-  decided by depth: 408 pixels change, among them `(80, 45)`, from `[64, 0, 128]` to
-  `[128, 0, 64]`, though Cairo paints the frame byte for byte the same with and without the
-  polygon. Verdict on that core: `mismatch` at those pixels' samples, counted
-  `invisible_registry_offer`. The fixture holds the scene and that core's report; it needs no
-  `defect.json`. On its grid the lines' `ε̂` is about `0.0026` px: their cubics, `L ≈ 67.74` and
+  contract was first written against offered the invisible polygon; its identity attached one line,
+  and the pair was decided by depth: 408 pixels changed, among them `(80, 45)`, from `[64, 0, 128]`
+  to `[128, 0, 64]`, though Cairo paints the frame byte for byte the same with and without the
+  polygon. Its verdict was `mismatch` at those pixels' samples, counted `invisible_registry_offer`.
+  The core since 9d5f65d24 offers no record that paints nothing and ties the lines by paint order:
+  the verdict is `agreement` at those samples, and so is the primary form's as the engine draws it.
+  The fixture holds the scene and the expected verdict; it needs no `defect.json`. On its grid the
+  lines' `ε̂` is about `0.0026` px: their cubics, `L ≈ 67.74` and
   `67.26` px, clear their steps by 0.26 and 0.74 px against `6ε̂ ≈ 0.015`.
 - **Second, synthetic.** View C. Line `R` from `(−4.25, 0, 0)` to `(2.125, 0, 0)`, stroke
   `(1, 0, 0, 0.5)`, then line `U` from `(−2.125, 0, 0)` to `(4.25, 0, 0)`, stroke `(0, 0, 1, 0.5)`,

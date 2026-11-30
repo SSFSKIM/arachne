@@ -171,7 +171,8 @@ Every pair of fragments present (`Yes` or `Either`) at a sample, `a < b` by frag
   nothing offered to the registry too (contract §5), and **`offered_provenance`** how each of its
   strong edges is read, coded as `provenance` is. Equal to `edges` and `provenance` where the
   frame has no such record. A reported order outside `edges`' admissible orders and inside `offered`'s is counted
-  `invisible_registry_offer`.
+  `invisible_registry_offer`. (The core has offered no such record since 9d5f65d24 and 99f221f8f;
+  W17's twins agree, and the count names a core that would offer one again.)
 - **`plate`**: where `a` or `b` belongs to a label (`FRAG` `label`), the pair's relation as the
   plate model orders it (§10, `facing_plane@1`), read in the scenarios `edges` reads from the two
   keys without their input bound (`S⁻ = S⁺ = 0`, §6) and with no snap share in a policy's term,
