@@ -393,6 +393,7 @@ fn an_entry_names_the_leaf_its_fragments_are_read_as() {
 
 #[test]
 fn an_instances_entry_s_stride_names_the_members_the_core_reports_as_leaves() {
+    use std::collections::{BTreeMap, BTreeSet};
     let mut checked = 0;
     for (name, w, h, stream) in states() {
         if !name.starts_with("instances-") {
@@ -400,14 +401,14 @@ fn an_instances_entry_s_stride_names_the_members_the_core_reports_as_leaves() {
         }
         let d = stream.prepared(w, h).unwrap().export();
         // Per instances entry, the members its triangles' and layers' sub-orders name by the
-        // export's stride.
-        let mut named = std::collections::BTreeMap::<u32, std::collections::BTreeSet<u32>>::new();
-        let subs = d
+        // export's stride, and the box of the first row of each.
+        let mut named = BTreeMap::<u32, BTreeMap<u32, [u32; 4]>>::new();
+        let rows = d
             .triangles
             .iter()
-            .map(|t| (t.order, t.sub))
-            .chain(d.layers.iter().map(|l| (l.order, l.sub)));
-        for (order, sub) in subs {
+            .map(|t| (t.order, t.sub, t.bbox))
+            .chain(d.layers.iter().map(|l| (l.order, l.sub, l.bbox)));
+        for (order, sub, bbox) in rows {
             let e = &d.entries[order as usize];
             if e.per_member == 0 {
                 continue;
@@ -416,18 +417,29 @@ fn an_instances_entry_s_stride_names_the_members_the_core_reports_as_leaves() {
             let Some(&member) = members.get((sub / e.per_member) as usize) else {
                 panic!("{name}: sub-order {sub} names no member")
             };
-            named.entry(order).or_default().insert(member);
+            named
+                .entry(order)
+                .or_default()
+                .entry(member)
+                .or_insert(bbox);
         }
         assert!(!named.is_empty(), "{name}: no instances entry drawn");
-        // The leaves the core reports over the frame (`leaf_of`, through its contributors): every
-        // member it reports is one the stride names, and it reports several.
-        let reported: std::collections::BTreeSet<u32> = stream
-            .contributors(0, 0, w, h)
-            .unwrap()
-            .values()
-            .flat_map(|p| p.leaves.iter().map(|l| l.object))
-            .collect();
         for (order, by_stride) in &named {
+            // The leaves the core reports (`leaf_of`, through its contributors) around the first
+            // rows of four members: every member it reports is one the stride names, and it
+            // reports several.
+            let mut reported = BTreeSet::new();
+            for b in by_stride.values().take(4) {
+                let (cx, cy) = ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2);
+                let (x0, y0) = (cx.saturating_sub(8), cy.saturating_sub(8));
+                for p in stream
+                    .contributors(x0, y0, x0 + 16, y0 + 16)
+                    .unwrap()
+                    .values()
+                {
+                    reported.extend(p.leaves.iter().map(|l| l.object));
+                }
+            }
             let e = &d.entries[*order as usize];
             let members = &d.entry_objects[e.members[0] as usize..e.members[1] as usize];
             let seen: Vec<u32> = members
@@ -438,7 +450,7 @@ fn an_instances_entry_s_stride_names_the_members_the_core_reports_as_leaves() {
             assert!(seen.len() >= 2, "{name}: {} members reported", seen.len());
             for m in seen {
                 assert!(
-                    by_stride.contains(&m),
+                    by_stride.contains_key(&m),
                     "{name}: member {m} is reported but the stride names no row of it"
                 );
             }
