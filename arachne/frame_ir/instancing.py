@@ -89,9 +89,12 @@ def gating() -> Iterator[dict[str, int]]:
     leaf's joins, batched again. ``open_frames`` counts the input frames that
     read the gate open, once each (a batching's or a view-only frame's), and
     ``open_leaves`` and ``open_leaves_most`` their leaves, summed and at
-    most. ``path_joins_calls`` counts the leaves asked for their joins
-    through a new view (:func:`.canonical.path_joins`), and ``projections``
-    those of them it projected to decide (:func:`.canonical.projects_joins`).
+    most. ``path_joins_calls`` counts the leaves asked alone for their joins
+    through a new view (:func:`.canonical.path_joins`), ``projections`` those
+    of them a 3D camera placed to decide (:func:`.canonical.places_joins`),
+    and ``decided_together`` the leaves whose joins were decided without
+    being asked alone, each time the batching decided them: by their fields,
+    or with every path of one cubic at once (:func:`.canonical.joinless`).
 
     Scopes nest as :func:`.extract.batching`'s do. Nothing it counts changes
     what is batched, and with no scope open nothing is counted.
@@ -107,6 +110,7 @@ def gating() -> Iterator[dict[str, int]]:
         "open_leaves_most": 0,
         "path_joins_calls": 0,
         "projections": 0,
+        "decided_together": 0,
     }
     _GATING.append(found)
     try:
@@ -120,13 +124,10 @@ def _count_gating(name: str, by: int = 1) -> None:
         tally[name] += by
 
 
-def _count_open_frame(names: Sequence[Any]) -> None:
-    """Counts an input frame that read the gate open, of the leaves
-    :meth:`Instancing._may_batch` named in ``names``.
+def _count_open_frame(leaves: int) -> None:
+    """Counts an input frame that read the gate open, of ``leaves`` leaves
+    (:meth:`Instancing._may_batch`'s).
     """
-    if not _GATING:
-        return
-    leaves = sum(name is not None for name in names)
     for tally in _GATING:
         tally["open_frames"] += 1
         tally["open_leaves"] += leaves
@@ -252,6 +253,22 @@ class _Part:
 _IDENTITY = np.hstack([np.eye(3), np.zeros((3, 1))])
 
 
+@dataclass(frozen=True)
+class _JoinPlan:
+    """How the joins of the stream's leaves are decided through views of one
+    camera kind, read once for every view until the stream changes: those
+    of one cubic together, by their ends (:func:`.canonical.joinless`), the
+    others alone; leaves whose fields decide none are counted.
+    """
+
+    three_d: bool
+    slots: list[int]
+    records: list[Record]
+    ends: np.ndarray
+    alone: list[tuple[int, Record]]
+    unjoined: int
+
+
 class Instancing:
     """Turns the deltas a :class:`~.extract.FrameStream` made into the deltas
     a core drawer is handed, its runs batched (module docstring), keeping
@@ -292,9 +309,12 @@ class Instancing:
         #: Whether a run may form in the stream the last batching read
         #: (:meth:`_may_batch`).
         self._gate = False
-        #: Where it found the gate open, the signature it read at each entry
-        #: (``None`` where no leaf).
-        self._gate_names: list[Any] = []
+        #: Where it found the gate open, how many leaves it read.
+        self._gate_leaves = 0
+        #: How the leaves' joins are decided while the stream is unchanged
+        #: (:meth:`_joins_through`), and the last view's decision.
+        self._plan: _JoinPlan | None = None
+        self._through: tuple[Any, frozenset[int]] | None = None
         #: Each run's record, by its members' records, period and grid.
         self._runs: dict[
             tuple[tuple[int, ...], int, float], tuple[tuple[Record, ...], Record]
@@ -317,6 +337,17 @@ class Instancing:
 
         before = dict(self._in.records)
         self._in.apply(delta)
+        if (
+            delta.set
+            or delta.remove
+            or delta.source
+            or delta.order is not None
+            or delta.upload
+            or delta.release
+        ):
+            # Another stream: its leaves' joins are read again.
+            self._plan = None
+            self._through = None
         if grid is None:
             views = [] if self._in.view is None else [self._in.view]
             views += [
@@ -345,24 +376,23 @@ class Instancing:
             # the gate closed no run forms whatever they are, and the batching
             # done again is the one held (:meth:`_may_batch`).
             _count_gating("view_only_open")
-            _count_open_frame(self._gate_names)
-            held = self._joined == {
-                slot
-                for _, slot, part in self._in.order
-                if part == 0
-                and self._reading(self._in.records[slot]) is not None
-                and self._needs_joins(self._in.records[slot])
-            }
+            _count_open_frame(self._gate_leaves)
+            held = self._joined == self._joins_through()
         if held:
             return delta if self._mirrors else found
         self._grid = grid
         # A held frame changes no record, shape or order: the gate it reads
         # is the last batching's.
         self._gate = self._may_batch()
+        if not self._gate:
+            # No leaf's joins are decided: nothing is kept to decide them.
+            self._joins = {}
+            self._plan = None
+            self._through = None
         if view_only_open:
             _count_gating("view_only_rebuilt")
         elif self._gate:
-            _count_open_frame(self._gate_names)
+            _count_open_frame(self._gate_leaves)
         records, order = self._batched(grid, self._gate)
         batched = any(record.kind == "instances" for record in records.values())
         if not batched and self._mirrors:
@@ -466,7 +496,7 @@ class Instancing:
         made (:func:`.canonical.path_joins`, through the view held), which an
         instances record cannot carry: it is then sent as it is.
         """
-        from .canonical import path_joins, projects_joins
+        from .canonical import path_joins, places_joins
 
         view = self._in.view
         held = self._joins.get(id(record))
@@ -475,11 +505,79 @@ class Instancing:
         points = self._in.shapes[record.fields["shape"]].data
         if _GATING and view is not None:
             _count_gating("path_joins_calls")
-            if projects_joins(record.fields, view):
+            if places_joins(record.fields, view):
                 _count_gating("projections")
         needs = view is not None and path_joins(record.fields, points, view) is not None
         self._joins[id(record)] = (record, view, needs)
         return needs
+
+    def _joins_through(self) -> frozenset[int]:
+        """The slots of the leaves (each slot's first part, read as a leaf)
+        whose joins are decided through the view held (:meth:`_needs_joins`):
+        the leaves of one cubic decided together (:func:`.canonical.joinless`),
+        those whose ends may meet and the rest each alone.
+        """
+        from .canonical import joinless
+
+        view = self._in.view
+        if view is None:
+            return frozenset()
+        if self._through is not None and self._through[0] is view:
+            return self._through[1]
+        three_d = view.get("camera") == "three_d"
+        plan = self._plan
+        if plan is None or plan.three_d != three_d:
+            plan = self._plan = self._join_plan(view)
+        joined = {slot for slot, record in plan.alone if self._needs_joins(record)}
+        together = plan.unjoined
+        if plan.slots:
+            apart = joinless(plan.ends, view)
+            together += int(apart.sum())
+            for i in np.flatnonzero(~apart):
+                if self._needs_joins(plan.records[i]):
+                    joined.add(plan.slots[i])
+        _count_gating("decided_together", together)
+        found = frozenset(joined)
+        self._through = (view, found)
+        return found
+
+    def _join_plan(self, view: Mapping[str, Any]) -> _JoinPlan:
+        """How each leaf's joins are decided through views of ``view``'s
+        camera kind: none where its fields decide none
+        (:func:`.canonical.projects_joins`, which reads of the view its
+        camera's kind alone), together where it is of one cubic, alone
+        elsewhere.
+        """
+        from .canonical import projects_joins
+
+        state = self._in
+        slots: list[int] = []
+        records: list[Record] = []
+        ends: list[np.ndarray] = []
+        alone: list[tuple[int, Record]] = []
+        unjoined = 0
+        for _, slot, part in state.order:
+            record = state.records[slot]
+            if part != 0 or self._reading(record) is None:
+                continue
+            if not projects_joins(record.fields, view):
+                unjoined += 1
+                continue
+            points = state.shapes[record.fields["shape"]].data
+            if len(points) == 4:
+                slots.append(slot)
+                records.append(record)
+                ends.append(np.asarray(points, dtype=np.float64)[[0, 3]])
+            else:
+                alone.append((slot, record))
+        return _JoinPlan(
+            view.get("camera") == "three_d",
+            slots,
+            records,
+            np.stack(ends) if ends else np.zeros((0, 2, 3)),
+            alone,
+            unjoined,
+        )
 
     def _batched(
         self, grid: float, gate: bool
@@ -506,18 +604,17 @@ class Instancing:
         labelled = any(
             state.records[slot].fields.get("facing_group") for _, slot, _ in entries
         )
-        joined: set[int] = set()
         _count_gating("open" if gate else "closed")
+        joined = self._joins_through() if gate else frozenset()
         for _, slot, part in entries:
             record = state.records[slot]
             leaf = self._reading(record) if part == 0 else None
-            if leaf is not None and gate and self._needs_joins(record):
-                joined.add(slot)
+            if leaf is not None and slot in joined:
                 leaf = None
             if slot in named:
                 leaf = None
             leaves.append(leaf)
-        self._joined = joined
+        self._joined = set(joined)
         # A shape some leaf places batches as its own key at every leaf of it,
         # the identity's among them: an exact repeat is not factored.
         placed = {
@@ -646,6 +743,7 @@ class Instancing:
         )
         names: list[Any] = []
         shapes: list[bytes | None] = []
+        leaves = 0
         for layer, slot, part in state.order:
             leaf = (
                 self._reading(state.records[slot])
@@ -662,6 +760,7 @@ class Instancing:
                 (layer, prototype, leaf.block, leaf.source if labelled else None)
             )
             shapes.append(leaf.shape)
+            leaves += 1
         n = len(names)
         for period in range(1, MOST_PARTS + 1):
             repeats = exact = 0
@@ -672,7 +771,7 @@ class Instancing:
                 else:
                     repeats = exact = 0
                 if exact >= period or repeats >= (FEWEST_FACTORED_GROUPS - 1) * period:
-                    self._gate_names = names
+                    self._gate_leaves = leaves
                     return True
         return False
 
