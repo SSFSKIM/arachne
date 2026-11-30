@@ -211,3 +211,46 @@ def test_open_failure_has_target_profile_and_original_cause(tmp_path, monkeypatc
         VideoSegmentEncoder(target=tmp_path / "segment.mp4", spec=_spec())
 
     assert exc_info.value.__cause__ is expected_exception
+
+
+# ── the pinned thread settings ───────────────────────────────────────────────
+
+
+def _x264_says(path):
+    """The settings libx264 wrote into the movie at ``path``."""
+    data = path.read_bytes()
+    at = data.index(b"x264 - core")
+    return data[at : data.index(b"\x00", at)].decode("latin-1").split()
+
+
+def _encoded(tmp_path, options=(("crf", "23"),)):
+    spec = replace(_spec(width=64, height=128), options=options)
+    target = tmp_path / "pinned.mp4"
+    encoder = VideoSegmentEncoder(target=target, spec=spec)
+    for value in range(0, 120, 20):
+        encoder.write_frame(np.full((128, 64, 4), value, dtype=np.uint8))
+    encoder.finish()
+    return _x264_says(target)
+
+
+def test_libx264_runs_four_frame_threads_with_one_lookahead_thread(tmp_path):
+    """Whatever the host's processors: the movie's bytes don't follow them."""
+    says = _encoded(tmp_path)
+    assert {"threads=4", "lookahead_threads=1", "sliced_threads=0"} <= set(says)
+
+
+def test_the_lookahead_pin_joins_x264_params_that_do_not_name_it(tmp_path):
+    says = _encoded(tmp_path, options=(("crf", "23"), ("x264-params", "bframes=1")))
+    assert {"bframes=1", "lookahead_threads=1", "sliced_threads=0"} <= set(says)
+
+
+def test_x264_params_that_name_lookahead_threads_keep_their_own(tmp_path):
+    says = _encoded(
+        tmp_path, options=(("crf", "23"), ("x264-params", "lookahead_threads=2"))
+    )
+    assert "lookahead_threads=2" in says
+
+
+def test_a_threads_option_still_sets_the_count(tmp_path):
+    says = _encoded(tmp_path, options=(("crf", "23"), ("threads", "2")))
+    assert {"threads=2", "lookahead_threads=1", "sliced_threads=0"} <= set(says)

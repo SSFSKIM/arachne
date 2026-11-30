@@ -1,0 +1,9 @@
+{
+  "entries": [
+    {
+      "commit": "fe188dd9c897d2e28474d6893e6400ad4ff6bc5b",
+      "change": "movie-bytes",
+      "reason": "libx264 runs four frame threads with one lookahead thread on every host, so equal frames encode to equal bytes; the frames, repeat counts, keys and look-ups handed to the writer are unchanged."
+    }
+  ]
+}

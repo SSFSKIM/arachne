@@ -8,6 +8,7 @@ import pytest
 from arachne._config.output import OutputFormat, OutputSpec
 from arachne._config.video_encoder import (
     VideoEncoderSpec,
+    opened_options,
     resolve_video_encoder,
     to_av_frame_rate,
     video_encoder_fingerprint,
@@ -215,3 +216,54 @@ def test_transparent_output_requires_alpha_pixel_format():
             transparent=True,
             pixel_format="yuv420p",
         )
+
+
+@pytest.mark.parametrize(
+    ("gaps", "token"),
+    [
+        (False, "1d9c7f443a964c5ea816ae9183e39caf297cba2e9fda509b9001c777dfcc32af"),
+        (True, "f5d4239d1109c9bfd318abf7fde0691f60c70f63661771ad35caacba6971da09"),
+    ],
+)
+def test_the_encoder_s_pinned_threads_leave_the_cache_identity_as_it_was(gaps, token):
+    """The thread settings every libx264 movie is written with are the
+    encoder's, not the options': partial-movie keys made before the pin are
+    the keys made after it.
+    """
+    spec = resolve_video_encoder(
+        _output(OutputFormat.MP4),
+        width=1920 if not gaps else 480,
+        height=1080 if not gaps else 270,
+        frame_rate=60 if not gaps else 15,
+        gaps=gaps,
+    )
+    assert video_encoder_fingerprint(spec) == token
+
+
+@pytest.mark.parametrize(
+    ("options", "opened"),
+    [
+        ({"crf": "23"}, {"crf": "23", "x264-params": "lookahead-threads=1"}),
+        (
+            {"x264-params": "bframes=1:ref=2"},
+            {"crf": "23", "x264-params": "bframes=1:ref=2:lookahead-threads=1"},
+        ),
+        (
+            {"x264-params": "lookahead_threads=2"},
+            {"crf": "23", "x264-params": "lookahead_threads=2"},
+        ),
+        (
+            {"x264opts": "lookahead-threads=3"},
+            {"crf": "23", "x264opts": "lookahead-threads=3"},
+        ),
+    ],
+    ids=["default", "params", "params name it", "x264opts name it"],
+)
+def test_the_options_libx264_is_opened_with(options, opened):
+    spec = _resolve(codec="libx264", options=options)
+    assert opened_options(spec) == opened
+
+
+def test_other_encoders_are_opened_with_their_options():
+    spec = _resolve(OutputFormat.WEBM)
+    assert opened_options(spec) == {"crf": "23"}
