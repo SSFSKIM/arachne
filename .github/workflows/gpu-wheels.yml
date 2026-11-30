@@ -1,12 +1,13 @@
 # Builds the GPU crate's wheel (arachne-gpu: one abi3 wheel for CPython 3.12+) for manylinux_2_28
 # x86_64, the platform of the gate's container, with the toolchain gpu/rust-toolchain.toml pins, and
 # keeps it with its SHA-256 as a workflow artifact named for the commit built. Runs by hand (the
-# `commit` input, else the dispatched ref) and on every push to c54 or a ci/ branch touching gpu/.
+# `commit` input, else the dispatched ref) and on every push touching gpu/ to c54 or to a
+# ci/gpu-wheels- proof branch. maturin's version is the built commit's own build-system pin.
 # Nothing is published beyond the run's artifact.
 name: gpu-wheels
 on:
   push:
-    branches: [c54, 'ci/**']
+    branches: [c54, 'ci/gpu-wheels-*']
     paths: ['gpu/**', '.github/workflows/gpu-wheels.yml']
   workflow_dispatch:
     inputs:
@@ -25,10 +26,15 @@ jobs:
         with:
           ref: ${{ inputs.commit || github.sha }}
           persist-credentials: false
-      - name: The pinned toolchain and the commit built
+      - name: The pinned toolchain, packager and commit built
         id: pins
         run: |
-          echo "channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' gpu/rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+          channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' gpu/rust-toolchain.toml)
+          maturin=$(sed -n 's/^requires = \["maturin==\([^"]*\)"\]$/\1/p' gpu/pyproject.toml)
+          test -n "$channel" || { echo "no channel in gpu/rust-toolchain.toml" >&2; exit 1; }
+          test -n "$maturin" || { echo "no exact maturin pin in gpu/pyproject.toml" >&2; exit 1; }
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "maturin=v$maturin" >> "$GITHUB_OUTPUT"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1 (v1.51.0)
         with:
@@ -36,7 +42,7 @@ jobs:
           target: x86_64-unknown-linux-gnu
           manylinux: '2_28'
           rust-toolchain: ${{ steps.pins.outputs.channel }}
-          maturin-version: v1.16.0  # gpu/pyproject.toml's build-system pin
+          maturin-version: ${{ steps.pins.outputs.maturin }}
           args: --release --locked --out dist
       - name: The wheel's SHA-256
         run: |
