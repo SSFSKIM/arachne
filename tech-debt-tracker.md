@@ -411,6 +411,14 @@ lifted.
   frame, and only for options written that way by hand. Direction: read the count the opened encoder applies,
   or decode the lists as FFmpeg does before capping
   (`tests/test_scene_rendering/test_hold_gaps.py::test_threads_asked_for_are_capped_at_the_share`).
+- **Many workers may run more x264 threads than there are processors.** libx264's thread count is pinned to four
+  frame threads on every host (`X264_THREADS`, `arachne/_config/video_encoder.py`), so its bytes do not depend on
+  the runner, and `with_thread_share` leaves that pinned count alone: a render with N workers encodes on up to
+  N × 4 threads (N × 4 × `max_inflight_encoders` when that is set above its default of 1), which may compete for
+  the processors with drawing. What it may cost is wall time, not a frame.
+  Direction: if a measurement shows the cost, divide the frame threads by an amount fixed per render (from the
+  worker count asked for), never per host
+  (`tests/test_scene_rendering/test_hold_gaps.py::test_libx264_s_pinned_threads_are_not_capped`).
 
 ## What a frame drawn from the record reads (`arachne/timeline/record.py`)
 
