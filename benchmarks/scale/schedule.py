@@ -152,11 +152,19 @@ def summary(lines: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     return line
 
 
-def _one(lines: list[Mapping[str, Any]], key: str) -> Any:
+def _held(lines: list[Mapping[str, Any]], key: str) -> Any:
+    """The one value of ``key`` a run's lines hold, or ``None`` if none do."""
     values = {line[key] for line in lines if key in line}
-    if len(values) != 1:
+    if len(values) > 1:
         raise ValueError(f"one run's lines name {key} {sorted(map(str, values))}")
-    return values.pop()
+    return values.pop() if values else None
+
+
+def _one(lines: list[Mapping[str, Any]], key: str) -> Any:
+    value = _held(lines, key)
+    if value is None:
+        raise ValueError(f"a run's lines name no {key}")
+    return value
 
 
 def compare(
@@ -165,19 +173,29 @@ def compare(
     """A row's result over the ids both runs counted: each engine's median,
     the ratio ours over theirs at each id, and the count; ``no result`` with
     fewer than :data:`FLOOR` matched ids, with the ids each run drew.
+
+    The runs are of one row when their start lines name the same scene and
+    count asked; the counts built (``n``) must agree where both runs built
+    the scene. A run killed while it built has its start line alone, and
+    matches no id.
     """
-    for key in ("scene", "n"):
+    for key in ("scene", "count_asked"):
         if _one(ours, key) != _one(theirs, key):
             raise ValueError(
                 f"the runs are of different rows: {key} {_one(ours, key)}"
                 f" and {_one(theirs, key)}"
             )
+    built = [n for n in (_held(ours, "n"), _held(theirs, "n")) if n is not None]
+    if len(set(built)) > 1:
+        raise ValueError(f"the runs built different counts: n {built}")
     a, b = counted(ours), counted(theirs)
     us, them = _one(ours, "engine"), _one(theirs, "engine")
     matched = sorted(a.keys() & b.keys())
     row: dict[str, Any] = {
         "scene": _one(ours, "scene"),
-        "n": _one(ours, "n"),
+        "count_asked": _one(ours, "count_asked"),
+        "n": built[0] if built else None,
+        "motion": _held(ours, "motion") or _held(theirs, "motion"),
         "count": len(matched),
         "matched": matched,
         "drawn": {us: sorted(a), them: sorted(b)},
