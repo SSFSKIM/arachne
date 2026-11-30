@@ -560,7 +560,7 @@ check = "paint_rows@2: a prototype's paint table of one stop paints the member's
 file = "core/oracle/src/draw.rs"
 find = "if r.is_empty() {"
 replace = "if r.is_empty() || matches!(p, Paint::Table(_)) {"
-red = ["members::each_member_draws_its_prototype_by_its_block_at_its_width"]
+red = ["members::each_member_draws_its_prototype_by_its_block_at_its_width", "instance_paints::a_path_prototype_filled_from_a_table_of_one_stop_draws_every_member_in_its_row"]
 
 [[plant]]
 name = "member-table-of-no-stops"
@@ -576,9 +576,9 @@ name = "mesh-member-table-of-one-stop"
 item = "§9"
 check = "paint_rows@2: a mesh prototype filled through a table of one stop fills each member"
 file = "core/oracle/src/draw.rs"
-find = "if rows(&rec.paint.fill, tables).is_none_or(|r| r.len() != 1) {"
+find = "if !matches!(rows(&rec.paint.fill, tables).as_deref(), Some([_])) {"
 replace = "if !matches!(rec.paint.fill, Paint::One(_)) {"
-red = ["members::a_mesh_prototype_filled_through_a_table_of_one_stop_fills_each_member_with_its_row"]
+red = ["members::a_mesh_prototype_filled_through_a_table_of_one_stop_fills_each_member_with_its_row", "instance_paints::a_mesh_prototype_filled_from_a_table_of_one_stop_draws_every_member_in_its_row"]
 
 [[plant]]
 name = "cover-no-area"
