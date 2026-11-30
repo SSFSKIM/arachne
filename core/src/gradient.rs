@@ -130,7 +130,7 @@ impl Matrix {
 }
 
 /// A pixman transform: 16.16 fixed point.
-type Transform = [[i64; 3]; 3];
+pub type Transform = [[i64; 3]; 3];
 
 /// `pixman_transform_point_31_16_3d`: the 48.16 vector `v` through `t`, each product's low half
 /// rounded once.
@@ -327,30 +327,7 @@ pub fn source(
 impl Linear {
     /// The parameter at pixel `(x, y)` (16.16, truncated) and its step per pixel along a row.
     fn parameter(&self, x: i64, y: i64) -> (i64, f64) {
-        let t = &self.transform;
-        let v = point_3d(
-            t,
-            [
-                ((x + self.offset[0]) << 16) + 0x8000,
-                ((y + self.offset[1]) << 16) + 0x8000,
-                1 << 16,
-            ],
-        );
-        // pixman's products are 64-bit, but Cairo fits a gradient's ends within half the 16.16
-        // range before they reach it (`_cairo_gradient_pattern_fit_to_range`); ends anywhere in
-        // the range need 128 bits here, where they are taken as they are.
-        let wide = |v: i64| v as i128;
-        let (dx, dy) = (
-            wide(self.p2[0]) - wide(self.p1[0]),
-            wide(self.p2[1]) - wide(self.p1[1]),
-        );
-        let l = dx * dx + dy * dy;
-        let invden = 65536.0 * 65536.0 / (l as f64 * v[2] as f64);
-        let v2 = v[2] as f64 * (1.0 / 65536.0);
-        let along = (dx * wide(v[0]) + dy * wide(v[1])) as f64
-            - (dx * wide(self.p1[0]) + dy * wide(self.p1[1])) as f64 * v2;
-        let inc = (dx * wide(t[0][0]) + dy * wide(t[1][0])) as f64 * invden;
-        ((along * invden) as i64, inc)
+        parameter(&self.transform, self.offset, self.p1, self.p2, x, y)
     }
 
     /// Its numbers as the prepared frame's row holds them, its stops appended to `stops`
@@ -379,9 +356,48 @@ impl Linear {
     /// `start` (`start <= x`).
     pub fn at(&self, x: i64, y: i64, start: i64) -> [u8; 4] {
         let (t, inc) = self.parameter(start, y);
-        let i = x - start;
-        walker(&self.stops, t + (inc * i as f64) as i64)
+        walker(&self.stops, position(t, inc, x - start))
     }
+}
+
+/// pixman's linear gradient parameter at pixel `(x, y)` (16.16, truncated) and its step per pixel
+/// along a row, from its transform, its integer offset and its ends (16.16): what [`Linear`] paints
+/// and what the prepared frame's row ([`crate::prepared::GradientRow::parameter`]) gives another
+/// renderer, one computation.
+pub fn parameter(
+    t: &Transform,
+    offset: [i64; 2],
+    p1: [i64; 2],
+    p2: [i64; 2],
+    x: i64,
+    y: i64,
+) -> (i64, f64) {
+    let v = point_3d(
+        t,
+        [
+            ((x + offset[0]) << 16) + 0x8000,
+            ((y + offset[1]) << 16) + 0x8000,
+            1 << 16,
+        ],
+    );
+    // pixman's products are 64-bit, but Cairo fits a gradient's ends within half the 16.16
+    // range before they reach it (`_cairo_gradient_pattern_fit_to_range`); ends anywhere in
+    // the range need 128 bits here, where they are taken as they are.
+    let wide = |v: i64| v as i128;
+    let (dx, dy) = (wide(p2[0]) - wide(p1[0]), wide(p2[1]) - wide(p1[1]));
+    let l = dx * dx + dy * dy;
+    let invden = 65536.0 * 65536.0 / (l as f64 * v[2] as f64);
+    let v2 = v[2] as f64 * (1.0 / 65536.0);
+    let along = (dx * wide(v[0]) + dy * wide(v[1])) as f64
+        - (dx * wide(p1[0]) + dy * wide(p1[1])) as f64 * v2;
+    let inc = (dx * wide(t[0][0]) + dy * wide(t[1][0])) as f64 * invden;
+    ((along * invden) as i64, inc)
+}
+
+/// The parameter `i` pixels along a row from a pixel where it is `t`, its step `inc`: pixman's
+/// walk along a composite run ([`Linear::at`]).
+pub fn position(t: i64, inc: f64, i: i64) -> i64 {
+    t + (inc * i as f64) as i64
 }
 
 /// `pixman_gradient_walker_pixel_32` under pad extend: the premultiplied colour at `pos` (16.16).

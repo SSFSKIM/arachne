@@ -428,6 +428,15 @@ pub struct GradientRow {
     pub opaque: bool,
 }
 
+impl GradientRow {
+    /// The parameter at pixel `(x, y)` (16.16, truncated) and its step per pixel along a row, as
+    /// the core paints it ([`crate::gradient::parameter`]); a run's pixel `i` from its start is at
+    /// [`crate::gradient::position`].
+    pub fn parameter(&self, x: i64, y: i64) -> (i64, f64) {
+        crate::gradient::parameter(&self.transform, self.offset, self.p1, self.p2, x, y)
+    }
+}
+
 /// A gradient's stop: its position in 16.16 and its straight colour as 16-bit shorts, RGBA.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct StopRow {

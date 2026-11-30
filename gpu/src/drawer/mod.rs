@@ -405,6 +405,15 @@ pub struct Listed {
     pub cells: Option<[u8; 16]>,
 }
 
+/// Whether a batch's attempts on the pool's 32-bit allocation counter stay below 2^32 under the
+/// under-counting hook's divisor: at most twice the pool times the divisor, each product checked.
+fn attempts_fit(pool_records: u64, undercount: u64) -> bool {
+    undercount
+        .checked_mul(2)
+        .and_then(|u| pool_records.checked_mul(u))
+        .is_some_and(|attempts| attempts < 1 << 32)
+}
+
 /// A drawer of one frame size on one device.
 pub struct Drawer {
     opened: Opened,
@@ -942,7 +951,7 @@ impl Drawer {
         // regions' counts, which the batches keep within the pool, below 2^32; under the
         // under-counting hook, at most twice the pool times the divisor (each count rounds down to
         // at least one).
-        if pool_records.saturating_mul(2 * undercount) >= 1 << 32 {
+        if !attempts_fit(pool_records, undercount) {
             return Err(unsupported(format!(
                 "an under-count of {undercount} over a pool of {pool_records} records could pass \
                  the allocation counter's 32 bits"
@@ -1571,6 +1580,19 @@ mod tests {
         let (private, function) = memory(&lists);
         println!("LISTS MEMORY: private {private} bytes, functions' own {function} bytes");
         assert!(private + function <= PRIVATE_BUDGET);
+    }
+
+    #[test]
+    fn the_under_count_guard_checks_every_product_at_its_boundary() {
+        assert!(attempts_fit(1, 1));
+        assert!(attempts_fit((1 << 31) - 1, 1));
+        assert!(!attempts_fit(1 << 31, 1));
+        assert!(attempts_fit(1, (1 << 31) - 1));
+        assert!(!attempts_fit(1, 1 << 31));
+        assert!(!attempts_fit(1, u64::MAX / 2 + 1));
+        assert!(!attempts_fit(1, u64::MAX));
+        assert!(!attempts_fit(u64::MAX, 1));
+        assert!(!attempts_fit(1 << 40, 1 << 40));
     }
 
     #[test]

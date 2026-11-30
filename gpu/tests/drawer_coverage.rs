@@ -465,3 +465,64 @@ fn a_steep_gradient_s_colour_lies_within_one_level_of_the_core_s() {
         }
     }
 }
+
+#[test]
+fn a_gradient_of_many_stops_lies_within_one_level_of_the_core_s() {
+    // 1,025 stops 64 units apart, black and white in turn: one unit of the parameter moves a
+    // pixel by about four levels, so the walk to each pixel must be the core's to the unit.
+    let colours = Stops::new(
+        (0..1025)
+            .map(|i| {
+                if i % 2 == 0 {
+                    [0.0, 0.0, 0.0, 1.0]
+                } else {
+                    [1.0, 1.0, 1.0, 1.0]
+                }
+            })
+            .collect(),
+    );
+    for (name, ends) in [
+        ("over the rectangle", [[-3.0, -0.4, 0.0], [3.0, 0.4, 0.0]]),
+        ("far past it", [[-31.0, -2.0, 0.0], [29.0, 2.0, 0.0]]),
+        ("down it", [[0.2, -2.6, 0.0], [-0.1, 2.4, 0.0]]),
+    ] {
+        let (shape, mut r) = record(
+            1,
+            ring(&[
+                [-3.0, -2.5, 0.0],
+                [3.0, -2.5, 0.0],
+                [3.0, 2.5, 0.0],
+                [-3.0, 2.5, 0.0],
+            ]),
+            None,
+        );
+        r.paint.fill = Paint::Table(colours.key());
+        r.paint.gradient = Some(ends);
+        let mut d = arachne_core::probes::first_delta(flat_view(W, H, CLEAR), &[(shape, r)], &[1]);
+        d.upload_paints = vec![colours.clone()];
+        let mut stream = Stream::new();
+        stream.apply(&d).expect("the gradient's delta applies");
+        let core = core_frame(&stream, W, H).unwrap();
+        let stops: u32 = core
+            .data
+            .gradients
+            .iter()
+            .map(|g| g.stops[1] - g.stops[0])
+            .max()
+            .unwrap_or(0);
+        assert_eq!(stops, 1025, "{name}: the gradient's stops");
+        let drawn = drawer(W, H).draw_data(&core.data).unwrap();
+        let g = gap(&core, &drawn, W, 0);
+        let levels: std::collections::BTreeSet<u8> =
+            (0..(W * H) as usize).map(|p| core.rgba[4 * p]).collect();
+        println!(
+            "many stops {name}: {} distinct levels; widest {} past-one {} resolves-differ {}",
+            levels.len(),
+            g.widest,
+            g.past_one,
+            g.resolve
+        );
+        assert_eq!(g.past_one, 0, "{name}: {g:?}");
+        assert!(levels.len() > 10, "{name}: {} levels", levels.len());
+    }
+}

@@ -95,12 +95,96 @@ fn walker(g: u32, pos: i32) -> u32 {
         u32(clamp(a + 0.5, 0.0, 255.0))));
 }
 
-// `path::Layer::colour` for a linear gradient: pixman's parameter at its composite run's start,
-// stepped to the pixel (`gradient::Linear::at`). Each run's parameter is pixman's fixed-point fetch
-// with the core's own arithmetic, taken when the frame is packed (`upload::run_line`) at the run's
-// anchor, the pixel nearest the stops' middle; here only the step from the anchor is taken, in
-// 32 bits, clamped at 2^29 (past the stops either way). Runs block: per row of the layer's box, its
-// first run and count; then per run its start, its anchor, the parameter there and the step.
+// The bits of a nonzero two-word magnitude.
+fn bit_length(lo: u32, hi: u32) -> u32 {
+    if (hi != 0u) {
+        return 33u + firstLeadingBit(hi);
+    }
+    return 1u + firstLeadingBit(lo);
+}
+
+// `gradient::position`'s step `(inc * j as f64) as i64`, exactly, as a wide integer (`wide.wgsl`)
+// saturated at 2^62: the run's step `|inc| = m * 2^e` (m below 2^53, its sign in the second word's
+// top bit; `upload::step_words`) times |j| as an integer of up to 84 bits, rounded to 53
+// significant bits half to even as a 64-bit float's product is, then truncated toward zero.
+fn exact_step(m_lo: u32, m_hi_word: u32, e_word: u32, j: i32) -> vec2<u32> {
+    let m_hi = m_hi_word & 0x7fffffffu;
+    let negative = ((m_hi_word >> 31u) != 0u) != (j < 0);
+    let a = w_magnitude(j);
+    let p0 = w_umul(m_lo, a);
+    let p1 = w_umul(m_hi, a);
+    var w0 = p0.x;
+    var w1 = p0.y + p1.x;
+    let w2 = p1.y + select(0u, 1u, w1 < p0.y);
+    if ((w0 | w1 | w2) == 0u) {
+        return vec2<u32>(0u);
+    }
+    var bits = 1u + firstLeadingBit(w0);
+    if (w2 != 0u) {
+        bits = 65u + firstLeadingBit(w2);
+    } else if (w1 != 0u) {
+        bits = 33u + firstLeadingBit(w1);
+    }
+    var e = bitcast<i32>(e_word);
+    if (bits > 53u) {
+        let d = bits - 53u;
+        let rem = w0 & ((1u << d) - 1u);
+        let half = 1u << (d - 1u);
+        var q0 = (w0 >> d) | (w1 << (32u - d));
+        var q1 = (w1 >> d) | (w2 << (32u - d));
+        if (rem > half || (rem == half && (q0 & 1u) == 1u)) {
+            q0 += 1u;
+            q1 += select(0u, 1u, q0 == 0u);
+        }
+        w0 = q0;
+        w1 = q1;
+        e += i32(d);
+    }
+    let length = i32(bit_length(w0, w1));
+    var r = vec2<u32>(0u);
+    if (e >= 0) {
+        if (e + length > 62) {
+            r = vec2<u32>(0u, 0x40000000u);
+        } else if (e >= 32) {
+            r = vec2<u32>(0u, w0 << u32(e - 32));
+        } else if (e > 0) {
+            r = vec2<u32>(w0 << u32(e), (w1 << u32(e)) | (w0 >> u32(32 - e)));
+        } else {
+            r = vec2<u32>(w0, w1);
+        }
+    } else if (e > -64) {
+        let sh = u32(-e);
+        if (sh >= 32u) {
+            r = vec2<u32>(w1 >> (sh - 32u), 0u);
+        } else {
+            r = vec2<u32>((w0 >> sh) | (w1 << (32u - sh)), w1 >> sh);
+        }
+    }
+    return select(r, w_neg(r), negative);
+}
+
+// `gradient::position` for run `run` (its words from its start: start, the parameter there as
+// two words, its step's three) at pixel `x`: exactly the core's, then clamped to 32 bits, past
+// which every position is past the same end of the stops.
+fn run_position(run: u32, x: u32) -> i32 {
+    let step = exact_step(chunk[run + 3u], chunk[run + 4u], chunk[run + 5u], i32(x) - i32(chunk[run]));
+    let p = w_add(vec2<u32>(chunk[run + 1u], chunk[run + 2u]), step);
+    let lo = p.x;
+    let hi = bitcast<i32>(p.y);
+    if (hi > 0 || (hi == 0 && lo > 0x7fffffffu)) {
+        return 2147483647;
+    }
+    if (hi < -1 || (hi == -1 && lo < 0x80000000u)) {
+        return -2147483647 - 1;
+    }
+    return bitcast<i32>(lo);
+}
+
+// `path::Layer::colour` for a linear gradient (`gradient::Linear::at`): pixman's parameter at the
+// pixel's composite run's start, its 64-bit fixed-point fetch taken when the frame is packed
+// (`GradientRow::parameter`, the core's own), and walked to the pixel exactly as the core walks it
+// (`run_position`). Runs block: per row of the layer's box, its first run and count; then per
+// run RUN_WORDS (6) words.
 fn gradient_colour(g: u32, runs: u32, rows: u32, row: u32, x: u32) -> u32 {
     let first = chunk[runs + 2u * row];
     let count = chunk[runs + 2u * row + 1u];
@@ -108,18 +192,15 @@ fn gradient_colour(g: u32, runs: u32, rows: u32, row: u32, x: u32) -> u32 {
     if (count == 0u) {
         return 0u;
     }
-    let at = runs + 2u * rows + 4u * first;
+    let at = runs + 2u * rows + 6u * first;
     var i = 0u;
     for (; i < count; i++) {
-        if (chunk[at + 4u * i] > x) {
+        if (chunk[at + 6u * i] > x) {
             break;
         }
     }
     // Before the row's first run (a pixel the core covers by none) the first run's line is read.
-    let run = at + 4u * max(i, 1u) - 4u;
-    let j = f32(i32(x) - i32(chunk[run + 1u]));
-    let step = i32(trunc(clamp(f32_at(run + 3u) * j, -536870912.0, 536870912.0)));
-    return walker(g, i32_at(run + 2u) + step);
+    return walker(g, run_position(at + 6u * max(i, 1u) - 6u, x));
 }
 
 // `shade::FaceShares::at` and `path::Lit::colour` at a pixel's centre, `at` in the layer's
