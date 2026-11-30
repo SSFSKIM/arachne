@@ -94,9 +94,9 @@ pub const MOST_EDGES: u32 = 128;
 /// decision in the core's own arithmetic, so it sets none for the order. The exact arm's list pass
 /// reads a layer's area in 32 bits, snapped within 1e-5 of 0 and 1 (the core's 64-bit area within
 /// 1e-9). Where it takes a layer as covering the pixel whole, or not at all, while an edge reaches
-/// into the pixel, the core's area may be neither, and with it the fast path, the hiding and the
-/// units can differ: a whole one is flagged where it matters (more than one fragment, or an opaque
-/// one), an empty one always, and the colour stays as made.
+/// into the pixel, and a snap moved it there, the core's area may be neither: the pixel is resolved
+/// both ways and flagged where the two differ in resolve or colour, or where such an empty layer
+/// covers an order point (a leaf the core would list); the colour stays the drawer's.
 pub const UNDECIDED: u8 = 1;
 
 const PARAM_BYTES: u64 = 64;
