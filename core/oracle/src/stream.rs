@@ -1012,7 +1012,7 @@ fn member_problem<'a>(
             return Some(format!("a part's shape {} is not a path", part.shape.hex()));
         }
     }
-    if n % i.period() != 0 {
+    if !n.is_multiple_of(i.period()) {
         return Some(format!(
             "its {n} placements are not whole groups of its {} prototypes",
             i.period()

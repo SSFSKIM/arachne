@@ -459,8 +459,8 @@ name = "apply-10-member-groups"
 item = "10"
 check = "placements that are not whole groups of the record's prototypes (XF 1.7)"
 file = "core/oracle/src/stream.rs"
-find = "if n % i.period() != 0 {"
-replace = "if false && n % i.period() != 0 {"
+find = "if !n.is_multiple_of(i.period()) {"
+replace = "if false && !n.is_multiple_of(i.period()) {"
 red = ["stream::apply_10_placements_not_whole_groups_of_the_prototypes"]
 
 [[plant]]
