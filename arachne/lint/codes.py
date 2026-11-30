@@ -207,9 +207,9 @@ _TABLE = (
 )
 
 #: The image checks' codes: a framed image (a group whose ``framed_image``
-#: is True) held to its credit and its pixels, and a retrieved image (one
-#: with a sidecar) shown outside a frame. Pixel sizes are at
-#: :data:`THRESHOLD_HEIGHT`.
+#: is True) held to its credit and its pixels, a retrieved image (one with
+#: a sidecar) shown outside a frame, and a text over any picture held to
+#: read against it. Pixel sizes are at :data:`THRESHOLD_HEIGHT`.
 _IMAGE_TABLE = (
     Code(
         "image.credit",
@@ -233,6 +233,18 @@ _IMAGE_TABLE = (
         " after any crop), so it reads soft",
         "Show it smaller, crop less, or use a larger rendition of the picture.",
         ("ratio", "clock_margin"),
+    ),
+    Code(
+        "image.legibility",
+        "warning",
+        _CLEARANCE,
+        "a text drawn over a picture does not read against it: a glyph at"
+        " least 8 pixels tall stands under 3:1 (WCAG contrast, the median"
+        " over its box) against what is laid behind it, the picture and any"
+        " fill drawn between",
+        "Back the text (a background rectangle, a halo or a panel under it),"
+        " recolour it against the picture, or move it off the picture.",
+        ("contrast", "height_px", "clock_margin"),
     ),
 )
 
