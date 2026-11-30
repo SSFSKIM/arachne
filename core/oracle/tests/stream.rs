@@ -4,12 +4,12 @@
 mod common;
 
 use arachne_core::xf::{
-    Background, Body, Delta, FEATURE_BACKGROUND_IMAGE, FEATURE_PRE_PROJECTED, FaceGroup,
-    ImageSource, Instances, Key, Layer as XfLayer, LightModel, OrderEntry, Paint, Points,
-    PreProjected, Record, RecordKind, Shape, ShapeData, Space, Stops, XF_VERSION, wire,
+    Background, Body, Delta, FEATURE_BACKGROUND_IMAGE, FEATURE_MEMBERS, FEATURE_PRE_PROJECTED,
+    FaceGroup, ImageSource, Instances, Key, Layer as XfLayer, LightModel, OrderEntry, Paint, Part,
+    Points, PreProjected, Record, RecordKind, Shape, ShapeData, Space, Stops, XF_VERSION, wire,
 };
 use arachne_oracle::out::{STATUS_DECIDED, STATUS_UNABLE};
-use arachne_oracle::stream::{KNOWN_XF, OWED_XF, Reason, State};
+use arachne_oracle::stream::{KNOWN_XF, Reason, State};
 use common::*;
 
 /// A filled square path in slot `slot` and its shape.
@@ -32,18 +32,10 @@ fn opaque(kind: RecordKind, slot: u32) -> Record {
 }
 
 #[test]
-fn the_oracle_reads_or_owes_every_xf_minor_the_core_writes() {
-    // An XF change updates the oracle in the same change: this fails until it does. A minor past
-    // what the oracle reads is taken up by reading it, or by listing it as owed (`OWED_XF`), which
-    // refuses a delta of it by name. The oracle reads XF 1.5's source section itself.
-    assert_eq!(KNOWN_XF, (1, 5));
-    assert_eq!(KNOWN_XF.0, XF_VERSION.0);
-    for minor in KNOWN_XF.1 + 1..=XF_VERSION.1 {
-        assert!(
-            OWED_XF.iter().any(|(owed, _)| *owed == minor),
-            "XF 1.{minor} is neither read nor owed"
-        );
-    }
+fn the_oracle_reads_every_xf_minor_the_core_writes() {
+    // An XF change updates the oracle in the same change: this fails until it does. The oracle
+    // reads XF 1.5's source section itself, and the sections after it through the shared reader.
+    assert_eq!(KNOWN_XF, XF_VERSION);
 }
 
 #[test]
@@ -841,6 +833,193 @@ fn apply_10_an_instances_table_not_one_row_per_placement() {
 fn apply_10_an_instances_record_whose_placements_and_objects_differ_in_number() {
     // The writer refuses to encode it: only a delta built in memory carries it.
     assert_refused_for(held(), instances(2, 2, vec![1]), "differ in number");
+}
+
+/// An instances record in slot 1 whose members draw the triangle and a part of the square in
+/// turn (XF 1.7), placed `n` times, its tables one row per placement.
+fn members(n: usize) -> Delta {
+    let t = triangle();
+    let (square, _) = square(2);
+    let table = rows(n);
+    let mut r = Record::new(RecordKind::Instances, 1, 101);
+    r.geometry.shape_a = Some(t.key());
+    r.depth.space = Space::Screen;
+    r.paint.fill = Paint::One([1.0; 4]);
+    r.features |= FEATURE_MEMBERS;
+    let mut part = r.paint.clone();
+    part.stroke = Paint::One([1.0; 4]);
+    part.stroke_width = 1.0;
+    r.body = Body::Instances(Instances {
+        placements: vec![arachne_core::xf::IDENTITY; n],
+        fill: table.key(),
+        stroke: table.key(),
+        objects: (0..n as u32).map(|i| 200 + i).collect(),
+        parts: vec![Part {
+            shape: square.key(),
+            paint: part,
+        }],
+        widths: Vec::new(),
+    });
+    let mut d = next(vec![t, square], vec![r]);
+    d.upload_paints = vec![table];
+    d
+}
+
+/// The instances record a [`members`] delta sets.
+fn body(d: &mut Delta) -> &mut Instances {
+    match &mut d.set[0].body {
+        Body::Instances(i) => i,
+        _ => unreachable!("members sets an instances record"),
+    }
+}
+
+#[test]
+fn apply_10_a_members_record_whole_is_valid() {
+    // The faults below each break this record in one place.
+    let mut d = members(4);
+    body(&mut d).widths = vec![0.5, 1.0, 0.0, 2.0];
+    let mut state = State::new();
+    state.apply(&held()).unwrap();
+    state.apply(&wired(d)).unwrap();
+}
+
+#[test]
+fn apply_10_the_members_bit_and_the_member_styles_disagreeing() {
+    // The writer refuses to encode it: only a delta built in memory carries it.
+    let mut bad = members(2);
+    bad.set[0].features &= !FEATURE_MEMBERS;
+    assert_refused_for(held(), bad, "members bit");
+}
+
+#[test]
+fn apply_10_member_widths_not_one_per_placement() {
+    let mut bad = members(4);
+    body(&mut bad).widths = vec![1.0; 3];
+    assert_refused_for(held(), wired(bad), "member widths");
+}
+
+#[test]
+fn apply_10_a_member_width_below_0() {
+    let mut bad = members(4);
+    body(&mut bad).widths = vec![1.0, -1.0, 1.0, 1.0];
+    assert_refused_for(held(), wired(bad), "member width is not finite");
+}
+
+#[test]
+fn apply_10_parts_on_a_mesh_prototype() {
+    let mut bad = members(2);
+    let mesh = Shape::new(ShapeData::Mesh {
+        positions: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        triangles: vec![[0, 1, 2]],
+        normals: None,
+    });
+    bad.set[0].geometry.shape_a = Some(mesh.key());
+    bad.upload.push(mesh);
+    assert_refused_for(held(), wired(bad), "parts on a mesh prototype");
+}
+
+#[test]
+fn apply_10_a_part_naming_a_shape_it_lacks() {
+    let mut bad = members(2);
+    body(&mut bad).parts[0].shape = Key([7; 16]);
+    assert_refused_for(held(), wired(bad), "a part names shape");
+}
+
+#[test]
+fn apply_10_a_part_whose_shape_is_not_a_path() {
+    let mut bad = members(2);
+    let picture = image(2, 2, 0);
+    body(&mut bad).parts[0].shape = picture.key();
+    bad.upload.push(picture);
+    assert_refused_for(held(), wired(bad), "a part's shape");
+}
+
+#[test]
+fn apply_10_placements_not_whole_groups_of_the_prototypes() {
+    assert_refused_for(held(), wired(members(3)), "whole groups");
+}
+
+#[test]
+fn apply_10_corner_normals_on_a_record_that_is_not_a_face_group() {
+    let t = triangle();
+    let mut r = path(1, t.key(), true, None);
+    r.corner_normals = Some(vec![[0.0, 0.0, 1.0]; 4]);
+    assert_refused_for(
+        held(),
+        wired(next(vec![t], vec![r])),
+        "corner normals on a path record",
+    );
+}
+
+#[test]
+fn apply_10_corner_normals_not_four_finite_ones_per_face() {
+    let mut nan = vec![[0.0, 0.0, 1.0]; 8];
+    nan[3] = [f64::NAN, 0.0, 1.0];
+    for normals in [vec![[0.0, 0.0, 1.0]; 7], nan] {
+        let two = rows(2);
+        let (s, mut r) = faces(1, two.key());
+        r.corner_normals = Some(normals);
+        let mut bad = next(vec![s], vec![r]);
+        bad.upload_paints = vec![two];
+        assert_refused_for(held(), wired(bad), "four finite corner normals per face");
+    }
+}
+
+#[test]
+fn a_corner_normals_row_naming_a_slot_the_delta_does_not_set_is_an_invalid_delta() {
+    // XF 1.6's section is read by the shared reader: a row it refuses refuses the delta alone
+    // (`invalid_delta`), and the stream goes on as it stood.
+    let two = rows(2);
+    let (s, mut r) = faces(1, two.key());
+    r.corner_normals = Some(vec![[0.0, 0.0, 1.0]; 8]);
+    let mut bad = next(vec![s], vec![r]);
+    bad.upload_paints = vec![two];
+    let mut bytes = wire::encode_delta(&bad);
+    assert_eq!(
+        &bytes[2..4],
+        &6u16.to_le_bytes(),
+        "the writer states XF 1.6"
+    );
+    // The section is the delta's last: its count of rows, then the row's slot, the count of its
+    // normals and the eight normals.
+    let at = bytes.len() - 8 * 24 - 8;
+    assert_eq!(&bytes[at..at + 4], &1u32.to_le_bytes());
+    bytes[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
+    let mut state = State::new();
+    state
+        .apply_wire(&arachne_oracle::source::read_delta(&wire::encode_delta(
+            &held(),
+        )))
+        .unwrap();
+    let refused = state
+        .apply_wire(&arachne_oracle::source::read_delta(&bytes))
+        .unwrap_err();
+    assert_eq!(refused.reason, Reason::InvalidDelta);
+    assert!(
+        refused.detail.contains("slot_not_set"),
+        "{}",
+        refused.detail
+    );
+    assert!(state.refused.is_none());
+    assert_eq!(state.records.len(), 1);
+}
+
+#[test]
+fn a_part_painted_with_a_gradient_refuses_its_frame_as_the_core_does() {
+    // A prototype's paints are read as its record's are: a member's gradient is not drawn.
+    let mut d = members(2);
+    let two = Stops::new(vec![[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]]);
+    body(&mut d).parts[0].paint.fill = Paint::Table(two.key());
+    d.upload_paints.push(two);
+    d.order = Some(vec![entry(0), entry(1)]);
+    let got = decide(&[held(), d]);
+    assert_eq!(got.header.status, STATUS_UNABLE);
+    assert_eq!(
+        got.refused[0].reason,
+        Reason::CoreRefuses.code(),
+        "{:?}",
+        got.refused
+    );
 }
 
 #[test]

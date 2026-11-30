@@ -1519,3 +1519,175 @@ fn an_against_read_on_a_shared_axis_is_held_to_its_axis_row() {
         "the moved read at ({x}, {y}) sample {s} is not an excess: {excess:#?}"
     );
 }
+
+/// An arrow field drawn as one instances record (XF 1.7): each arrow its shaft and its tip, the
+/// record's own prototype and its part in turn, each member at its own stroke width and in its own
+/// colours, the arrows turned, scaled and tilted out of the screen's plane, crossing each other and
+/// a square behind them at different depths. The core draws it from the stream's bytes and the
+/// oracle decides it from the same bytes: at every sample the core reports, its order is no
+/// mismatch, no read leaves the band, every fragment it reports is one the oracle draws, and every
+/// solid's colour is the oracle's.
+#[test]
+fn an_arrow_field_of_alternating_members_judges_with_no_mismatch() {
+    use arachne_core::xf::{
+        Affine, Body, Delta, FEATURE_MEMBERS, Instances, Layer as XfLayer, OrderEntry, Paint,
+        PaintBlock, Part, Record, RecordKind, Shape, ShapeData, Space, Stops, Time, wire,
+    };
+    use scenes::*;
+    let path = |points| Shape::new(ShapeData::Path { points });
+    let shaft = path(open(&[[0.0, -2.0, 0.0], [0.0, 1.5, 0.0]]));
+    let tip = path(polygon(&[
+        [-0.6, 1.5, 0.0],
+        [0.6, 1.5, 0.0],
+        [0.0, 2.5, 0.0],
+    ]));
+    let backdrop = path(rect([-4.0, 4.0], [-4.0, 4.0], -0.5));
+    // Five arrows: upright, a quarter turn at z = 1 across the first, scaled behind the backdrop's
+    // plane, a half turn, and one tilted about the x axis so that its depth runs along it.
+    let arrows: [Affine; 5] = [
+        [
+            [1.0, 0.0, 0.0, -2.5],
+            [0.0, 1.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ],
+        [
+            [0.0, -1.0, 0.0, -1.0],
+            [1.0, 0.0, 0.0, -0.5],
+            [0.0, 0.0, 1.0, 1.0],
+        ],
+        [
+            [1.5, 0.0, 0.0, 3.0],
+            [0.0, 1.5, 0.0, -2.0],
+            [0.0, 0.0, 1.0, -1.0],
+        ],
+        [
+            [-1.0, 0.0, 0.0, 3.0],
+            [0.0, -1.0, 0.0, 4.0],
+            [0.0, 0.0, 1.0, 0.5],
+        ],
+        [
+            [1.0, 0.0, 0.0, -5.5],
+            [0.0, 0.6, -0.8, 3.0],
+            [0.0, 0.8, 0.6, 0.0],
+        ],
+    ];
+    let placements: Vec<Affine> = arrows.iter().flat_map(|a| [*a, *a]).collect();
+    let n = placements.len();
+    let colour = |i: usize, base: f64| {
+        let t = i as f64 / (n - 1) as f64;
+        [base, t, 1.0 - t, 1.0]
+    };
+    let fill = Stops::new((0..n).map(|i| colour(i, 0.3)).collect());
+    let stroke = Stops::new((0..n).map(|i| colour(i, 0.8)).collect());
+    let mut field = Record::new(RecordKind::Instances, 0, 100);
+    field.geometry.shape_a = Some(shaft.key());
+    field.depth.space = Space::World;
+    field.features |= FEATURE_MEMBERS;
+    field.paint = PaintBlock {
+        stroke: Paint::One(WHITE),
+        stroke_width: 0.1,
+        ..PaintBlock::default()
+    };
+    field.body = Body::Instances(Instances {
+        placements,
+        fill: fill.key(),
+        stroke: stroke.key(),
+        objects: (0..n as u32).map(|i| 400 + i).collect(),
+        parts: vec![Part {
+            shape: tip.key(),
+            paint: PaintBlock {
+                fill: Paint::One(WHITE),
+                stroke: Paint::One(WHITE),
+                stroke_width: 0.1,
+                ..PaintBlock::default()
+            },
+        }],
+        widths: vec![0.3, 0.1, 0.6, 0.2, 0.0, 0.25, 0.8, 0.1, 0.4, 0.15],
+    });
+    let mut square = Record::new(RecordKind::Path, 1, 101);
+    square.geometry.shape_a = Some(backdrop.key());
+    square.depth.space = Space::World;
+    square.paint.fill = Paint::One(OPAQUE_BLUE);
+    let mut d = Delta::new(Time { num: 1, den: 1 }, 1);
+    d.view = Some(view_c());
+    d.upload = vec![shaft, tip, backdrop];
+    d.upload_paints = vec![fill, stroke];
+    d.set = vec![square, field];
+    d.order = Some(
+        [1, 0]
+            .into_iter()
+            .map(|slot| OrderEntry {
+                layer: XfLayer::Moving,
+                slot,
+                part: 0,
+            })
+            .collect(),
+    );
+    let bytes = wire::encode_delta(&d);
+    assert_eq!(
+        &bytes[2..4],
+        &7u16.to_le_bytes(),
+        "the writer states XF 1.7"
+    );
+    let decided = decide_at_wire(&[source::read_delta(&bytes)], 1, None).unwrap();
+    assert_eq!(decided.header.status, 0, "{:?}", decided.refused);
+    let mut core = Stream::new();
+    core.apply(&wire::decode_delta(&bytes).unwrap()).unwrap();
+    let pixels = frame_trace(&core, &decided);
+
+    let (excess, tally) = excesses_of("arrow_field", 1, &decided, &pixels);
+    assert!(excess.is_empty(), "{excess:#?}");
+    assert!(
+        tally.own > 1000 && tally.unmatched == 0 && tally.unmatched_against == 0,
+        "{tally:?}"
+    );
+
+    let (mut agree, mut mismatch) = (0, Vec::new());
+    for (at, report) in core_reports(&pixels) {
+        for s in 0..16 {
+            match judge::judge(&decided, &report, s) {
+                judge::Verdict::Agree => agree += 1,
+                judge::Verdict::Mismatch(name) => mismatch.push((at, s, name)),
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        mismatch.is_empty(),
+        "{} mismatched samples; first: {:?}",
+        mismatch.len(),
+        &mismatch[..mismatch.len().min(8)]
+    );
+    assert!(agree > 1000, "{agree}");
+
+    let ids: HashMap<(u32, u32, u8, u32), u32> = decided
+        .fragments
+        .iter()
+        .map(|f| ((f.object, f.part, f.layer, f.sub), f.id))
+        .collect();
+    let (mut solid, mut wrong) = (0, Vec::new());
+    for ((x, y), px) in &pixels {
+        for en in &px.entries {
+            let key = (en.leaf.0, en.leaf.1, layer_code(&en.layer), en.sub);
+            let Some(f) = ids.get(&key) else { continue };
+            let c = &decided.colours[*f as usize];
+            if c.kind == arachne_oracle::out::COLOUR_SOLID {
+                solid += 1;
+                if en.colour != c.rgba {
+                    wrong.push((x, y, key, en.colour, c.rgba));
+                }
+            }
+        }
+    }
+    assert!(solid > 1000, "{solid}");
+    assert!(wrong.is_empty(), "{:?}", &wrong[..wrong.len().min(8)]);
+    // Every member draws, each arrow's shaft and tip, but the third shaft, of width 0.
+    let objects: std::collections::BTreeSet<u32> = decided
+        .fragments
+        .iter()
+        .map(|f| f.object)
+        .filter(|o| *o >= 400)
+        .collect();
+    let drawn: Vec<u32> = (400..410).filter(|o| *o != 404).collect();
+    assert_eq!(objects.into_iter().collect::<Vec<_>>(), drawn);
+}
