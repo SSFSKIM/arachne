@@ -14,6 +14,7 @@ from arachne.cli.init.commands import init
 from arachne.cli.inspect.commands import inspect
 from arachne.cli.lint.commands import lint
 from arachne.cli.plugins.commands import plugins
+from arachne.cli.process_exit import fast
 from arachne.cli.render.commands import render
 from arachne.cli.session.commands import session
 from arachne.constants import EPILOG, FORKED_FROM
@@ -134,5 +135,20 @@ main.add_command(frame)
 main.add_command(lint)
 main.add_command(session)
 
+
+def entry() -> None:
+    """The process entry, the console script's and ``python -m arachne``'s:
+    run the command line, then end a process whose render succeeded without
+    the final collection (:mod:`arachne.cli.process_exit`). Anything else
+    calls :data:`main`, which exits the normal way.
+    """
+    try:
+        main()
+    except SystemExit as stop:
+        if stop.code in (0, None):
+            fast()
+        raise
+
+
 if __name__ == "__main__":
-    main()
+    entry()

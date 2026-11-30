@@ -47,7 +47,7 @@ dependencies = [
 
 
 [project.scripts]
-"arachne" = "arachne.__main__:main"
+"arachne" = "arachne.__main__:entry"
 
 [project.urls]
 repository = "https://github.com/SSFSKIM/arachne"

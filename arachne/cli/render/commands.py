@@ -20,6 +20,7 @@ from arachne._config import (
     error_console,
     tempconfig,
 )
+from arachne.cli.process_exit import note_rendered
 from arachne.cli.render.ease_of_access_options import ease_of_access_options
 from arachne.cli.render.global_options import global_options
 from arachne.cli.render.output_options import output_options
@@ -78,12 +79,22 @@ def render(**kwargs: Any) -> ClickArgs | dict[str, Any]:
     FILE is the file path of the script or a config file.
 
     SCENES is an optional list of scenes in the file.
+
+    Once every scene is rendered, the process ends without the
+    interpreter's final garbage collection and module teardown, after
+    running its exit functions. Set ARACHNE_NO_FAST_EXIT=1 to end it the
+    normal way, as for a profiler.
     """
     click_args = ClickArgs(kwargs)
     if kwargs["jupyter"]:
         return click_args
 
     config.digest_args(click_args)
+    # Before the scenes are looked up, which may rename the request. With
+    # --write_all every scene is rendered and the names are not read.
+    requested = (
+        [] if config.write_all else [name for name in config.scene_names if name]
+    )
     file = Path(config.input_file)
     try:
         scene_classes = scene_classes_from_file(file)
@@ -99,4 +110,7 @@ def render(**kwargs: Any) -> ClickArgs | dict[str, Any]:
         error_console.print_exception()
         sys.exit(1)
 
+    rendered = {SceneClass.__name__ for SceneClass in scene_classes}
+    if rendered and rendered.issuperset(requested):
+        note_rendered()
     return kwargs
