@@ -373,8 +373,14 @@ class _Filter:
                 found = pixel_box(camera, view, owner, ink=True)
             box = _pixel_box(found, camera.pixel_width, camera.pixel_height)
             seen.boxes[name] = _union(seen.boxes.get(name), box)
+            # A point cloud's ink is boxed from its points on the frame only
+            # (:func:`~arachne.camera.projection.pixel_box`): never known
+            # inside.
             seen.inside[name] = seen.inside.get(name, True) and (
                 found is not None
+                and not any(
+                    draw_kind(mob) == "points" for mob in (owner, *painted[key])
+                )
                 and found[0] >= 0
                 and found[1] >= 0
                 and found[2] <= camera.pixel_width
@@ -949,7 +955,8 @@ class ReportUnavailable(Exception):
       refused before the camera or the scene's draw path is touched.
 
     ``deltas`` holds what a refused draw handed the core before it was
-    refused (``partial_capture``, ``no_report``), in order, as
+    refused (``partial_capture``, ``no_report``, or ``record_refused`` when
+    the record refused the instant as it was drawn), in order, as
     :attr:`ReportedFrame.deltas` does: a stream replayed from them stays
     whole. It is empty where nothing was handed.
     """
@@ -1105,13 +1112,16 @@ def _reported(
     refused = _unreportable(session, quality)
     if refused is not None:
         return None, refused
+    # A named error refusing the scene before anything is drawn is a
+    # refusal; one raised while drawing stays an error.
     try:
         refuse_pictures(session, session.record)
+    except RaisedFinding as error:
+        return None, ReportUnavailable("record_refused", str(error))
+    try:
         found: tuple[np.ndarray | None, ReportedFrame | ReportUnavailable] = (
             session._drawing(quality, lambda drawing: _draw_reported(drawing, t, parts))
         )
-    except RaisedFinding as error:
-        return None, ReportUnavailable("record_refused", str(error))
     except (RecordRefused, Unrestorable) as error:
         return None, ReportUnavailable("record_refused", str(error))
     pixels, answer = found
@@ -1185,8 +1195,13 @@ def _draw_reported(
     # A camera drawn from its own captures draws the play's static picture
     # first, fresh, and the frame's captures over it.
     static = drawing.static if drawing.captured else _no_static
-    with _kept(drawing) as kept:
-        pixels = np.array(_draw_answer(drawing, resolved, static))
+    kept: list[Delta] = []
+    try:
+        with _kept(drawing) as kept:
+            pixels = np.array(_draw_answer(drawing, resolved, static))
+    except (RecordRefused, Unrestorable) as error:
+        # What the draw handed the core before it was refused is kept.
+        return None, ReportUnavailable("record_refused", str(error), kept)
     pixels.setflags(write=False)
     sent = tuple(kept)
     painter: object = None
@@ -1499,6 +1514,13 @@ class ReportedMaps:
             "reference": shared,
             "candidate": shared if candidate is reference else OrderedDict(),
         }
+        # The ids each reported frame's map holds, kept past its pixels:
+        # what :meth:`changed` reconciles with, without drawing.
+        held: dict[int, frozenset[str]] = {}
+        self._held = {
+            "reference": held,
+            "candidate": held if candidate is reference else {},
+        }
         self.frames = {
             "reference": _ReportedFrames(self, "reference"),
             "candidate": _ReportedFrames(self, "candidate"),
@@ -1526,6 +1548,8 @@ class ReportedMaps:
         pixels, answer = found
         if isinstance(answer, ReportUnavailable):
             self.refused[(side, frame)] = answer.reason
+        else:
+            self._held[side][frame] = frozenset(answer.map.objects)
         return pixels, answer
 
     def reported(self, side: str, frame: int) -> ReportedFrame:
@@ -1551,7 +1575,9 @@ class ReportedMaps:
         ids its maps hold. A camera drawn from its own captures can draw a
         surface face by face, its maps naming the faces where the record
         names the surface, or the reverse: a changed id the maps do not hold
-        stands for the ids they hold under it or above it.
+        stands for the ids they hold under it or above it. It draws nothing:
+        the ids are those of the maps of ``i`` and ``j`` already reported
+        (the record's own where neither was).
         """
         session = self.sessions["candidate"]
         frames = self.frames["candidate"]
@@ -1559,9 +1585,7 @@ class ReportedMaps:
         found = changed_between(session, a, b)
         held: set[str] = set()
         for frame in (i, j):
-            drawn = self.map("candidate", frame, None)
-            if drawn is not None:
-                held.update(drawn.objects)
+            held.update(self._held["candidate"].get(frame, ()))
         if not held or (found.ids | found.undecided) <= held:
             return found
         parents = _parents(session, (a, b))
