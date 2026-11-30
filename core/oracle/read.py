@@ -49,6 +49,7 @@ REASON = {
     7: "no_view",
     8: "core_refuses",
     9: "stream_refused",
+    10: "rule_owed",
 }
 #: Why a stream is refused from a delta on (``stream_refused``): the delta's source-row refusal code.
 CAUSE = {
