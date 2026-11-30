@@ -517,6 +517,52 @@ class CreditSmallInPortrait(Scene):
         sweep()
 
 
+def collapse(mob):
+    """Every point of ``mob``'s family at its centre: it paints, but nothing
+    a viewer sees.
+    """
+    centre = mob.get_center()
+    for member in mob.family_members_with_points():
+        member.points = np.repeat([centre], len(member.points), axis=0)
+    return mob
+
+
+class UnplatedTurnedOverText(Scene):
+    """A square picture without a plate, turned an eighth of a turn, painted
+    over a word 0.7 units above its centre: inside the picture's diamond.
+    """
+
+    def construct(self):
+        word = Text("hid", font_size=24).shift(UP * 0.7)
+        f = Framed(photo(400, 400), plate=False, height=3.0)
+        f.shift(-f.image.get_center()).rotate(PI / 4, about_point=ORIGIN)
+        self.add(word, f)
+        self.wait(0.25)
+        sweep()
+
+
+class PlateCollapsedImageCrossing(Scene):
+    """The plate collapsed to a point while the picture crosses the frame's
+    right edge: the panel is the picture's.
+    """
+
+    def construct(self):
+        f = Framed(height=3.0).shift(RIGHT * 5)
+        collapse(f.plate)
+        self.add(f)
+        self.wait(0.25)
+        sweep()
+
+
+class CreditCollapsed(Scene):
+    def construct(self):
+        f = Framed(height=3.0)
+        collapse(f.credit)
+        self.add(f)
+        self.wait(0.25)
+        sweep()
+
+
 # -- the hold watch -----------------------------------------------------------------
 
 
@@ -655,4 +701,20 @@ class FadedOutWholeIsSilent(Scene):
         self.wait(2.0)
         self.play(FadeOut(f), run_time=1.0)
         self.wait(1.5)
+        sweep()
+
+
+class HoldImageSlidOverItsPlate(Scene):
+    """The image alone slid right inside a plate held wholly in the frame,
+    near its right edge: the panel (the plate) never leaves.
+    """
+
+    def construct(self):
+        arm()
+        f = Framed(height=3.0)
+        f.shift(RIGHT * (7.0 - f.plate.get_right()[0]))
+        self.add(f)
+        self.wait(0.5)
+        self.play(f.image.animate.shift(RIGHT * 0.7), run_time=0.5)
+        self.wait(2.0)
         sweep()
