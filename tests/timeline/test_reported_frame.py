@@ -216,6 +216,13 @@ def test_a_whole_capture_of_a_camera_drawn_from_its_captures_is_reported(
     t = Fraction(1, 5)
     found = footprint.reported_frame(session, t)
     assert found.provenance["live_whole"] is True
+    # Each capture hands the camera's stream a delta: every one is kept, in
+    # order, the last the frame's.
+    seqs = [delta.seq for delta in found.deltas]
+    assert len(seqs) == found.provenance["deltas"]
+    assert len(seqs) > 1
+    assert seqs == list(range(seqs[0], seqs[0] + len(seqs)))
+    assert found.deltas[-1] is found.delta
     # Described from the camera's own capture, a surface's faces are drawn
     # one by one: each face is a drawable.
     (surface,) = [n for n in session.state_at(t).nodes if n.type == "Surface"]
@@ -245,6 +252,13 @@ def test_a_partial_capture_is_refused_by_name(session_of, monkeypatch):
     with pytest.raises(footprint.ReportUnavailable) as refused:
         footprint.reported_frame(session, Fraction(1, 5))
     assert refused.value.reason == "partial_capture"
+    # What the refused draw handed the core is kept: the stream replayed
+    # from every draw's deltas has no gap.
+    handed = refused.value.deltas
+    assert handed
+    with pytest.raises(footprint.ReportUnavailable) as following:
+        footprint.reported_frame(session, Fraction(4, 15))
+    assert following.value.deltas[0].seq == handed[-1].seq + 1
     maps = footprint.ReportedMaps(session, session)
     assert maps.map("candidate", 3, None) is None
     assert maps.refused[("candidate", 3)] == "partial_capture"
@@ -355,6 +369,8 @@ def test_a_single_session_s_map_names_slots_as_its_deltas_do(session_of):
         found = footprint.reported_frame(session, Fraction(k, 15))
         table.update((slot, name) for slot, name, _ in found.delta.objects)
         assert set(found.map.objects) <= set(table.values())
+        (only,) = found.deltas
+        assert only is found.delta
         assert found.provenance["table_ids_agree"] is True
 
 
