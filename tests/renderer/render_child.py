@@ -12,7 +12,7 @@ the render did and wrote:
   counted while it ran);
 - ``fallback``, ``workers``: why it drew its frames in this process, and the
   workers that drew them (the renderer's ``worker_fallback`` and
-  ``drawn_by``);
+  ``drawn_by``); ``frames_drawn``, the line it logged saying so;
 - ``drawn``: the frames handed to the writer in this process, repeats
   expanded, by digest;
 - ``movie``: the movie decoded and expanded on the frame grid by its frames'
@@ -350,6 +350,7 @@ def render(scene_class: type, settings: dict, run: dict) -> dict:
         path = Path(writer.movie_file_path)
         out["forks"] = FORKS[0]
         out["fallback"] = getattr(renderer, "worker_fallback", None)
+        out["frames_drawn"] = getattr(renderer, "frames_drawn", None)
         out["workers"] = [
             {
                 "first": each.first,

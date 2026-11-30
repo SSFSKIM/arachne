@@ -125,6 +125,13 @@ class CairoRenderer:
         whose drawing runs code no record holds, or a thread alive beside
         the render's. ``None`` when it asked for none, or they drew it.
 
+    frames_drawn : str | None
+        How a render that drew asked for workers, or drew on the ``gpu``
+        route, drew its frames, as logged once they are:
+        ``frames drawn: route=<cpu|gpu> workers=<used> asked=<asked>``, with
+        `` fallback="<reason>"`` (:attr:`worker_fallback`) when it asked
+        for workers and drew in its own process (``workers=0``).
+
     A render waits for its scene's record to be complete: each play is
     recorded as the script calls it, keyed and given its segment and its
     section then, and only once the script has ended is the scene's route
@@ -175,6 +182,7 @@ class CairoRenderer:
         self._scene: weakref.ref[Scene] | None = None
         self.drawn_by: tuple[workers.WorkerReport, ...] = ()
         self.worker_fallback: str | None = None
+        self.frames_drawn: str | None = None
         #: Why the render drew before its scene's record was complete, once it
         #: did: the sticky live flag, set by :meth:`_draw_here` alone, and
         #: never cleared within the render.
@@ -308,6 +316,8 @@ class CairoRenderer:
         self._scene = weakref.ref(scene)
         self._running = True
         self._by_workers = False
+        self.drawn_by = ()
+        self.worker_fallback = self.frames_drawn = None
         # A render begins with nothing of another's: an execution again of
         # the same render resumes its own (:meth:`resume`).
         self._live = self._carried = self._route = self._pin = None
@@ -1296,6 +1306,8 @@ class CairoRenderer:
                 self._draw_recorded(scene)
             else:
                 self._stop_waiting()
+        if scene._arachne_timeline.draws:
+            self._report_drawn()
         output = self.file_writer.output_spec
         final = None
         if self.num_plays and (output.is_video or output.is_image_sequence):
@@ -1312,6 +1324,22 @@ class CairoRenderer:
             self.file_writer.save_image(
                 final if self._on_gpu() and final is not None else self.get_frame()
             )
+
+    def _report_drawn(self) -> None:
+        """Say how the render's frames were drawn (:attr:`frames_drawn`),
+        when it asked for workers or drew on the ``gpu`` route: so that a
+        render drawn in its own process is never read as one its workers
+        drew.
+        """
+        asked = config.render_workers
+        route = "gpu" if self._on_gpu() else "cpu"
+        if asked <= 1 and route == "cpu":
+            return
+        line = f"frames drawn: route={route} workers={len(self.drawn_by)} asked={asked}"
+        if asked > 1 and self.worker_fallback is not None:
+            line += f' fallback="{self.worker_fallback}"'
+        self.frames_drawn = line
+        logger.info("%(line)s", {"line": line})
 
     def _refuse(self, record: Any) -> None:
         """Refuse a render as far as its scene has run: for what its code

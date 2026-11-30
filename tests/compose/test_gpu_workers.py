@@ -2,8 +2,9 @@
 own on the run's device (lavapipe in CI): its process names the device
 without using it, so that each worker forked from it opens a device of its
 own and draws what one process draws; a process that has used its device
-draws the render's frames itself. Either way the render draws, and never
-fails for the device its workers inherited.
+draws the render's frames itself. Either way the render draws, never fails
+for the device its workers inherited, and says which it did in the line it
+logs (``frames drawn: ...``).
 """
 
 from __future__ import annotations
@@ -14,6 +15,9 @@ from ..renderer.test_workers import at, renders
 from .conftest import SCENES
 
 SCENE = "BlurredInTwoPlays"
+
+#: Why a process that has used its device draws a worker render itself.
+USED = "this process has used its GPU device, and a worker forked from it can open none"
 
 
 def on_the_device(workers: int, **run) -> dict:
@@ -43,6 +47,8 @@ def test_workers_forked_from_a_render_on_the_device_each_open_their_own(tmp_path
     drew(alone)
     drew(split)
     assert alone["workers"] == []
+    assert alone["frames_drawn"] == "frames drawn: route=gpu workers=0 asked=1"
+    assert split["frames_drawn"] == "frames drawn: route=gpu workers=2 asked=2"
     assert split["fallback"] is None
     assert len(split["workers"]) == 2
     assert split["drawn"] == []
@@ -57,8 +63,10 @@ def test_a_process_that_drew_on_its_device_draws_a_worker_render_itself(tmp_path
     first, again = rendered(tmp_path, "again", [on_the_device(1), on_the_device(2)])
     drew(first)
     drew(again)
-    assert again["fallback"] is not None
-    assert "device" in again["fallback"]
+    assert again["fallback"] == USED
+    assert again["frames_drawn"] == (
+        f'frames drawn: route=gpu workers=0 asked=2 fallback="{USED}"'
+    )
     assert again["workers"] == []
     assert again["movie"]["frames"] == first["movie"]["frames"] == again["drawn"]
 
@@ -73,6 +81,9 @@ def test_a_process_whose_own_code_opened_a_device_draws_a_worker_render_itself(
     (alone,) = rendered(tmp_path, "alone", [on_the_device(1)])
     (used,) = rendered(tmp_path, "used", [on_the_device(2, gpu_used=True)])
     drew(used)
-    assert "device" in used["fallback"]
+    assert used["fallback"] == USED
+    assert used["frames_drawn"] == (
+        f'frames drawn: route=gpu workers=0 asked=2 fallback="{USED}"'
+    )
     assert used["workers"] == []
     assert used["movie"]["frames"] == alone["movie"]["frames"] == used["drawn"]

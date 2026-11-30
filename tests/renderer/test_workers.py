@@ -211,6 +211,9 @@ def test_more_workers_than_plays_take_one_play_each(tmp_path):
     drawn_by_workers(eight, 2)
     assert [(w["first"], w["last"]) for w in eight["workers"]] == [(0, 0), (1, 1)]
     assert eight["movie"]["frames"] == one["drawn"]
+    # The line a render that asked for workers logs: those it used.
+    assert eight["frames_drawn"] == "frames drawn: route=cpu workers=2 asked=8"
+    assert one["frames_drawn"] is None
 
 
 # ── drawn in the render's own process ────────────────────────────────────────
@@ -233,6 +236,9 @@ def test_a_render_the_workers_can_t_draw_is_drawn_in_its_own_process(
     drawn_here(two)
     assert reason in two["fallback"]
     assert two["drawn"] == one["drawn"]
+    assert two["frames_drawn"] == (
+        f'frames drawn: route=cpu workers=0 asked=2 fallback="{two["fallback"]}"'
+    )
 
 
 def test_a_live_camera_is_drawn_in_its_own_process(tmp_path):
