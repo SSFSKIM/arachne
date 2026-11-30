@@ -63,7 +63,7 @@ def test_the_spheres_sit_at_the_benchmark_placements():
         np.testing.assert_allclose(centres, at, atol=1e-12)
 
 
-def test_the_sphere_field_is_n_surfaces_of_the_prototype_resolution():
+def test_the_sphere_field_is_n_fill_only_surfaces_of_the_prototype_resolution():
     source = _built("spheres")
     assert source.count == len(source.mobjects) == COUNTS["spheres"]
     for sphere in source.mobjects:
@@ -71,6 +71,10 @@ def test_the_sphere_field_is_n_surfaces_of_the_prototype_resolution():
         # 8 bands pole to pole by 16 around: the prototype's 8 by 16.
         assert len(sphere.submobjects) == 8 * 16
         assert sphere.width == pytest.approx(2 * sources.SPHERE_RADIUS, rel=0.05)
+        # Fill only, as the core draws a mesh's instances: no face is stroked.
+        for face in sphere.submobjects:
+            assert face.get_stroke_width() == 0
+            assert face.get_fill_opacity() == 1
 
 
 def test_the_arrow_count_is_the_arrows_drawn():

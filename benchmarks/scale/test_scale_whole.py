@@ -7,7 +7,11 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
+import sys
+import time
 from fractions import Fraction
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -19,9 +23,9 @@ import arachne
 SIZE = (64, 36)
 
 
-def _row(frames, ids="1,2") -> list[dict]:
+def _row(frames, ids="1,2", **kwargs) -> list[dict]:
     out = io.StringIO()
-    whole.row(frames, schedule=ids, budget_s=600.0, out=out)
+    whole.row(frames, schedule=ids, out=out, **{"budget_s": 600.0, **kwargs})
     return [json.loads(line) for line in out.getvalue().splitlines()]
 
 
@@ -34,6 +38,7 @@ def test_ce_driver_times_the_camera_capture_in_parts(scene):
     frames = whole.CeFrames(scene, 6, size=SIZE, lib=arachne)
     lines = _row(frames)
     assert [line["kind"] for line in lines[:2]] == ["start", "built"]
+    assert lines[0]["motion"] == whole.MOTION[scene]
     timed = _timed(lines)
     assert [t["frame"] for t in timed] == [1, 2]
     for line in timed:
@@ -83,3 +88,30 @@ def test_arachne_spheres_are_the_authored_record_its_apply_counted():
         assert set(line["parts_s"]) == {"read", "apply", "draw"}
         assert sum(line["parts_s"].values()) == pytest.approx(line["whole_s"], rel=1e-6)
     assert np.asarray(frames.pixels).shape[:2] == (SIZE[1], SIZE[0])
+
+
+def test_the_budget_runs_from_the_launch_given():
+    frames = whole.CeFrames("arrows", 4, size=SIZE, lib=arachne)
+    lines = _row(frames, started_at=time.time() - 600.0)
+    assert lines[0]["launched_s"] >= 600.0
+    assert [line["kind"] for line in lines] == ["start", "built", "stop", "summary"]
+    assert lines[-1]["count"] == 0
+
+
+def test_nothing_numerical_loads_before_a_mode_has_chosen():
+    # The whole-frame mode pins the process and imports its engine first:
+    # Arachne's numeric policy is set as it loads, before NumPy.
+    here = Path(whole.__file__).parent
+    found = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; sys.path.insert(0, sys.argv[1]); import run, whole;"
+            " print(sorted({'numpy', 'arachne', 'manim'} & set(sys.modules)))",
+            str(here),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert found.stdout.strip() == "[]"
