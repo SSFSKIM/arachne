@@ -1,5 +1,8 @@
 //! XF 1.5's source section, read by the oracle itself from `XF.md`'s binary form (the shared XF
-//! reader is handed everything before it alone: it reads the section too, from XF 1.5 on).
+//! reader is handed everything before it alone, as a reader of XF 1.5: it reads the section too).
+//! The oracle reads XF as a reader of 1.5 does (`KNOWN_XF`): whatever a later minor appends after
+//! the section (XF 1.6's corner normals, XF 1.7's members) is skipped unread, and the stream
+//! refuses every frame from such a delta on as `xf_newer` (`stream.rs`).
 //!
 //! A file is split into its deltas here, each read as its own item: the file is refused only for
 //! its magic or its major, and a delta that does not read is refused alone (contract §11). Each
@@ -11,9 +14,9 @@
 //! The object table's `stable_id` and `source` strings are never read here: they are opaque.
 
 use arachne_core::xf::Delta;
-use arachne_core::xf::wire::decode_delta;
+use arachne_core::xf::wire::decode_delta_as;
 
-use crate::stream::StreamCause;
+use crate::stream::{KNOWN_XF, StreamCause};
 
 /// One node of a source path: the writer's token for an object, and its class's index into the
 /// section's class names.
@@ -184,9 +187,11 @@ pub fn read_delta(bytes: &[u8]) -> WireDelta {
         let mut s = Bytes { b: bytes, at: 20 };
         s.u64().unwrap_or(u64::MAX)
     };
+    // The shared reader, as a reader of the minor the oracle knows.
+    let decode = |b: &[u8]| decode_delta_as(b, KNOWN_XF.1);
     let read = (|| {
         if version.1 < 5 {
-            let d = decode_delta(bytes).map_err(|e| ordinary(&e))?;
+            let d = decode(bytes).map_err(|e| ordinary(&e))?;
             return Ok((d, None));
         }
         // The shared reader is given the fields up to the order alone, so that the section is
@@ -195,7 +200,7 @@ pub fn read_delta(bytes: &[u8]) -> WireDelta {
         let at = match order_end(bytes) {
             Ok(at) => at,
             Err(e) => {
-                return Err(match decode_delta(bytes) {
+                return Err(match decode(bytes) {
                     Err(refused) => ordinary(&refused),
                     Ok(_) => Unread::Ordinary {
                         error: "Truncated".into(),
@@ -204,7 +209,7 @@ pub fn read_delta(bytes: &[u8]) -> WireDelta {
                 });
             }
         };
-        let d = decode_delta(&bytes[..at]).map_err(|e| ordinary(&e))?;
+        let d = decode(&bytes[..at]).map_err(|e| ordinary(&e))?;
         let section = read_section(&bytes[at..], &d)?;
         Ok((d, Some(section)))
     })();
