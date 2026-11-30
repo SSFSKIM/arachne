@@ -296,3 +296,39 @@ fn a_shaded_path_under_an_unknown_light_model_is_refused_as_that_alone() {
     let got = reasons(&[wire::encode_delta(&b.delta(1, v))]);
     assert_eq!(got[0], vec![Reason::UnknownLightModel.code()], "{got:?}");
 }
+
+#[test]
+fn a_stroke_drawn_only_at_a_member_s_width_is_owed_under_soft_light() {
+    // The square's block strokes at 0, its members at their own widths: the core draws and lights
+    // the stroke, so it is owed its rule.
+    let mut d = instances(Vec::new(), vec![0.5, 0.5], Vec::new());
+    d.set[0].paint.stroke_width = 0.0;
+    d.set[0].depth.shade_in_3d = true;
+    let got = reasons(&[first_in(shading(SOFT)), wire::encode_delta(&d)]);
+    assert_eq!(got[1], vec![Reason::RuleOwed.code()], "{got:?}");
+}
+
+#[test]
+fn a_later_part_s_gradient_is_the_core_s_refusal_before_an_earlier_prototype_s_owed_rule() {
+    // Prototype 0, the square, is shaded under soft light (owed); part 1 strokes a gradient, which
+    // the core refuses whatever the light: the frame is the core's refusal.
+    let tip = Shape::new(ShapeData::Path {
+        points: rect([-0.5, 0.5], [1.0, 2.0], 1.0),
+    });
+    let paint = PaintBlock {
+        stroke: Paint::Table(Stops::new(vec![OPAQUE_RED; 2]).key()),
+        stroke_width: 1.0,
+        ..PaintBlock::default()
+    };
+    let mut d = instances(
+        vec![Part {
+            shape: tip.key(),
+            paint,
+        }],
+        Vec::new(),
+        vec![tip],
+    );
+    d.set[0].depth.shade_in_3d = true;
+    let got = reasons(&[first_in(shading(SOFT)), wire::encode_delta(&d)]);
+    assert_eq!(got[1], vec![Reason::CoreRefuses.code()], "{got:?}");
+}

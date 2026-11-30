@@ -1036,6 +1036,55 @@ fn a_corner_normals_row_naming_a_slot_the_delta_does_not_set_is_an_invalid_delta
 }
 
 #[test]
+fn an_order_only_delta_s_members_bit_without_member_styles_is_an_invalid_delta() {
+    // The shared reader checks the members bit against each record's member styles whether or not
+    // the delta's bytes go on past its order, and so does the oracle's, for a record the delta
+    // removes as it sets it too: apply would skip that record. A delta of minor 5, 6 or 7 whose
+    // bytes end with its order: its record carries the bit, and the section that would carry its
+    // parts is cut away.
+    let mut styled = members(2);
+    styled.remove = vec![1];
+    let mut plain = styled.clone();
+    plain.set[0].features &= !FEATURE_MEMBERS;
+    body(&mut plain).parts.clear();
+    let plain = wire::encode_delta(&plain);
+    let styled = wire::encode_delta(&styled);
+    let at = plain.len();
+    assert!(
+        styled.len() > at,
+        "the styled delta carries its members past its order"
+    );
+    for minor in [5u16, 6, 7] {
+        let stated = |b: &[u8]| {
+            let mut b = b[..at].to_vec();
+            b[2..4].copy_from_slice(&minor.to_le_bytes());
+            b
+        };
+        let (good, bad) = (stated(&plain), stated(&styled));
+        assert!(wire::decode_delta(&good).is_ok(), "minor {minor}");
+        assert!(
+            wire::decode_delta(&bad).is_err(),
+            "minor {minor}: the shared reader refuses it"
+        );
+        let mut state = State::new();
+        let first = arachne_oracle::source::read_delta(&wire::encode_delta(&held()));
+        state.apply_wire(&first).unwrap();
+        state
+            .apply_wire(&arachne_oracle::source::read_delta(&good))
+            .unwrap();
+        let refused = state
+            .apply_wire(&arachne_oracle::source::read_delta(&bad))
+            .unwrap_err();
+        assert_eq!(refused.reason, Reason::InvalidDelta, "minor {minor}");
+        assert!(
+            refused.detail.contains("members feature bit"),
+            "minor {minor}: {}",
+            refused.detail
+        );
+    }
+}
+
+#[test]
 fn a_part_painted_with_a_gradient_refuses_its_frame_as_the_core_does() {
     // A prototype's paints are read as its record's are: a member's gradient is not drawn.
     let mut d = members(2);
@@ -1051,6 +1100,34 @@ fn a_part_painted_with_a_gradient_refuses_its_frame_as_the_core_does() {
         "{:?}",
         got.refused
     );
+}
+
+#[test]
+fn a_gradient_stroke_is_judged_at_the_widths_its_members_draw_it_at() {
+    // A prototype's gradient is refused where it draws (XF.md): its stroke draws at its members'
+    // widths, where the record carries them, not at its block's.
+    let decided = |block: f64, widths: Vec<f64>| {
+        let mut d = members(2);
+        let two = Stops::new(vec![[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]]);
+        d.set[0].paint.stroke = Paint::Table(two.key());
+        d.set[0].paint.stroke_width = block;
+        body(&mut d).widths = widths;
+        d.upload_paints.push(two);
+        d.order = Some(vec![entry(0), entry(1)]);
+        decide(&[held(), d])
+    };
+    // A block width of 0, a member drawing the stroke at 1: the core's refusal.
+    let got = decided(0.0, vec![1.0, 1.0]);
+    assert_eq!(got.header.status, STATUS_UNABLE);
+    assert_eq!(
+        got.refused[0].reason,
+        Reason::CoreRefuses.code(),
+        "{:?}",
+        got.refused
+    );
+    // A block width of 1, every member drawing prototype 0 at 0: no stroke draws, no refusal.
+    let got = decided(1.0, vec![0.0, 1.0]);
+    assert_eq!(got.header.status, STATUS_DECIDED, "{:?}", got.refused);
 }
 
 #[test]
