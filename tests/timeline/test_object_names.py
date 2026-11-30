@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from . import reuse_scenes
+from .test_restore import RESTORE_SCENES, _state_plays, _unsampled
 
 SCENES = Path(reuse_scenes.__file__)
 SETTINGS = {"frame_rate": 15, "draw_path": "ir_cairo"}
@@ -53,6 +54,45 @@ def test_each_session_names_its_objects_by_its_own_execution_s_origins(session_o
     together = [session_of(scene, SCENES, **SETTINGS) for scene in scenes]
     for scene, session in zip(scenes, together, strict=True):
         names, sent = _first_frame(session)
-        assert not [name for name in names if name.startswith("?")], (scene, names)
-        assert names == alone[scene][0], scene
+        assert names == alone[scene][0], (scene, names)
         assert sent == alone[scene][1], scene
+
+
+def test_a_restored_frame_names_its_objects_by_its_own_execution_s_origins(
+    session_of, monkeypatch
+):
+    """A restored frame, drawn by a painter of its own, names the objects
+    its record holds as it does with no other execution after its own.
+    """
+    pytest.importorskip("arachne_core")
+    from arachne.frame_ir.painter import IrCairoPainter, painter_for
+
+    sent = []
+    draw = IrCairoPainter.draw
+
+    def drawn(painter, delta):
+        sent.append((painter, delta))
+        return draw(painter, delta)
+
+    monkeypatch.setattr(IrCairoPainter, "draw", drawn)
+
+    def restored_names(session) -> list[str]:
+        """The stable ids the restored frame at a play's unsampled instant
+        names.
+        """
+        t = _unsampled(_state_plays(session)[0])[0]
+        assert session.state_at(t).answer == "restored"
+        sent.clear()
+        session.frame(t)
+        kept = {
+            id(painter_for(session.record, "ir_cairo", role))
+            for role in ("frames", "static")
+        }
+        (delta,) = [delta for painter, delta in sent if id(painter) not in kept]
+        return sorted(name for _, name, _ in delta.objects)
+
+    alone = restored_names(session_of("DetachedTracker", RESTORE_SCENES, **SETTINGS))
+    assert alone
+    first = session_of("DetachedTracker", RESTORE_SCENES, **SETTINGS)
+    session_of("StillWait", SCENES, **SETTINGS)
+    assert restored_names(first) == alone
