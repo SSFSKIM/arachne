@@ -80,11 +80,11 @@ from .mobject.text.numbers import *
 from .mobject.text.tex_mobject import *
 from .mobject.text.text_mobject import *
 from .mobject.text.typst_mobject import *
-from .mobject.three_d.coloring import *
 
 # Loaded before the identity freeze, under no public name.
 from .mobject.three_d import _mesh as _mesh
 from .mobject.three_d import meshers as _meshers
+from .mobject.three_d.coloring import *
 from .mobject.three_d.polyhedra import *
 from .mobject.three_d.three_d_utils import *
 from .mobject.three_d.three_dimensions import *
