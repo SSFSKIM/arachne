@@ -66,6 +66,13 @@ class Measured:
         return self.unit.grid
 
     @property
+    def bare(self) -> bool:
+        """A bare image (:mod:`arachne.lint.framed`): asked only whether it
+        is painted over a text.
+        """
+        return self.unit.bare_image
+
+    @property
     def structural(self) -> bool:
         """An axis's line or ticks: what content rides by construction."""
         return self.unit.furniture in ("line", "ticks")
