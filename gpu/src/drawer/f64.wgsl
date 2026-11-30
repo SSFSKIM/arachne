@@ -494,7 +494,7 @@ fn d64_round_toward(a: vec2<u32>, up: bool) -> vec2<u32> {
     return t;
 }
 
-// The exact binary64 value of a non-NaN f32 (Rust `x as f64`).
+// The exact binary64 value of an f32 (Rust `x as f64`).
 fn d_from_f32(f: f32) -> vec2<u32> {
     let b = bitcast<u32>(f);
     let sign = b & 0x80000000u;
@@ -505,7 +505,9 @@ fn d_from_f32(f: f32) -> vec2<u32> {
         return vec2<u32>(s.x, s.y | sign);
     }
     if (e == 255u) {
-        return vec2<u32>(m << 29u, sign | 0x7ff00000u | (m >> 3u));
+        // A NaN is quieted, its payload kept, as x86 and ARM convert it.
+        let q = select(m, m | 0x400000u, m != 0u);
+        return vec2<u32>(q << 29u, sign | 0x7ff00000u | (q >> 3u));
     }
     return vec2<u32>(m << 29u, sign | ((e + 896u) << 20u) | (m >> 3u));
 }

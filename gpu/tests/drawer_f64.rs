@@ -18,8 +18,13 @@
 //! `d_to_f32_up` are the greatest f32 not above the value and the least f32 not below it, with no
 //! subnormal result: as their comments say, a value between 0 and the least normal f32 gives 0 or
 //! that normal, its sign kept. `d_to_f32` truncates toward zero, infinite past the greatest f32
-//! and zero below the least normal, as its comment says; it is not Rust's `as f32`, which rounds
-//! to nearest.
+//! and zero below the least normal, as its comment says; it is not Rust's `as f32`, which rounds to
+//! nearest and which `d_to_f32_rne` is (ties to even, subnormals and overflow included). `d_floor`
+//! and `d_ceil` are Rust's `floor` and `ceil`, signed zeros included; `d_from_f32` is Rust's `as
+//! f64` of an f32 (a NaN quieted, its payload kept, as the x86 runner converts it). The 8-bit
+//! coverage of an f32 area (`byte.wgsl`'s `coverage_byte`, both passes') is the core's
+//! `composite::area_coverage`, on every step's boundary as an f32 and its neighbours (0x3b008080,
+//! just below the first step, among them).
 //!
 //! What a NaN is compared as. Rust leaves the sign and payload of a NaN that arithmetic produces
 //! to the platform, so no Rust result fixes them; the library documents its own rule (at
@@ -40,7 +45,10 @@ use std::time::Instant;
 
 use wgpu::util::DeviceExt;
 
-const F64: &str = include_str!("../src/drawer/f64.wgsl");
+const F64: &str = concat!(
+    include_str!("../src/drawer/f64.wgsl"),
+    include_str!("../src/drawer/byte.wgsl")
+);
 
 /// Cases per function.
 const CASES: usize = 100_000;
@@ -861,6 +869,64 @@ fn gen_f32(r: &mut Rng, edge: &[u64]) -> [u64; 3] {
     }
 }
 
+/// Doubles about f32 rounding boundaries: exactly halfway between two f32 (normal and subnormal),
+/// a binary64 ulp either side, and `gen_f32`'s.
+fn gen_f32_ties(r: &mut Rng, edge: &[u64]) -> [u64; 3] {
+    match r.below(3) {
+        0 => {
+            let m = ((r.word() & 0xF_FFFF) << 32) | (r.word() & 0xE000_0000) | 0x1000_0000;
+            let x = mk(r.bit(), r.range(1023 - 126, 1023 + 127), m);
+            [x.wrapping_add_signed(r.range(-1, 1)), 0, 0]
+        }
+        1 => {
+            // Halfway between two subnormal f32: k + 1/2 times 2^-149.
+            let k = r.word() & 0x7F_FFFF;
+            let x = (k as f64 + 0.5) * pow2(-149);
+            let x = x.to_bits() | (r.bit() << 63);
+            [x.wrapping_add_signed(r.range(-1, 1)), 0, 0]
+        }
+        _ => gen_f32(r, edge),
+    }
+}
+
+/// Doubles at, and a hair from, integers and halves, and `gen_unary`'s.
+fn gen_round(r: &mut Rng, edge: &[u64]) -> [u64; 3] {
+    match r.below(3) {
+        0 => {
+            let v = r.range(-70_000, 70_000) as f64 * 0.5;
+            [v.to_bits().wrapping_add_signed(r.range(-2, 2)), 0, 0]
+        }
+        1 => [(r.unit() * 8.0 - 4.0).to_bits(), 0, 0],
+        _ => gen_unary(r, edge),
+    }
+}
+
+/// f32 words: zeros, subnormals, infinities, NaNs and random values.
+fn gen_f32_word(r: &mut Rng, _: &[u64]) -> [u64; 3] {
+    let w = match r.below(4) {
+        0 => r.pick(&[0, 0x8000_0000, 1, 0x7F_FFFF, 0x80_0000, 0x7F7F_FFFF, 0x7F80_0000, 0xFF80_0000]),
+        1 => r.word() & 0x807F_FFFF,
+        _ => r.word(),
+    };
+    [w, 0, 0]
+}
+
+/// f32 areas about every step of the 8-bit coverage ((k + 1/2) / 255 as an f32 and its
+/// neighbours), 0x3b008080 (just below the first step), the ends, and random words.
+fn gen_area(r: &mut Rng, _: &[u64]) -> [u64; 3] {
+    let w = match r.below(5) {
+        0 | 1 => {
+            let k = r.range(0, 255) as f32;
+            let at = ((k + 0.5) / 255.0).to_bits() as u64;
+            at.wrapping_add_signed(r.range(-3, 3)) & 0xFFFF_FFFF
+        }
+        2 => r.pick(&[0x3b00_8080, 0x3b00_8081, 0x3b00_807f, 0, 0x8000_0000, 0x3f80_0000, 0x3f7f_ffff, 0x7f80_0000, 0x7fc0_0000, 0xbf80_0000, 1]),
+        3 => (r.unit() as f32).to_bits() as u64,
+        _ => r.word(),
+    };
+    [w, 0, 0]
+}
+
 // ------------------------------------------------------------------------------------------
 // The check.
 
@@ -987,4 +1053,12 @@ functions! {
         |a, _, _| f32_word(to_f32_up(f(a))), true;
     d_to_f32: "vec2<u32>(bitcast<u32>(d_to_f32(a)), 0u)", 1, gen_f32,
         |a, _, _| f32_word(to_f32_trunc(f(a))), true;
+    d_to_f32_rne: "vec2<u32>(d_to_f32_rne(a), 0u)", 1, gen_f32_ties,
+        |a, _, _| f32_word(f(a) as f32), true;
+    d_floor: "d_floor(a)", 1, gen_round, |a, _, _| f(a).floor().to_bits(), false;
+    d_ceil: "d_ceil(a)", 1, gen_round, |a, _, _| f(a).ceil().to_bits(), false;
+    d_from_f32: "d_from_f32(bitcast<f32>(a.x))", 1, gen_f32_word,
+        |a, _, _| f64::from(f32::from_bits(a as u32)).to_bits(), false;
+    coverage_byte: "vec2<u32>(coverage_byte(a.x), 0u)", 1, gen_area,
+        |a, _, _| u64::from(arachne_core::composite::area_coverage(f32::from_bits(a as u32))), false;
 }
