@@ -547,8 +547,24 @@ def test_a_gif_s_segments_have_no_gaps():
     assert "bf" not in dict(spec.options)
 
 
-def test_an_encoder_s_threads_are_capped_at_its_share_of_the_cores():
+def test_libx264_s_pinned_threads_are_not_capped():
+    """libx264 runs a fixed count of threads unless the options ask for
+    threads (:data:`~arachne._config.video_encoder.X264_THREADS`): capped
+    at a worker's share, a movie's bytes would follow the host's processors.
+    """
     spec = _mp4()
+    assert with_thread_share(spec, workers=4, cores=8) == spec
+    assert with_thread_share(spec, workers=16, cores=8) == spec
+
+
+def test_another_encoder_s_threads_are_capped_at_its_share_of_the_cores():
+    output = OutputSpec(
+        OutputFormat.WEBM,
+        transparent=False,
+        save_sections=False,
+        fallback_to_still=False,
+    )
+    spec = resolve_video_encoder(output, width=WIDTH, height=HEIGHT, frame_rate=FPS)
     assert dict(with_thread_share(spec, workers=4, cores=8).options)["threads"] == "2"
     assert dict(with_thread_share(spec, workers=3, cores=8).options)["threads"] == "2"
     assert dict(with_thread_share(spec, workers=16, cores=8).options)["threads"] == "1"

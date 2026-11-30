@@ -15,7 +15,10 @@ import av
 from .output import OutputSpec
 
 __all__ = [
+    "X264_THREADS",
     "VideoEncoderSpec",
+    "opened_options",
+    "opened_threads",
     "resolve_video_encoder",
     "to_av_frame_rate",
     "video_encoder_fingerprint",
@@ -44,7 +47,8 @@ _DEFAULT_OPTIONS = {
 
 @dataclass(frozen=True, slots=True)
 class VideoEncoderSpec:
-    """Complete byte-affecting settings for one cached video segment.
+    """Complete byte-affecting settings for one cached video segment, but for
+    the thread settings the engine pins for libx264 (:data:`X264_THREADS`).
 
     With ``gaps``, a run of equal frames is written as one frame that lasts
     the run (a variable frame rate on the frame grid); without, every frame
@@ -310,6 +314,45 @@ _REPORTS_REORDERING = frozenset(
 )
 
 
+#: libx264's threads in every movie: four threads of whole frames
+#: (``thread_count``, ``thread_type``), whatever the host. PyAV opens an
+#: encoder with a thread per processor, as slices, and libx264 then runs a
+#: lookahead thread per slice thread: equal frames came out as other bytes
+#: from one run to the next, and the count followed the host. Frame threads
+#: at a fixed count write the same bytes on every host, as fast as that did.
+#: Threads the options ask for set the count; the lookahead keeps one thread
+#: unless the x264 lists name it (:func:`opened_options`). These are the
+#: encoder's settings, not the options': they are not in the cache identity.
+X264_THREADS = (4, "FRAME")
+_PINNED = frozenset({"libx264", "libx264rgb"})
+_ONE_LOOKAHEAD = "lookahead-threads=1"
+
+
+def opened_threads(spec: VideoEncoderSpec) -> tuple[int, str] | None:
+    """The thread count and kind the encoder of ``spec`` is opened with, if
+    the engine pins them (:data:`X264_THREADS`).
+    """
+    return X264_THREADS if spec.codec in _PINNED else None
+
+
+def opened_options(spec: VideoEncoderSpec) -> dict[str, str]:
+    """The options the encoder of ``spec`` is opened with: its own, and for
+    libx264 one lookahead thread unless the x264 lists name it, joined to
+    ``x264-params`` (:data:`X264_THREADS`).
+    """
+    options = dict(spec.options)
+    if spec.codec not in _PINNED or any(
+        _x264_name(name) == "lookahead-threads"
+        for key in _X264_LISTS
+        if key in options
+        for name, _ in _x264_items(options[key])
+    ):
+        return options
+    params = options.get("x264-params", "").rstrip(":")
+    options["x264-params"] = f"{params}:{_ONE_LOOKAHEAD}" if params else _ONE_LOOKAHEAD
+    return options
+
+
 def _says_when_it_reorders(codec_name: str) -> bool:
     """Whether the encoder's packets come in presentation order unless its
     opened encoder says otherwise.
@@ -331,9 +374,20 @@ def with_thread_share(
     Threads asked for in the options, generic (``threads``) or x264's own,
     are capped too: a count above the share, or ``0`` or ``auto`` (one per
     processor, or more), becomes the share; a count within it is kept. One
-    encoder keeps the settings.
+    encoder keeps the settings, and so does libx264 asked for no threads:
+    its count is pinned (:data:`X264_THREADS`), so that a movie's bytes do
+    not follow the host's processors.
     """
     if workers <= 1:
+        return spec
+    options = dict(spec.options)
+    asked = "threads" in options or any(
+        _x264_name(name) == "threads"
+        for key in _X264_LISTS
+        if key in options
+        for name, _ in _x264_items(options[key])
+    )
+    if not asked and spec.codec in _PINNED:
         return spec
     if cores is None:
         cores = (
@@ -350,7 +404,6 @@ def with_thread_share(
             count = 0  # auto
         return str(share) if count <= 0 or count > share else str(count)
 
-    options = dict(spec.options)
     options["threads"] = capped(options.get("threads"))
     for key in _X264_LISTS:
         if key in options:
