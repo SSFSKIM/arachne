@@ -42,12 +42,15 @@ __all__ = [
     "picture_of",
     "raster_shows",
     "raster_size",
+    "spans",
 ]
 
 import os
 from collections.abc import Callable, Container
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
+
+import numpy as np
 
 if TYPE_CHECKING:
     from arachne.camera.projection import Box
@@ -172,10 +175,19 @@ def in_panel(framed: Mobject, child: Mobject) -> bool:
     return any(getattr(framed, name, None) is child for name in PANEL)
 
 
+def spans(mob: Mobject) -> bool:
+    """Whether ``mob``'s own points span more than one point (any extent at
+    all, in the scene): a member collapsed to a point shows nothing.
+    """
+    points = np.asarray(mob.points, dtype=float)
+    return bool(len(points)) and float(np.ptp(points[:, :2], axis=0).max()) > 0.0
+
+
 def raster_size(mob: Any) -> tuple[int, int] | None:
     """The width and height of the pixels a still image holds; ``None`` for
-    anything else, whose pixels are not read for their size (a clip's are a
-    decoded frame).
+    any other type, whose pixels are not read for their size (a clip's
+    getter decodes a frame, and raises past its clip). The distinction is
+    by type: a still image's getter is not guarded.
     """
     from arachne.mobject.types.image_mobject import ImageMobject
 
@@ -218,7 +230,7 @@ def framed_of(
     sidecar = getattr(framed, "sidecar", None)
     size = sidecar.get("pixel_size") if isinstance(sidecar, dict) else None
     built = getattr(framed, "built_image_height", None)
-    image_shows = image is not None and raster_shows(image)
+    image_shows = image is not None and spans(image) and raster_shows(image)
     if plate is not None and measure.inks(plate):
         source: Mobject | None = plate
     elif image_shows:

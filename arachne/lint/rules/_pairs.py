@@ -121,7 +121,7 @@ def pair_findings(
     ``text_only``.
     """
     pool = measured_units(parts) if among is None else among
-    units = [u for u in pool if u.on(parts.frame)]
+    units = [u for u in pool if u.on(parts.frame) and _panel_asked(parts, u)]
     found: list[Finding] = []
     for a, b in itertools.combinations(units, 2):
         if focus is not None and a.id not in focus and b.id not in focus:
@@ -371,6 +371,17 @@ def _layered(a: Measured, b: Measured) -> bool:
     if depth_b[0] - depth_a[1] > DEPTH_APART:
         return b.leaves[0].order > a.top
     return False
+
+
+def _panel_asked(parts: Parts, unit: Measured) -> bool:
+    """Whether a framed image's panel is asked: under a ThreeDCamera, only
+    when what it is the box of is fixed in the frame, as the image checks
+    ask it (any other unit is).
+    """
+    framed = unit.unit.framed
+    if framed is None or parts.view.camera != "three_d":
+        return True
+    return framed.source in parts.fixed
 
 
 def _over_a_panel(a: Measured, b: Measured) -> bool:
