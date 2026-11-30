@@ -132,6 +132,9 @@ struct Tally {
     /// Core reads of a fragment against another with neither an axis row for the pair nor a row
     /// on its record's plane: counted, so none is skipped unseen.
     unmatched_against: usize,
+    /// Each of those reads: the read fragment's object and layer, and the object of the fragment
+    /// it is read against (none where the oracle draws no fragment for it).
+    unmatched_reads: Vec<(u32, u8, Option<u32>)>,
 }
 
 /// Which of an adjusted stroke's two keys over an `Either` fill a core's key matched.
@@ -300,7 +303,12 @@ fn excesses_of(
                 (Some(row), _) => ("axis", row),
                 (None, Some(row)) => ("plane", *row),
                 (None, None) => {
-                    tally.unmatched_against += (0..16).any(both) as usize;
+                    if (0..16).any(both) {
+                        tally.unmatched_against += 1;
+                        let read = &d.fragments[f as usize];
+                        let other = frag_of(a.other).map(|g| d.fragments[g as usize].object);
+                        tally.unmatched_reads.push((read.object, read.layer, other));
+                    }
                     continue;
                 }
             };
@@ -1319,6 +1327,7 @@ fn a_class_s_measures_are_the_sum_of_its_frames_measured_once_each() {
         either_own: 2,
         either_taken: 3,
         unmatched_against: 0,
+        unmatched_reads: Vec::new(),
     };
     // The class as the walker used to accumulate it, `measure` into the class frame by frame,
     // against the frames measured once each and added.
@@ -1637,10 +1646,21 @@ fn an_arrow_field_of_alternating_members_judges_with_no_mismatch() {
 
     let (excess, tally) = excesses_of("arrow_field", 1, &decided, &pixels);
     assert!(excess.is_empty(), "{excess:#?}");
-    // `unmatched_against` is not held to 0: where a shaft's stroke meets its tip, the core reads the
-    // shaft on the tip's plane and the oracle states no row for that read; the same field drawn as
-    // one path record per member leaves the same reads unmatched, so it is not the members'.
     assert!(tally.own > 1000 && tally.unmatched == 0, "{tally:?}");
+    // Every read the oracle states no row for is a shaft's stroke read against its own arrow's tip
+    // where the two meet: the core reads the shaft on the tip's plane, and the same field drawn as
+    // one path record per member leaves the same reads unmatched, so they are not the members'.
+    // Any other unmatched read fails.
+    const STROKE: u8 = 2;
+    let stray: Vec<_> = tally
+        .unmatched_reads
+        .iter()
+        .filter(|(object, layer, other)| {
+            let shaft = *object >= 400 && (*object - 400).is_multiple_of(2);
+            !(shaft && *layer == STROKE && *other == Some(*object + 1))
+        })
+        .collect();
+    assert!(stray.is_empty(), "{stray:?} of {:?}", tally.unmatched_reads);
 
     let (mut agree, mut mismatch) = (0, Vec::new());
     for (at, report) in core_reports(&pixels) {

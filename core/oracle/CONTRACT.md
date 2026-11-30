@@ -141,7 +141,7 @@ Elsewhere, Cairo's rules that this text relies on are restated in full.
 | `miter_limit_10@1` | 8 | Cairo's miter limit, joints and caps | |
 | `dash_start_least_length@1` | 8 | dashes laid on the whole outline; gaps under 1/512 stroke solid | ✓ |
 | `round_cap_dot@1` | 8 | a face at one spot under a round cap strokes a dot | ✓ |
-| `width_in_scene_units@1` | 8 | a stroke's width never shrinks with depth | |
+| `width_in_scene_units@2` | 8 | a stroke's width never shrinks with depth | |
 | `opaque_drop@1` | 9 | what every sub-sample hides behind an opaque whole cover is dropped | |
 | `unit_merge@1` | 9 | one surface's non-overlapping masks composite as one unit | |
 | `resolve_select@1` | 9 | which resolve a pixel takes | |
@@ -506,15 +506,18 @@ block: `k = 1 + len(parts)` of them. Its member `i` is prototype `i mod k`:
   (§8), its background-stroke width, and its stroke width, which is `widths[i]` where the record
   carries widths and the block's own where it does not;
 - drawn, keyed and judged as that path drawn with that block alone would be, in the record's place
-  in the order, its layers' `sub` `3 i + k`. A member's curve key (`curve_key@1`) reads its own
+  in the order, its layers' `sub` those of the record's `i`-th path (Layers: `3 i` plus the
+  layer's offset 0, 1 or 2, not the prototype count `k`). A member's curve key (`curve_key@1`) reads its own
   widths, not the record's. Members tie in order, each above the one before.
 
 Apply refuses as invalid XF (§11): a members bit (feature bit 2) that disagrees with whether the
 record carries parts or widths, on a record of any kind; widths other than one per placement, or
 one not finite and at least 0; parts where prototype 0 is not a path; a part whose shape is
 neither held nor uploaded, or is not a path; and placements that are not whole groups of `k`. Each
-part's paint block is refused as the record's own block would be in its place (§11's list), so a
-member's gradient is the core's refusal and a shaded part under soft diffuse light is owed.
+prototype's paint block is refused as the record's own block would be in its place (§11's list),
+its stroke at the widest width a member draws it at where the record carries widths: a member's
+gradient is the core's refusal, and a shaded prototype under soft diffuse light is owed. The core's
+refusal of any prototype is the frame's before a rule owed for another.
 
 [Rests on: `instance::path_members`, `instance::prototypes`, `stream::part_refusal`, the instances
 checks of `Stream::apply`; `tests/instances.rs::a_run_of_arrows_draws_what_its_shafts_and_tips_draw_as_records`,
@@ -1795,13 +1798,16 @@ only a cycle of strong edges read from own keys produces (`cycle_own_keys`).
 A path's strokes are kurbo's `stroke` of its outline in frame units, at tolerance `0.1 / s`, then
 mapped (§4).
 
-**`width_in_scene_units@1`.**
+**`width_in_scene_units@2`.**
 
 - The width is CE's stroke width times the view's `cairo_line_width_multiple`, in frame units, as
   Cairo strokes in user space. CE's stroke width is the record's, a face's own (XF 1.3), an
   instances member's own (`instance_members@1`), or a paint blend's mix (`paint_rows@2`).
 - The frame mapping scales it. The perspective never does.
 - A width not above 0, or NaN, draws nothing.
+- **Change from `width_in_scene_units@1`.** @1 took an instances member's stroke width from the
+  record's block. Since XF 1.7 a member strokes at its prototype's block width, or at its own
+  `widths[i]` where the record carries widths; @2 takes that width.
 
 [Rests on: `tests/path.rs::a_stroke_covers_its_outline_at_ces_width`.]
 
@@ -2822,7 +2828,8 @@ oracle refuses each by name and reads none of it in part:
 - **Soft diffuse light on a shaded path or face group** (`XF.md`, Light), an instances record's
   part included: the colour each of its fragments takes, a face group's interpolated over each
   face from its four corners (XF 1.6's corner normals, `corner_normals@1`), a path's taken once at
-  its centroid. Refused as `rule_owed` ("a shaded path or face group under soft diffuse light"). A
+  its centroid. Refused as `rule_owed` ("a shaded path or face group under soft diffuse light"),
+  where the core refuses none of the record: a paint the core refuses is its refusal. A
   mesh under soft diffuse light is §9's. It stays owed because the soft light is an option a scene
   selects, not the default look: CE's light is the default, and the verdict is for it. Under the
   soft light a frame is judged where every shaded record it draws is a mesh, and refused where it

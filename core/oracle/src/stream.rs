@@ -624,27 +624,49 @@ impl State {
             .and_then(|k| self.shapes.get(&k))
             .map(Shape::data);
         let mesh = matches!(prototype, Some(ShapeData::Mesh { .. }));
-        // An instances record's parts (XF 1.7) are refused as its own paint block is, each judged
-        // in the record's place (`instance_members@1`).
-        let parts = match &rec.body {
-            Body::Instances(body) => body.parts.as_slice(),
-            _ => &[],
+        // An instances record's prototypes (XF 1.7, `instance_members@1`): its own paint block and
+        // each part's, each refused as its own record would be in the record's place, its stroke
+        // at the widest width a member draws it at where the record carries widths. A refusal of
+        // the core's, for any prototype, outranks a rule owed for another.
+        let paint = match &rec.body {
+            Body::Instances(body) if !(body.parts.is_empty() && body.widths.is_empty()) => {
+                let k = 1 + body.parts.len();
+                let found: Vec<(Reason, String)> = (0..k)
+                    .filter_map(|p| {
+                        let mut probe = match p.checked_sub(1).map(|j| &body.parts[j]) {
+                            None => rec.clone(),
+                            Some(part) => {
+                                let mut probe = Record::new(rec.kind, rec.slot, rec.object);
+                                probe.geometry.shape_a = Some(part.shape);
+                                probe.geometry.place_a = rec.geometry.place_a;
+                                probe.paint = part.paint.clone();
+                                probe.dash = rec.dash;
+                                probe.depth = rec.depth.clone();
+                                probe.clip = rec.clip;
+                                probe.opacity = rec.opacity;
+                                probe
+                            }
+                        };
+                        if !body.widths.is_empty() {
+                            probe.paint.stroke_width = body
+                                .widths
+                                .iter()
+                                .skip(p)
+                                .step_by(k)
+                                .copied()
+                                .fold(0.0, f64::max);
+                        }
+                        self.paint_refusal(&probe, mesh && p == 0, shading, soft_light)
+                    })
+                    .collect();
+                found
+                    .iter()
+                    .find(|(reason, _)| *reason == Reason::CoreRefuses)
+                    .or(found.first())
+                    .cloned()
+            }
+            _ => self.paint_refusal(rec, mesh, shading, soft_light),
         };
-        let paint = self
-            .paint_refusal(rec, mesh, shading, soft_light)
-            .or_else(|| {
-                parts.iter().find_map(|part| {
-                    let mut probe = Record::new(rec.kind, rec.slot, rec.object);
-                    probe.geometry.shape_a = Some(part.shape);
-                    probe.geometry.place_a = rec.geometry.place_a;
-                    probe.paint = part.paint.clone();
-                    probe.dash = rec.dash;
-                    probe.depth = rec.depth.clone();
-                    probe.clip = rec.clip;
-                    probe.opacity = rec.opacity;
-                    self.paint_refusal(&probe, false, shading, soft_light)
-                })
-            });
         if let Some((reason, what)) = paint {
             return Some(Refusal::of(reason, entry, rec, what));
         }
@@ -758,14 +780,6 @@ impl State {
             }
             return None;
         }
-        if shaded
-            && soft_light
-            && (rec.kind == RecordKind::FaceGroup
-                || drawn(&p.fill, None)
-                || strokes.iter().any(|(rows, w)| drawn(rows, Some(*w))))
-        {
-            return Some((Reason::RuleOwed, OWED_SOFT_LIGHT.into()));
-        }
         if (gradient(&p.fill)
             || strokes
                 .iter()
@@ -787,6 +801,16 @@ impl State {
                 "a dash whose period is not finite and above 0, duty not in (0, 1] or phase \
                  not finite",
             );
+        }
+        // What the core draws and lights by a rule the contract does not state yet, once the core
+        // refuses none of it.
+        if shaded
+            && soft_light
+            && (rec.kind == RecordKind::FaceGroup
+                || drawn(&p.fill, None)
+                || strokes.iter().any(|(rows, w)| drawn(rows, Some(*w))))
+        {
+            return Some((Reason::RuleOwed, OWED_SOFT_LIGHT.into()));
         }
         None
     }

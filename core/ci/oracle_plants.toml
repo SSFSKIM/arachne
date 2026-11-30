@@ -518,6 +518,33 @@ replace = "pub const KNOWN_BITS: u64 = FEATURE_BACKGROUND_IMAGE | FEATURE_PRE_PR
 red = ["owed_reads::a_delta_carrying_members_is_judged_as_every_frame_after_it", "members::each_member_draws_its_prototype_by_its_block_at_its_width"]
 
 [[plant]]
+name = "read-order-only-members-bit"
+item = "§11"
+check = "a delta whose bytes end with its order is read as the reader's minor reads it, the members bit checked"
+file = "core/oracle/src/source.rs"
+find = "return Ok((decode(bytes).map_err(|e| ordinary(&e))?, None));"
+replace = "return Ok((decode_delta_as(bytes, 5).map_err(|e| ordinary(&e))?, None));"
+red = ["stream::an_order_only_delta_s_members_bit_without_member_styles_is_an_invalid_delta"]
+
+[[plant]]
+name = "member-paint-at-member-widths"
+item = "§4, §11"
+check = "instance_members@1: a prototype's paint is refused or owed at the widths its members draw it at"
+file = "core/oracle/src/stream.rs"
+find = "                        if !body.widths.is_empty() {\n                            probe.paint.stroke_width = body"
+replace = "                        if body.widths.is_empty() {\n                            probe.paint.stroke_width = body"
+red = ["stream::a_gradient_stroke_is_judged_at_the_widths_its_members_draw_it_at", "owed_reads::a_stroke_drawn_only_at_a_member_s_width_is_owed_under_soft_light"]
+
+[[plant]]
+name = "member-core-refusal-first"
+item = "§4, §11"
+check = "instance_members@1: the core's refusal of any prototype outranks a rule owed for another"
+file = "core/oracle/src/stream.rs"
+find = ".find(|(reason, _)| *reason == Reason::CoreRefuses)"
+replace = ".find(|(reason, _)| *reason == Reason::RuleOwed)"
+red = ["owed_reads::a_later_part_s_gradient_is_the_core_s_refusal_before_an_earlier_prototype_s_owed_rule"]
+
+[[plant]]
 name = "member-part-paint-refused"
 item = "§4, §11"
 check = "instance_members@1: each part's paint block is refused as the record's own would be"

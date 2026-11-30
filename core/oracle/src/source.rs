@@ -224,12 +224,13 @@ pub fn read_delta_as(bytes: &[u8], minor: u16) -> WireDelta {
                 });
             }
         };
-        let mut d = decode_delta_as(&bytes[..at], 5).map_err(|e| ordinary(&e))?;
         // Bytes that end with the order carry no section, as the shared reader reads them: an
-        // empty delta's writer may state a newer minor and write none.
+        // empty delta's writer may state a newer minor and write none. They are read as a reader
+        // of `minor` reads them, whose checks past XF 1.5 (the members bit's) hold with no section.
         if at == bytes.len() {
-            return Ok((d, None));
+            return Ok((decode(bytes).map_err(|e| ordinary(&e))?, None));
         }
+        let mut d = decode_delta_as(&bytes[..at], 5).map_err(|e| ordinary(&e))?;
         let section = read_section(&bytes[at..], &d)?;
         if minor == 5 {
             return Ok((d, Some(section)));
