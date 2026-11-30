@@ -979,27 +979,29 @@ class Drawing:
         traceback: TracebackType | None,
     ) -> None:
         try:
-            if self._painted_by is not None:
-                self._painted_by.settle()
-        finally:
-            self._painted_by = None
-            for mob, state in self._saved.values():
-                state.install(mob)
-            self._saved.clear()
-            for camera, saved in self._cameras_saved.values():
-                _restore_inputs(camera, saved)
-            self._cameras_saved.clear()
-            for sub_camera, picture in self._pictures_saved.values():
-                sub_camera.pixel_array = picture
-            self._pictures_saved.clear()
             try:
-                self._settle_image_reads()
+                if self._painted_by is not None:
+                    self._painted_by.settle()
             finally:
-                if self._owner is not None:
-                    if self._owning:
-                        self._owning = False
-                        self._owner.__exit__(kind, error, traceback)
-                    self._owner.release()
+                self._painted_by = None
+                for mob, state in self._saved.values():
+                    state.install(mob)
+                self._saved.clear()
+                for camera, saved in self._cameras_saved.values():
+                    _restore_inputs(camera, saved)
+                self._cameras_saved.clear()
+                for sub_camera, picture in self._pictures_saved.values():
+                    sub_camera.pixel_array = picture
+                self._pictures_saved.clear()
+                self._settle_image_reads()
+        finally:
+            # However settling or restoring ends: no owner left entered for a
+            # later render to join.
+            if self._owner is not None:
+                if self._owning:
+                    self._owning = False
+                    self._owner.__exit__(kind, error, traceback)
+                self._owner.release()
 
     def _settle_image_reads(self) -> None:
         """Leave each camera given an image read holding, under the image's
