@@ -206,18 +206,43 @@ def pytest_runtest_makereport(item, call):
         del report.wasxfail
 
 
+#: What each xdist worker found at its session's end, by worker
+#: (:func:`pytest_testnodedown`, on the controller).
+_from_workers: dict[str, list[str]] = {}
+
+
 def pytest_sessionfinish(session, exitstatus):
     """What was snapped after the last test's teardown, or in a session that
-    ran none, fails the session.
+    ran none, fails the session. An xdist worker's exit status is not read by
+    the controller: a worker hands what it found to the controller
+    (``workeroutput``), which fails the run on it.
     """
     problems = _check(unmeasured=False)
-    if problems:
-        session.exitstatus = pytest.ExitCode.TESTS_FAILED
-        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
-        if reporter is not None:
+    workeroutput = getattr(session.config, "workeroutput", None)
+    if workeroutput is not None:
+        workeroutput["point_equality"] = problems
+    found = {"": problems, **_from_workers}
+    if not any(found.values()):
+        return
+    session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if reporter is None:
+        return
+    for worker, made in found.items():
+        if made:
+            where = f", on worker {worker}" if worker else ""
             reporter.write_line(
-                "point equality, outside any test: " + "; ".join(problems), red=True
+                f"point equality, outside any test{where}: " + "; ".join(made),
+                red=True,
             )
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node, error):
+    """On the xdist controller: what a worker found at its session's end."""
+    found = getattr(node, "workeroutput", {}).get("point_equality")
+    if found:
+        _from_workers[node.gateway.id] = list(found)
 
 
 def pytest_report_header(config):
