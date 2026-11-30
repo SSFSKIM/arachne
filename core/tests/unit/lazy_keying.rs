@@ -8,12 +8,13 @@
 //! contributor report and [`Stream::own_shares`] are equal. Two tests a missed fill fails: a lone
 //! line whose share at a pixel differs from its layer's, read through `own_shares`; a near-tie of
 //! two lines whose winner turns on that difference, through the ordinary and the traced resolve.
-//! A third misses the fill at each boundary in turn and shows what those two read change.
+//! A third misses the fill at each boundary in turn and shows what those two read change; a fourth
+//! that a share is made the pixel's only where it is read.
 //!
 //! Unit tests of the core (`composite.rs` includes them): the reference is a test build's alone.
 //! Every draw is on one thread, the calling one, which [`OWN_FILL`] is set on.
 
-use super::{Boundary, OWN_FILL, OwnFill, Rendered};
+use super::{Boundary, OWN_FILL, OWN_FILLS, OwnFill, Rendered};
 use crate::contributors::PixelContributors;
 use crate::depth::Planarity;
 use crate::diagnostics::Pixel;
@@ -527,4 +528,50 @@ fn a_fill_missed_at_a_boundary_changes_what_the_lone_line_and_the_near_tie_read(
         traced(&pair, OwnFill::Missed(Boundary::Trace)) != traced(&pair, OwnFill::Raster),
         "{steps} grid steps apart: a fill missed before the traced resolve leaves its trace"
     );
+}
+
+/// What `draw` gives, and the shares the passes on this thread made the pixel's while it ran.
+fn fills_in<T>(draw: impl FnOnce() -> T) -> (T, usize) {
+    let before = OWN_FILLS.get();
+    let out = draw();
+    (out, OWN_FILLS.get() - before)
+}
+
+/// A share is made the pixel's only where it is read: a lone line's in neither resolve, and once
+/// for each of its fragments the report hands on; of two lines crossing on no plane in common, in
+/// the resolve only where both are on a pixel. The reference makes none.
+#[test]
+fn a_share_is_made_the_pixel_s_only_where_it_is_read() {
+    let view = snapped_view(70.0, -110.0);
+    let lone = stream(&view, &[line_off_sight(&view, 1, 0.0, RED)]);
+    let (_, in_resolve) = fills_in(|| frame(&lone, OwnFill::Lazy));
+    let (_, in_trace) = fills_in(|| traced(&lone, OwnFill::Lazy));
+    assert_eq!(
+        (in_resolve, in_trace),
+        (0, 0),
+        "a lone line's shares made in the resolve and the traced resolve"
+    );
+    let (report, in_report) = fills_in(|| shares(&lone, OwnFill::Lazy));
+    let entries: usize = report.values().map(Vec::len).sum();
+    assert!(
+        entries > 0 && in_report == entries,
+        "{in_report} shares made for a report of {entries}"
+    );
+    let [_, down, _] = axes(&view);
+    let end = |t: f64| -> [f64; 3] { std::array::from_fn(|k| t * down[k]) };
+    let pair = stream(
+        &view,
+        &[
+            line_off_sight(&view, 1, 0.0, RED),
+            line(2, segment(end(-0.8), end(0.8)), BLUE, 6.0),
+        ],
+    );
+    let (_, in_resolve) = fills_in(|| frame(&pair, OwnFill::Lazy));
+    let (_, in_report) = fills_in(|| shares(&pair, OwnFill::Lazy));
+    assert!(
+        in_resolve > 0 && in_resolve < in_report,
+        "the resolve made {in_resolve} shares of two lines crossing, the report {in_report}"
+    );
+    let (_, in_reference) = fills_in(|| drawn(&pair, OwnFill::Raster));
+    assert_eq!(in_reference, 0, "the reference made shares in the passes");
 }
