@@ -1,13 +1,21 @@
-//! The one door to a software adapter, for tests only: no draft and no final is ever drawn on one;
-//! and a count of a compositor's working textures. Nothing outside test code calls it.
+//! The one door to a software adapter, for tests only (no draft and no final is ever drawn on
+//! one), for a compositor and for a drawer; and a count of a compositor's working textures.
+//! Nothing outside test code calls it.
 
 use crate::compositor::{Compositor, OpenError};
 use crate::device::Door;
+use crate::drawer::Drawer;
 
 /// A compositor on a software (CPU-type) adapter, such as Mesa's lavapipe. Its `software()` is
 /// true. Fails with [`OpenError::NoGpu`] when the machine offers no software adapter.
 pub fn software_compositor(width: u32, height: u32) -> Result<Compositor, OpenError> {
     Compositor::open(width, height, Door::Software)
+}
+
+/// A drawer on a software (CPU-type) adapter, such as Mesa's lavapipe: the drawer's tests draw on
+/// it and on nothing else.
+pub fn software_drawer(width: u32, height: u32) -> Result<Drawer, OpenError> {
+    Drawer::open_on(Door::Software, width, height)
 }
 
 /// The working textures a compositor holds: accumulators and effect scratch, of every level and

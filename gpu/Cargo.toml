@@ -39,6 +39,8 @@ lto = "thin"
 
 [dev-dependencies]
 serde_json = "1.0"
+# The core's own test fixtures, which the drawer's tests include by path, compute with it.
+libm = "0.2.16"
 
 [[example]]
 name = "frameset"

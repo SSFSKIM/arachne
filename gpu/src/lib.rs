@@ -19,6 +19,9 @@
 //! adapter. Only a quad's or a window's placement is floating point.
 //! [`Compositor::object_map`] says which pixels each named layer's object covers ([`Footprint`]).
 //!
+//! A [`Drawer`] (the drawer's measurement branch) draws a frame the core has prepared, as the
+//! core draws it ([`drawer`]).
+//!
 //! The ordinary constructor draws only on a GPU (a discrete, integrated or virtual adapter) and
 //! fails with [`OpenError::NoGpu`] otherwise; the one door to a software adapter is
 //! [`testing::software_compositor`], for tests.
@@ -30,6 +33,7 @@ pub mod bench;
 pub mod composite;
 mod compositor;
 mod device;
+pub mod drawer;
 mod effects;
 mod frame;
 mod keys;
@@ -43,6 +47,7 @@ mod python;
 
 pub use compositor::{Compositor, DrawError, OpenError};
 pub use device::{AdapterSummary, ForkedProcess, NoGpu, Pin, adapters};
+pub use drawer::{Arm, DeviceReport, DrawStats, Drawer, Drawn};
 pub use frame::{BILINEAR, Blur, Focus, Frame, Layer, NEAREST, SoftMask, Source};
 pub use keys::{Key, PAINTED_TAG, image_key, painted_from_straight, painted_key};
 pub use object_map::Footprint;

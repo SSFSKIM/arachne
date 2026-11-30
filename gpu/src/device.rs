@@ -196,13 +196,22 @@ pub fn adapters() -> Result<Vec<AdapterSummary>, ForkedProcess> {
         .collect())
 }
 
-/// An opened device and the adapter it is on, shared by every compositor of one door.
+/// An opened device and the adapter it is on, shared by every compositor and drawer of one door.
 #[derive(Clone)]
 pub(crate) struct Opened {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub info: wgpu::AdapterInfo,
+    /// The limits the device was opened with.
     pub limits: wgpu::Limits,
+    /// What the adapter itself offers: its features, its limits, and its downlevel capabilities
+    /// (what a backend below WebGPU's baseline can do: fragment-stage stores among them).
+    pub adapter_features: wgpu::Features,
+    pub adapter_limits: wgpu::Limits,
+    pub downlevel: wgpu::DownlevelCapabilities,
+    /// The drawer's pipelines on this device, made once by the first drawer and shared by the
+    /// rest; a lost device takes them with it.
+    pub drawer: Arc<OnceLock<Arc<crate::drawer::Pipelines>>>,
     /// Set when the device is lost: the next open opens another.
     lost: Arc<AtomicBool>,
 }
@@ -260,7 +269,18 @@ fn request(door: Door) -> Result<Opened, NoGpu> {
             failure: None,
         });
     };
-    let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+    // WebGPU's own default limits, which every WebGPU device guarantees (the drawer's fragment
+    // stage reads seven storage buffers, above the downlevel request's four), where the adapter
+    // offers them, else the downlevel request the compositor has always made (a drawer then
+    // refuses the device by name). Either way with one exception: the texture sides the adapter
+    // itself allows, which the compositor's frames have always been allowed (`using_resolution`);
+    // the drawer draws no frame past WebGPU's 8192.
+    let webgpu = wgpu::Limits::defaults().using_resolution(adapter.limits());
+    let limits = if webgpu.check_limits(&adapter.limits()) {
+        webgpu
+    } else {
+        wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits())
+    };
     let requested = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("arachne-gpu"),
         required_features: wgpu::Features::empty(),
@@ -279,6 +299,10 @@ fn request(door: Door) -> Result<Opened, NoGpu> {
                 queue,
                 info: adapter.get_info(),
                 limits,
+                adapter_features: adapter.features(),
+                adapter_limits: adapter.limits(),
+                downlevel: adapter.get_downlevel_capabilities(),
+                drawer: Arc::new(OnceLock::new()),
                 lost,
             })
         }

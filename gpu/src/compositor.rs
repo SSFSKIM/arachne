@@ -60,6 +60,9 @@ pub enum OpenError {
     InvalidSize(String),
     /// This process was forked after its parent first used this build: nothing was opened.
     ForkedProcess(ForkedProcess),
+    /// The adapter lacks what a drawer needs (WebGPU's default limits, stores from the fragment
+    /// stage, storage reads from the vertex stage), each named.
+    Incapable(String),
 }
 
 impl fmt::Display for OpenError {
@@ -68,6 +71,7 @@ impl fmt::Display for OpenError {
             OpenError::NoGpu(no_gpu) => no_gpu.fmt(f),
             OpenError::InvalidSize(what) => f.write_str(what),
             OpenError::ForkedProcess(forked) => forked.fmt(f),
+            OpenError::Incapable(what) => f.write_str(what),
         }
     }
 }
