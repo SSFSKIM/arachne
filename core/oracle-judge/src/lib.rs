@@ -33,6 +33,24 @@ use arachne_oracle::stream::{Reason, State};
 
 use read::{Reading, Thresholds};
 
+/// The oracle's contract as the program was built with it (`core/oracle/CONTRACT.md`).
+pub const CONTRACT: &[u8] = include_bytes!("../../oracle/CONTRACT.md");
+
+/// What the program was built from, as `identity` prints it: the git commit (40 hex digits, or
+/// `unknown` outside a git checkout), whether tracked files differed from it, and the SHA-256 of
+/// the contract it carries ([`CONTRACT`]).
+pub fn identity() -> json::Json {
+    use json::Json;
+    Json::obj([
+        ("revision", Json::str(env!("ARACHNE_ORACLE_JUDGE_REVISION"))),
+        (
+            "dirty",
+            Json::Bool(env!("ARACHNE_ORACLE_JUDGE_DIRTY") == "true"),
+        ),
+        ("contract_sha256", Json::str(sha256::hex(CONTRACT))),
+    ])
+}
+
 /// Why a frame was not judged, as a file names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refused {

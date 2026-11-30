@@ -5,9 +5,11 @@
 //! arachne-oracle-judge frames --xf <stream.xf> --frames <frames.json> --seqs <a,b,...> --out <dir>
 //!                             [--aid] [--cluster-share <f>] [--strong-delta <n>]
 //! arachne-oracle-judge probes --out <dir> [--aid] [--cluster-share <f>] [--strong-delta <n>]
+//! arachne-oracle-judge identity
 //! ```
 //!
-//! Exit 0 when every asked frame has its files, 2 on a usage or input error.
+//! Exit 0 when every asked frame has its files, 2 on a usage or input error. `identity` prints
+//! one JSON line, what the binary was built from (`arachne_oracle_judge::identity`), and exits 0.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -19,7 +21,8 @@ use arachne_oracle_judge::{Asked, Outcome, files, judge_probes, judge_stream};
 
 const USAGE: &str = "usage: arachne-oracle-judge frames --xf <stream.xf> --frames <frames.json> \
 --seqs <a,b,...> --out <dir> [--aid] [--cluster-share <f>] [--strong-delta <n>]\n       \
-arachne-oracle-judge probes --out <dir> [--aid] [--cluster-share <f>] [--strong-delta <n>]";
+arachne-oracle-judge probes --out <dir> [--aid] [--cluster-share <f>] [--strong-delta <n>]\n       \
+arachne-oracle-judge identity";
 
 #[derive(Default)]
 struct Args {
@@ -109,7 +112,15 @@ fn digests(path: &std::path::Path) -> Result<BTreeMap<u64, Vec<String>>, String>
 }
 
 fn run() -> Result<(), String> {
-    let a = parse(std::env::args().skip(1))?;
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("identity") {
+        if args.nth(1).is_some() {
+            return Err(USAGE.into());
+        }
+        println!("{}", arachne_oracle_judge::identity().text());
+        return Ok(());
+    }
+    let a = parse(args)?;
     let out = a.out.as_ref().unwrap();
     if a.command == "probes" {
         let summary = judge_probes(out, a.aid, &a.thresholds)?;

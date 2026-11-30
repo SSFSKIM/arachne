@@ -23,7 +23,16 @@ core stream, has the core draw and trace each frame, and reads the trace.
 arachne-oracle-judge frames --xf <stream.xf> --frames <frames.json> --seqs <a,b,...> --out <dir>
                             [--aid] [--cluster-share <f>] [--strong-delta <n>]
 arachne-oracle-judge probes --out <dir> [--aid] [--cluster-share <f>] [--strong-delta <n>]
+arachne-oracle-judge identity
 ```
+
+`identity` prints one JSON line, what the binary was built from, and exits 0:
+`{"revision": "<40-hex commit>", "dirty": <bool>, "contract_sha256": "<hex>"}`. `revision` is the
+commit the checkout's HEAD named at build time (`unknown` outside a git checkout), `dirty` whether
+tracked files differed from it then, and `contract_sha256` the SHA-256 of `core/oracle/CONTRACT.md`
+as compiled into the binary. `build.rs` reads the first two with git and runs again when HEAD, the
+index, the contract or a compiled source changes. A caller binding its results to the contract
+compares these with its own checkout, and refuses `unknown`, `dirty: true` or another digest.
 
 Exit 0 when every asked frame has its files, 2 on a usage or input error (a stream that does not
 read, a seq the stream or `frames.json` does not hold). `--cluster-share` and `--strong-delta` are
