@@ -66,6 +66,7 @@ from .framed import (
     is_display,
     is_framed,
     picture_of,
+    spans,
 )
 from .leaf_memo import Lays, LeafMemo, Placed, Viewing
 
@@ -496,9 +497,11 @@ class _Members:
         return max((box[3] - box[1] for box in self._boxes(mob)), default=0.0)
 
     def inks(self, mob: Mobject) -> bool:
+        # A member that paints shows only where it spans more than one point:
+        # one collapsed to a point paints nothing a viewer sees.
         for member in mob.get_family():
             kind = draw_kind(member)
-            if not len(member.points) or kind is None:
+            if not len(member.points) or kind is None or not spans(member):
                 continue
             fill, stroke, width = _paint(member, kind)
             if fill > 0 or (stroke > 0 and width > 0):

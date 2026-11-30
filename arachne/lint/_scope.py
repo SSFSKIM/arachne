@@ -70,14 +70,23 @@ def named_by(unit: Measured, mobs: Iterable[Animated]) -> bool:
 
 def asked(parts: Parts, units: Iterable[Measured]) -> list[Measured]:
     """``units``, less what a ThreeDCamera projects: only what it keeps
-    fixed in the frame (the unit, or a leaf of it, fixed) is asked there.
+    fixed in the frame (:func:`fixed_in_frame`) is asked there.
     """
     if parts.view.camera != "three_d":
         return list(units)
     fixed = parts.fixed
-    return [
-        u for u in units if u.id in fixed or any(leaf.id in fixed for leaf in u.leaves)
-    ]
+    return [u for u in units if fixed_in_frame(u, fixed)]
+
+
+def fixed_in_frame(unit: Measured, fixed: frozenset[str]) -> bool:
+    """Whether ``unit`` is in a ThreeDCamera's fixed layer (``fixed``, its
+    stable ids): the unit or a leaf of it; a framed image's panel by what it
+    is the box of (:attr:`~arachne.lint.framed.Framed.source`).
+    """
+    framed = unit.unit.framed
+    if framed is not None:
+        return framed.source in fixed
+    return unit.id in fixed or any(leaf.id in fixed for leaf in unit.leaves)
 
 
 def _capture(play: PlayRecord, at: str) -> Capture | None:

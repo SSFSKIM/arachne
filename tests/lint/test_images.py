@@ -417,3 +417,23 @@ def test_pixels_are_counted_on_the_frame_s_1080_rows_in_portrait(session_of):
     [found] = [f for f in lint(session, rules="armed").findings if f.code in IMAGE]
     assert found.detail["aspect"] == "small"
     assert found.detail["height_px"] == pytest.approx(12.15, abs=0.2)
+
+
+# -- one geometry for the panel, and paint that shows --------------------------------
+
+
+def test_a_turned_unplated_panel_covers_text_inside_its_corners(run):
+    assert "occlusion.glyph" in _codes(run("UnplatedTurnedOverText"))
+
+
+def test_hold_an_image_slid_inside_its_plate_does_not_leave(run):
+    assert "clip.frame_edge" not in _codes(run("HoldImageSlidOverItsPlate"))
+
+
+def test_a_plate_collapsed_to_a_point_does_not_show(run):
+    assert "clip.frame_edge" in _codes(run("PlateCollapsedImageCrossing"))
+
+
+def test_a_credit_collapsed_to_a_point_is_invisible(run):
+    found = _images(run("CreditCollapsed"))
+    assert [f.detail["aspect"] for f in found] == ["invisible"]

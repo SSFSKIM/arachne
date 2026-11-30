@@ -72,10 +72,24 @@ class Measured:
 
     @cached_property
     def region(self) -> bool:
-        """Held to boxes: a text, or a shape filled in every leaf (by its
-        fill's first row, over at least one reference pixel's area).
+        """Held to boxes: a text, a framed image's panel (opaque, the box
+        its plate or image shows, :attr:`panel`), or a shape filled in every
+        leaf (by its fill's first row, over at least one reference pixel's
+        area).
         """
-        return self.text or all(self._filled(leaf) for leaf in self.leaves)
+        if self.text or self.panel is not None:
+            return True
+        return all(self._filled(leaf) for leaf in self.leaves)
+
+    @property
+    def panel(self) -> Box | None:
+        """A framed image's panel: the box its plate shows, else its image
+        (:attr:`~arachne.lint.framed.Framed.box`), which it is measured by;
+        ``None`` for any other unit. Its leaves still say where it is
+        painted.
+        """
+        framed = self.unit.framed
+        return framed.box if framed is not None else None
 
     def _filled(self, leaf: Leaf) -> bool:
         if leaf.first_fill_opacity <= 0:
@@ -84,7 +98,9 @@ class Measured:
 
     @cached_property
     def outer(self) -> Box:
-        """The box of its anchors."""
+        """The box of its anchors; a panel's own box."""
+        if self.panel is not None:
+            return self.panel
         box = anchor_box(self.leaves)
         assert box is not None
         return box
@@ -105,6 +121,8 @@ class Measured:
         leaf's (a text's glyphs, a filled shape's pieces), or its own when
         it has one leaf.
         """
+        if self.panel is not None:
+            return [self.panel]
         if self.text or len(self.leaves) > 1:
             return [leaf.screen_box for leaf in self.leaves]
         return [self.outer]
@@ -112,7 +130,7 @@ class Measured:
     @cached_property
     def marker(self) -> bool:
         """A filled shape small enough to mark a point, not axis furniture."""
-        if self.text or not self.region or self.furniture:
+        if self.text or not self.region or self.furniture or self.panel is not None:
             return False
         x0, y0, x1, y1 = union([leaf.screen_box for leaf in self.leaves])
         return x1 - x0 <= MARKER_SIZE and y1 - y0 <= MARKER_SIZE
@@ -205,6 +223,9 @@ def _gather(parts: Parts) -> list[Measured]:
         if not _extended(leaves):
             continue
         unit = entry["unit"]
+        if unit.framed is not None and unit.framed.box is None:
+            # A framed image none of whose panel shows lays no panel.
+            continue
         units.append(
             Measured(
                 unit,
