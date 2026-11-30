@@ -211,6 +211,12 @@ def test_more_workers_than_plays_take_one_play_each(tmp_path):
     drawn_by_workers(eight, 2)
     assert [(w["first"], w["last"]) for w in eight["workers"]] == [(0, 0), (1, 1)]
     assert eight["movie"]["frames"] == one["drawn"]
+    # The line a render that asked for workers logs: those it used.
+    line = "frames drawn: route=cpu workers=2 asked=8"
+    assert eight["frames_drawn"] == line
+    assert eight["logged"] == [["INFO", line]]
+    assert one["frames_drawn"] is None
+    assert one["logged"] == []
 
 
 # ── drawn in the render's own process ────────────────────────────────────────
@@ -233,6 +239,37 @@ def test_a_render_the_workers_can_t_draw_is_drawn_in_its_own_process(
     drawn_here(two)
     assert reason in two["fallback"]
     assert two["drawn"] == one["drawn"]
+    line = f'frames drawn: route=cpu workers=0 asked=2 fallback="{two["fallback"]}"'
+    assert two["frames_drawn"] == line
+    assert two["logged"] == [["INFO", line]]
+
+
+def test_a_render_that_fails_once_its_workers_drew_says_nothing_of_them(tmp_path):
+    """The workers drew every frame, and the movie then failed to be
+    finished: the render raises, and logs no line of how its frames were
+    drawn.
+    """
+    (found,) = renders(tmp_path, "Steps", [{**at(2), "fail_finish": True}])
+    assert found["error"] == "the movie could not be finished"
+    assert len(found["workers"]) == 2
+    assert found["frames_drawn"] is None
+    assert found["logged"] == []
+
+
+def test_a_render_with_nothing_for_its_workers_says_so(tmp_path):
+    """Every play skipped: the workers asked for draw nothing, and the line
+    says why, never a render drawn here with no reason.
+    """
+    (found,) = renders(tmp_path, "AllSkipped", [at(2)])
+    assert found["error"] is None, found["error"]
+    assert found["workers"] == []
+    assert found["drawn"] == []
+    line = (
+        "frames drawn: route=cpu workers=0 asked=2"
+        ' fallback="no play has a frame to draw"'
+    )
+    assert found["frames_drawn"] == line
+    assert found["logged"] == [["INFO", line]]
 
 
 def test_a_live_camera_is_drawn_in_its_own_process(tmp_path):
@@ -250,6 +287,7 @@ def test_a_gif_is_drawn_in_its_own_process(tmp_path):
 
 def test_a_thread_alive_at_fork_time_is_refused(tmp_path):
     held, free = renders(tmp_path, "Steps", [{**at(2), "thread": True}, at(2)])
+    assert held["logged"] == [["INFO", held["frames_drawn"]]]
     drawn_here(held)
     assert "thread" in held["fallback"]
     assert "held" in held["fallback"]

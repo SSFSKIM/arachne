@@ -443,6 +443,18 @@ class Sectioned(Scene):
         self.play(FadeIn(Circle()), run_time=0.2)
 
 
+class BlurredInTwoPlays(Scene):
+    """A blurred circle faded in, then moved: two plays on the ``gpu``
+    route.
+    """
+
+    def construct(self):
+        circle = Circle()
+        set_layer(circle, LayerSpec(blur=0.2))
+        self.play(FadeIn(circle), run_time=0.2)
+        self.play(circle.animate.shift(RIGHT), run_time=0.2)
+
+
 class SectionedBlur(Scene):
     """A play, then a second section whose play fades in a blurred circle."""
 

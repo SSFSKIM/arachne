@@ -32,7 +32,11 @@ SMALL = {"pixel_width": 96, "pixel_height": 54, "frame_rate": 15}
 if importlib.util.find_spec("arachne_gpu") is None:
     # These draw on a device: the software adapter, through the GPU build's
     # testing door.
-    collect_ignore = ["test_gpu_session.py", "test_gpu_render.py"]
+    collect_ignore = [
+        "test_gpu_session.py",
+        "test_gpu_render.py",
+        "test_gpu_workers.py",
+    ]
 
 #: A pin no device here has.
 PIN = {
@@ -62,6 +66,15 @@ class _Door:
 def no_gpu(monkeypatch):
     """This process as one on a host with no GPU."""
     monkeypatch.setattr(device, "door", _Door(None))
+
+
+@pytest.fixture
+def unused_device(monkeypatch):
+    """This process as one that has not used its GPU device
+    (:func:`arachne.compose.device.in_use`): a door of a test opens none,
+    whatever an earlier test's door did here.
+    """
+    monkeypatch.setattr(device, "_used", False)
 
 
 @pytest.fixture

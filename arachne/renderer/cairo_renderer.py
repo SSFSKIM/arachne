@@ -125,6 +125,15 @@ class CairoRenderer:
         whose drawing runs code no record holds, or a thread alive beside
         the render's. ``None`` when it asked for none, or they drew it.
 
+    frames_drawn : str | None
+        How a render that asked for workers, or drew on the ``gpu`` route,
+        drew its frames, as logged once every one is drawn and written (a
+        render that raises logs none):
+        ``frames drawn: route=<cpu|gpu> workers=<used> asked=<asked>``, with
+        `` fallback="<reason>"`` when it asked for workers and none drew
+        (``workers=0``): its :attr:`worker_fallback`, or that nothing was
+        left for them to draw.
+
     A render waits for its scene's record to be complete: each play is
     recorded as the script calls it, keyed and given its segment and its
     section then, and only once the script has ended is the scene's route
@@ -175,6 +184,7 @@ class CairoRenderer:
         self._scene: weakref.ref[Scene] | None = None
         self.drawn_by: tuple[workers.WorkerReport, ...] = ()
         self.worker_fallback: str | None = None
+        self.frames_drawn: str | None = None
         #: Why the render drew before its scene's record was complete, once it
         #: did: the sticky live flag, set by :meth:`_draw_here` alone, and
         #: never cleared within the render.
@@ -308,6 +318,10 @@ class CairoRenderer:
         self._scene = weakref.ref(scene)
         self._running = True
         self._by_workers = False
+        #: How many workers the render asked for, as it began.
+        self._asked = config.render_workers
+        self.drawn_by = ()
+        self.worker_fallback = self.frames_drawn = None
         # A render begins with nothing of another's: an execution again of
         # the same render resumes its own (:meth:`resume`).
         self._live = self._carried = self._route = self._pin = None
@@ -315,7 +329,7 @@ class CairoRenderer:
         self._painted = []
         # Nothing waits before the script begins (:meth:`begin_script`).
         self._deferred = None
-        if config.render_workers > 1:
+        if self._asked > 1:
             reason = self._no_workers(self.file_writer.output_spec)
             if reason is None:
                 self._by_workers = True
@@ -341,7 +355,7 @@ class CairoRenderer:
         self.worker_fallback = reason
         logger.info(
             "Drawn in this process, not by %(n)s workers: %(reason)s.",
-            {"n": config.render_workers, "reason": reason},
+            {"n": self._asked, "reason": reason},
         )
 
     @property
@@ -508,7 +522,8 @@ class CairoRenderer:
     ) -> Drawing:
         """The drawing frames of ``record`` are drawn with on the ``gpu``
         route, under ``drawing``: a stack on this process's device (opened
-        at its first frame; a forked worker opens its own).
+        at its first frame; a forked worker opens its own), which must be
+        the device the render was pinned to (else :class:`.PinMoved`).
         """
         from ..compose import device
         from ..compose.stack import Stack
@@ -518,6 +533,9 @@ class CairoRenderer:
         opened = device.compositor(camera.pixel_width, camera.pixel_height)
         if opened is None:
             raise routing.GpuRequired(self._route.capabilities)
+        if self._pin is not None and dict(opened.pin) != self._pin:
+            # Nothing is drawn under keys naming a device that did not draw.
+            raise device.PinMoved(self._pin, opened.pin)
         # A stack's drawing takes no frame from ``reuse`` and keeps none in it.
         return Drawing(
             record,
@@ -881,7 +899,9 @@ class CairoRenderer:
         encoded into a stream of its own by a worker forked for it, the
         streams joined in play order as the render finishes. A render with
         one play to draw, a camera whose drawing runs code no record holds,
-        or a thread alive beside this one draws them here instead. Its
+        a thread alive beside this one, or on the ``gpu`` route a process
+        that has used its device (:func:`.compose.device.in_use`), from
+        which a forked worker can open none, draws them here instead. Its
         plays are drawn with caching off, so none is found in the cache, and
         each is looked up first.
         """
@@ -891,7 +911,7 @@ class CairoRenderer:
             return
         gaps = self.file_writer.video_encoder.gaps
         costs = [1 if gaps and each.play.held else len(each.frames) for each in drawn]
-        spans = workers.ranges(costs, config.render_workers)
+        spans = workers.ranges(costs, self._asked)
         reason = self._refused_by_workers(scene, len(spans))
         if reason is None:
             # The render's encoders are all done, and the progress bars'
@@ -905,6 +925,16 @@ class CairoRenderer:
                     "a thread other than the render's is alive, beside which"
                     f" no worker is forked: {', '.join(alive)}"
                 )
+            elif self._on_gpu():
+                from ..compose import device
+
+                if device.in_use():
+                    # Its device was used here (by an earlier render, or
+                    # code of its own), and a forked worker can open none.
+                    reason = (
+                        "this process has used its GPU device, and a worker"
+                        " forked from it can open none"
+                    )
         if reason is not None:
             self._fall_back(reason)
             self._draw_in_order(scene, deferred, looked)
@@ -925,9 +955,12 @@ class CairoRenderer:
                 # The core refused a frame: the render draws the scene on
                 # Cairo instead, as it would have had it drawn it here.
                 raise Unable(failed.message) from failed
-            if isinstance(failed.error, routing.refusals.Refusal):
+            from ..compose.device import PinMoved
+
+            if isinstance(failed.error, (routing.refusals.Refusal, PinMoved)):
                 # A worker could not draw on the route (its device would not
-                # open): the render's own refusal, as raised there.
+                # open, or opened on another adapter than the pin's): the
+                # render's own failure, as raised there.
                 raise failed.error from failed
             raise
         except BaseException:
@@ -1258,6 +1291,11 @@ class CairoRenderer:
         if route.name == "gpu":
             from ..compose import device
 
+            if self._by_workers:
+                # The device is named in a child forked from this process,
+                # which keeps no thread beside the render's (the bars'
+                # monitor starts again with the next bar).
+                _stop_progress_monitor()
             pin = device.pin()
             if pin is None:
                 raise routing.GpuRequired(route.capabilities)
@@ -1290,6 +1328,31 @@ class CairoRenderer:
             self.file_writer.save_image(
                 final if self._on_gpu() and final is not None else self.get_frame()
             )
+        # Once every frame is drawn and written: a render that raised says
+        # nothing of how it drew.
+        if scene._arachne_timeline.draws:
+            self._report_drawn()
+
+    def _report_drawn(self) -> None:
+        """Say how the render's frames were drawn (:attr:`frames_drawn`),
+        when it asked for workers (as its render began) or drew on the
+        ``gpu`` route: so that a render drawn in its own process is never
+        read as one its workers drew.
+        """
+        asked = self._asked
+        route = "gpu" if self._on_gpu() else "cpu"
+        if asked <= 1 and route == "cpu":
+            return
+        line = f"frames drawn: route={route} workers={len(self.drawn_by)} asked={asked}"
+        if asked > 1 and not self.drawn_by:
+            reason = self.worker_fallback
+            if reason is None:
+                # Asked for, and no reason to draw here: nothing was left for
+                # them to draw.
+                reason = "no play has a frame to draw"
+            line += f' fallback="{reason}"'
+        self.frames_drawn = line
+        logger.info("%(line)s", {"line": line})
 
     def _refuse(self, record: Any) -> None:
         """Refuse a render as far as its scene has run: for what its code

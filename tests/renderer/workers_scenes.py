@@ -118,6 +118,17 @@ class OnePlay(Scene):
         self.play(dot.animate.shift(RIGHT), run_time=0.6)
 
 
+class AllSkipped(Scene):
+    """Two plays, both in a section skipped: no frame is drawn."""
+
+    def construct(self):
+        self.next_section("skipped", skip_animations=True)
+        square = Square()
+        self.add(square)
+        self.play(square.animate.shift(RIGHT), run_time=0.2)
+        self.play(square.animate.shift(LEFT), run_time=0.2)
+
+
 class Pairs(Scene):
     """Two short plays."""
 
