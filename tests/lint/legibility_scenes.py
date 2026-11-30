@@ -637,11 +637,12 @@ class FixedLabelOverAProjectedPicture(ThreeDScene):
 class StrokedHUnderAStill(Scene):
     """An opaque picture drawn over the whole of a large H that is only
     outlined, by a stroke so narrow that no point of a grid across the
-    letter's box falls on it.
+    letter's box falls on it. It is scaled up once drawn: a text set that
+    large draws no glyph on every host.
     """
 
     def construct(self):
-        letter = Text("H", font_size=380)
+        letter = Text("H", font_size=200).scale(1.9)
         letter.set_fill(opacity=0).set_stroke(WHITE, width=2)
         self.add(letter, picture(field(128), height=4.0).move_to(letter))
         self.wait(0.25)
