@@ -1634,6 +1634,42 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Test builds only: where the own shares strokes carry ([`Fragment::own`]) are made the pixel's.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnFill {
+    /// The code's own.
+    Lazy,
+    /// The tests' reference: the raster makes every fragment's as it makes the fragment.
+    Raster,
+    /// A missed fill, injected: as the code's own, but nothing is filled at the boundary named.
+    Missed(Boundary),
+}
+
+/// Test builds only: a place where the passes read a stroke's own share ([`OwnFill::Missed`]).
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Boundary {
+    /// [`TransparentPass::resolve`], before it orders a pixel.
+    Resolve,
+    /// [`TransparentPass::trace_pixels`], before it orders a pixel.
+    Trace,
+    /// [`TransparentPass::visit_pixels`], before it hands a pixel to its callback.
+    Visit,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The fill a draw on this thread takes: a draw on one thread runs on the calling one.
+    pub(crate) static OWN_FILL: std::cell::Cell<OwnFill> =
+        const { std::cell::Cell::new(OwnFill::Lazy) };
+}
+
+/// The lazy fill held to the fill at the raster: the core's unit tests, kept with its tests.
+#[cfg(test)]
+#[path = "../tests/unit/lazy_keying.rs"]
+mod lazy_keying;
+
 /// [`resolve_pixel`], recording in `trace`, when given, what it composited. Nothing it
 /// composites depends on the trace.
 // The sub-sample `k` indexes each fragment's coverage and depth rows.
