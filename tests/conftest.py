@@ -47,8 +47,25 @@ def _snapping_keeps_ces_point_equality():
     assert not found, f"(points, coordinates, boundaries) decided otherwise: {found}"
 
 
+def _numeric() -> str:
+    """The numeric policy as the loaded libraries report it."""
+    found = arachne.numeric_policy.in_force()
+    if found["policy"] is None:
+        return f"none on {found['machine']}"
+    if found["differences"]:
+        return "NOT in force: " + "; ".join(found["differences"])
+    kernels = sorted({b["kernel"] for b in found["blas"]})
+    return (
+        f"in force ({', '.join(kernels)} kernel, NumPy uses"
+        f" {', '.join(found['numpy']['enabled']) or 'its baseline only'})"
+    )
+
+
 def pytest_report_header(config):
-    return f"\nCairo Version: {cairo.cairo_version()}\nCPU: {_cpu()}"
+    return (
+        f"\nCairo Version: {cairo.cairo_version()}\nCPU: {_cpu()}"
+        f"\nNumeric policy: {_numeric()}"
+    )
 
 
 def pytest_addoption(parser):
