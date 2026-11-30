@@ -6,7 +6,8 @@ use arachne_core::stream::Stream;
 use arachne_core::xf::*;
 
 /// `(name, width, height, stream)` for every state: each frame of every class probe, the mesh
-/// scenes, the instances scenes, a frame placing a camera-facing label among sheets, a frame with
+/// scenes, the instances scenes, a frame placing a camera-facing label among sheets, a sphere's
+/// faces lit across by the soft light, a square filled with a linear gradient, a frame with
 /// a record fixed in frame and an image (the overlay's), a frame refused whole, and the XF
 /// samples' states (some of which drawing refuses).
 pub fn every_state() -> Vec<(String, u32, u32, Stream)> {
@@ -35,6 +36,8 @@ pub fn every_state() -> Vec<(String, u32, u32, Stream)> {
         stream.set_label_placement(placed);
         out.push((format!("label-placed-{placed}"), 160, 90, stream));
     }
+    out.push(("soft-sphere".into(), 192, 108, soft_sphere()));
+    out.push(("gradient".into(), 64, 36, gradient()));
     out.push(("overlay".into(), 64, 36, overlaid()));
     out.push(("refused".into(), 16, 9, refused()));
     let mut stream = Stream::new();
@@ -185,5 +188,82 @@ fn refused() -> Stream {
         arachne_core::probes::first_delta(flat_view(16, 9, [0.0, 0.0, 0.0, 1.0]), &[(a, ra)], &[1]);
     let mut stream = Stream::new();
     stream.apply(&d).expect("the refused frame's delta applies");
+    stream
+}
+
+/// CE's `Sphere` of 8 by 4 faces in the soft light, each face lit across by its corners' shares.
+fn soft_sphere() -> Stream {
+    let (nu, nv) = (8usize, 4usize);
+    let step = |i: usize, n: usize, hi: f64| if i == n { hi } else { i as f64 * hi / n as f64 };
+    let at = |u: f64, v: f64| {
+        [
+            libm::cos(u) * libm::sin(v),
+            libm::sin(u) * libm::sin(v),
+            -libm::cos(v),
+        ]
+    };
+    let (tau, pi) = (std::f64::consts::TAU, std::f64::consts::PI);
+    let (mut points, mut uv) = (Vec::new(), Vec::new());
+    for i in 0..nu {
+        for j in 0..nv {
+            let (u0, u1) = (step(i, nu, tau), step(i + 1, nu, tau));
+            let (v0, v1) = (step(j, nv, pi), step(j + 1, nv, pi));
+            let c = [[u0, v0], [u1, v0], [u1, v1], [u0, v1], [u0, v0]];
+            for w in c.windows(2) {
+                let (a, b) = (w[0], w[1]);
+                for t in [0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0] {
+                    points.push(at(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t));
+                }
+            }
+            uv.push([i as u32, j as u32]);
+        }
+    }
+    let mut view = three_d_view(192, 108);
+    view.light = LightModel::SoftDiffuse {
+        ambient: 0.35,
+        wrap: 0.4,
+    };
+    let shape = Shape::new(ShapeData::Path { points });
+    let fills = Stops::new(vec![[0.2, 0.5, 0.9, 1.0]; nu * nv]);
+    let mut r = Record::new(RecordKind::FaceGroup, 1, 101);
+    r.geometry.shape_a = Some(shape.key());
+    r.depth.space = Space::World;
+    r.depth.shade_in_3d = true;
+    r.body = Body::FaceGroup(FaceGroup {
+        uv,
+        grid: [nu as u32, nv as u32],
+        fill: fills.key(),
+        stroke: None,
+        face_ends: Vec::new(),
+        face_widths: Vec::new(),
+    });
+    let mut d = Delta::new(Time { num: 0, den: 1 }, 0);
+    d.view = Some(view);
+    d.upload = vec![shape];
+    d.upload_paints = vec![fills];
+    d.set = vec![r];
+    d.order = Some(
+        (0..(nu * nv) as u32)
+            .map(|part| OrderEntry {
+                layer: Layer::Moving,
+                slot: 1,
+                part,
+            })
+            .collect(),
+    );
+    let mut stream = Stream::new();
+    stream.apply(&d).expect("the sphere's delta applies");
+    stream
+}
+
+/// A square filled with a linear gradient from red to blue across it.
+fn gradient() -> Stream {
+    let (a, mut ra) = square(1, 1.5, [1.0; 4]);
+    ra.paint.fill = Paint::Two([[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]]);
+    ra.paint.gradient = Some([[-1.5, 0.0, 0.0], [1.5, 0.0, 0.0]]);
+    let view = flat_view(64, 36, [0.0, 0.0, 0.0, 1.0]);
+    let d = arachne_core::probes::first_delta(view, &[(a, ra)], &[1]);
+    let mut stream = Stream::new();
+    stream.apply(&d).expect("the gradient's delta applies");
     stream
 }

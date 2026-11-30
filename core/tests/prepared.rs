@@ -8,14 +8,17 @@ use arachne_core::prepared::{PREPARED_VERSION, PreparedData};
 use arachne_core::stream::{DrawError, Stream};
 use arachne_core::xf::*;
 
+/// Every state, built once for the whole file.
 fn states() -> Vec<(String, u32, u32, Stream)> {
-    common::streams::every_state()
+    static STATES: std::sync::OnceLock<Vec<(String, u32, u32, Stream)>> =
+        std::sync::OnceLock::new();
+    STATES.get_or_init(common::streams::every_state).clone()
 }
 
-/// The export's bytes, as far as a test compares them: every field, NaN equal to NaN and the
-/// two zeros told apart (`Debug` prints each float exactly).
-fn bytes(data: &PreparedData) -> String {
-    format!("{data:?}")
+/// Whether two exports have the same bytes: equal, or, where a NaN makes them unequal, the same
+/// in every field (`Debug` prints each float exactly, NaN as NaN and the two zeros apart).
+fn same(a: &PreparedData, b: &PreparedData) -> bool {
+    a == b || format!("{a:?}") == format!("{b:?}")
 }
 
 #[test]
@@ -49,16 +52,21 @@ fn the_prepared_frame_rasterizes_to_the_bytes_drawing_under_the_overlay_drew_bef
 fn preparing_a_frame_leaves_the_stream_as_it_was_however_often_and_on_any_thread() {
     for (name, w, h, stream) in states() {
         let before = stream.clone();
-        let first = stream.prepared(w, h).map(|p| bytes(&p.export()));
-        let others: Vec<Result<String, DrawError>> = std::thread::scope(|s| {
+        let first = stream.prepared(w, h).map(|p| p.export());
+        let others: Vec<Result<PreparedData, DrawError>> = std::thread::scope(|s| {
             let calls: Vec<_> = (0..3)
-                .map(|_| s.spawn(|| stream.prepared(w, h).map(|p| bytes(&p.export()))))
+                .map(|_| s.spawn(|| stream.prepared(w, h).map(|p| p.export())))
                 .collect();
             calls.into_iter().map(|c| c.join().unwrap()).collect()
         });
         assert!(stream == before, "{name}: preparing changed the stream");
         for other in others {
-            assert!(other == first, "{name}: two preparations differ");
+            let agree = match (&other, &first) {
+                (Ok(a), Ok(b)) => same(a, b),
+                (Err(a), Err(b)) => a == b,
+                _ => false,
+            };
+            assert!(agree, "{name}: two preparations differ");
         }
     }
 }
@@ -70,13 +78,10 @@ fn an_export_is_a_function_of_the_stream_s_state_and_the_size_alone() {
             continue;
         };
         let (a, b) = (prepared.export(), prepared.export());
-        assert!(
-            bytes(&a) == bytes(&b),
-            "{name}: two exports of one frame differ"
-        );
+        assert!(same(&a, &b), "{name}: two exports of one frame differ");
         let again = stream.clone().prepared(w, h).unwrap().export();
         assert!(
-            bytes(&a) == bytes(&again),
+            same(&a, &again),
             "{name}: a copy of the stream exports otherwise"
         );
         assert_eq!(a.version, PREPARED_VERSION);
