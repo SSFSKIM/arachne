@@ -155,7 +155,7 @@
       }
     },
     "point_read": {
-      "description": "A probe and its answer: value (with its unit, the interpolation the object declares, the grid cells read and the instant it is of; exact, a value evaluated from the object's declaration and not read from samples, reads no cells), outside (the object's domain, or a time before or after the scene or outside the span a stored simulation covers), or unknown (no such object, no such channel, or no value at a point).",
+      "description": "A probe and its answer: value (with its unit, the interpolation the object declares, the grid cells read and the instant the request names; exact, a value evaluated from the object's declaration and not read from samples, reads no cells and says how the value was computed, not at which instant), outside (the object's domain, or a time before or after the scene or outside the span a stored simulation covers), or unknown (no such object, no such channel, or no value at a point).",
       "type": "object",
       "additionalProperties": false,
       "required": ["id", "channel", "position", "space", "result"],

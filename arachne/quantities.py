@@ -546,13 +546,15 @@ class PointProbe:
 class PointRead:
     """A point's answer. ``result`` is ``"value"`` (with ``value``, ``unit``,
     the ``interpolation`` the object declares, the grid ``cells`` read and
-    ``as_of``, the instant the value is of), ``"outside"`` (``why``:
+    ``as_of``, the instant the request names), ``"outside"`` (``why``:
     ``"domain"`` or ``"time"``) or ``"unknown"`` (``why``: ``"id"``,
     ``"channel"`` or ``"not_point_readable"``).
 
     ``interpolation`` is ``"nearest"`` or ``"linear"`` for a value read from
     samples, with the ``cells`` read, or ``"exact"`` for a value evaluated
     from the object's declaration, which reads no cell and names none.
+    ``exact`` says how the value was computed, not when: a source that moves
+    by ticks answers the last tick at or before ``as_of``.
     """
 
     result: str
