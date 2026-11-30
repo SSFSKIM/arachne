@@ -1,6 +1,6 @@
 //! The one door to a software adapter, for tests only (no draft and no final is ever drawn on
-//! one), for a compositor and for a drawer; and a count of a compositor's working textures.
-//! Nothing outside test code calls it.
+//! one), for a compositor, for a drawer and for a test's own shaders; and a count of a
+//! compositor's working textures. Nothing outside test code calls it.
 
 use crate::compositor::{Compositor, OpenError};
 use crate::device::Door;
@@ -16,6 +16,14 @@ pub fn software_compositor(width: u32, height: u32) -> Result<Compositor, OpenEr
 /// it and on nothing else.
 pub fn software_drawer(width: u32, height: u32) -> Result<Drawer, OpenError> {
     Drawer::open_on(Door::Software, width, height)
+}
+
+/// The software adapter's device and its queue, the drawer's own on that door, for a test that
+/// runs a shader of its own on it.
+#[doc(hidden)]
+pub fn software_device() -> Result<(wgpu::Device, wgpu::Queue), OpenError> {
+    let opened = crate::device::open(Door::Software)?;
+    Ok((opened.device, opened.queue))
 }
 
 /// The working textures a compositor holds: accumulators and effect scratch, of every level and
