@@ -9,11 +9,12 @@ import io
 import json
 from fractions import Fraction
 
-import arachne
 import numpy as np
 import pytest
 import sources
 import whole
+
+import arachne
 
 SIZE = (64, 36)
 
@@ -81,4 +82,4 @@ def test_arachne_spheres_are_the_authored_record_its_apply_counted():
     for line in timed:
         assert set(line["parts_s"]) == {"read", "apply", "draw"}
         assert sum(line["parts_s"].values()) == pytest.approx(line["whole_s"], rel=1e-6)
-    assert frames.pixels.shape[:2] == (SIZE[1], SIZE[0])
+    assert np.asarray(frames.pixels).shape[:2] == (SIZE[1], SIZE[0])
