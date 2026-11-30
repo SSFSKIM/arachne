@@ -42,4 +42,19 @@ for arm in base head; do
       "$tree" "$work/$arm-roots" "$work/$arm-$pass.json")
   done
 done
-python3 gpu/ci/base_head_compare.py "$work" "$base" "$head"
+status=0
+python3 gpu/ci/base_head_compare.py "$work" "$base" "$head" || status=$?
+# Evidence beside the verdict, never part of it: each arm rendered cold three times more into
+# fresh roots, to show whether an arm's bytes differ from its own; then the encoder settings,
+# processors and controls (base_head_media.py).
+for arm in base head; do
+  tree=$root
+  [ "$arm" = base ] && tree=$work/base
+  for n in 1 2 3; do
+    echo "--- $arm, control $n"
+    (cd "$tree" && "$work/$arm-env/bin/python" "$root/gpu/ci/base_head_draw.py" \
+      "$tree" "$work/$arm-control-$n" "$work/$arm-control-$n.json") || true
+  done
+done
+"$work/head-env/bin/python" gpu/ci/base_head_media.py "$work" || true
+exit "$status"
