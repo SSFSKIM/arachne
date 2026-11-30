@@ -466,7 +466,6 @@ pub(super) fn to_dict<'py>(py: Python<'py>, d: &PreparedData) -> PyResult<Bound<
     view.set_item("frame_size", list_of(py, &v.frame_size))?;
     view.set_item("map_paths", list_of(py, &v.map_paths))?;
     view.set_item("map_points", list_of(py, &v.map_points))?;
-    view.set_item("pixel_size", list_of(py, &v.pixel_size))?;
     view.set_item("input_grid", v.input_grid)?;
     out.set_item("view", view)?;
     Ok(out)

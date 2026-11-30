@@ -765,12 +765,7 @@ impl Stream {
         height: u32,
         threads: usize,
     ) -> Result<Rendered, DrawError> {
-        check_size(width, height)?;
-        if threads == 0 {
-            return Err(DrawError::Invalid(
-                "drawing needs at least one thread".into(),
-            ));
-        }
+        check_drawing(width, height, threads)?;
         self.prepared(width, height)?.rasterize(threads)
     }
 
@@ -1117,19 +1112,24 @@ impl Stream {
         let entry = &self.order[f.order as usize];
         let record = &self.records[&entry.slot];
         if let Body::Instances(body) = &record.body {
-            let per = match record
-                .geometry
-                .shape_a
-                .and_then(|k| self.shapes.get(&k))
-                .map(|s| s.data())
-            {
-                Some(ShapeData::Mesh { triangles, .. }) => triangles.len().max(1) as u32,
-                _ => 3,
-            };
-            let i = (f.sub / per) as usize;
+            let i = (f.sub / self.per_member(record)) as usize;
             return (body.objects[i], 0);
         }
         (record.object, entry.part)
+    }
+
+    /// How many sub-orders each member of an `instances` record draws: its mesh prototype's
+    /// triangles (at least one), else a path prototype's three layers ([`Stream::leaf_of`]).
+    fn per_member(&self, record: &Record) -> u32 {
+        match record
+            .geometry
+            .shape_a
+            .and_then(|k| self.shapes.get(&k))
+            .map(|s| s.data())
+        {
+            Some(ShapeData::Mesh { triangles, .. }) => triangles.len().max(1) as u32,
+            _ => 3,
+        }
     }
 
     /// The frame's background, its producers, lowered from the records the order draws (all, or
@@ -1399,15 +1399,7 @@ impl Stream {
             let first = members.len() as u32;
             let mut per_member = 0;
             if let Body::Instances(body) = &record.body {
-                per_member = match record
-                    .geometry
-                    .shape_a
-                    .and_then(|k| self.shapes.get(&k))
-                    .map(|s| s.data())
-                {
-                    Some(ShapeData::Mesh { triangles, .. }) => triangles.len().max(1) as u32,
-                    _ => 3,
-                };
+                per_member = self.per_member(record);
                 members.extend_from_slice(&body.objects);
             }
             rows.push(crate::prepared::EntryRow {
@@ -1683,6 +1675,18 @@ fn check_size(width: u32, height: u32) -> Result<(), DrawError> {
         return Err(DrawError::Invalid(format!(
             "a frame of {width} x {height} pixels (each side 1 to {MAX_SIDE})"
         )));
+    }
+    Ok(())
+}
+
+/// What [`Stream::render_under_overlay`] refuses before it prepares anything: the size, then no
+/// thread. A caller that prepares and rasterizes apart checks it first to refuse as it does.
+pub(crate) fn check_drawing(width: u32, height: u32, threads: usize) -> Result<(), DrawError> {
+    check_size(width, height)?;
+    if threads == 0 {
+        return Err(DrawError::Invalid(
+            "drawing needs at least one thread".into(),
+        ));
     }
     Ok(())
 }

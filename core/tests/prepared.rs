@@ -413,9 +413,10 @@ fn an_instances_entry_s_stride_names_the_members_the_core_reports_as_leaves() {
                 continue;
             }
             let members = &d.entry_objects[e.members[0] as usize..e.members[1] as usize];
-            let member = members.get((sub / e.per_member) as usize);
-            assert!(member.is_some(), "{name}: sub-order {sub} names no member");
-            named.entry(order).or_default().insert(*member.unwrap());
+            let Some(&member) = members.get((sub / e.per_member) as usize) else {
+                panic!("{name}: sub-order {sub} names no member")
+            };
+            named.entry(order).or_default().insert(member);
         }
         assert!(!named.is_empty(), "{name}: no instances entry drawn");
         // The leaves the core reports over the frame (`leaf_of`, through its contributors): every

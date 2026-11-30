@@ -14,8 +14,9 @@
 //! What a rasterizer must honour per item beyond this layout is named in [`Prepared::needs`]; a
 //! reader that does not know a name refuses the frame ([`Prepared::refuse_unknown`]).
 //!
-//! The preparation's clock ([`Prepared::stages`]) times each of its stages; rasterization is
-//! timed apart, around [`Prepared::rasterize`].
+//! The preparation's clock ([`Prepared::preparation`]) is the wall time from the call to the
+//! finished [`Prepared`], broken down by stage in [`Prepared::stages`]; rasterization is timed
+//! apart, around [`Prepared::rasterize`].
 
 use crate::composite::{Frame, Producer, Rendered};
 use crate::depth::Registry;
@@ -47,12 +48,14 @@ pub struct Prepared {
     view: ViewRow,
     needs: Vec<&'static str>,
     stages: Vec<(&'static str, Duration)>,
+    preparation: Duration,
 }
 
 impl Stream {
     /// The frame `render_under_overlay(width, height, _)` draws, prepared and not rasterized.
     /// Refused as drawing refuses.
     pub fn prepared(&self, width: u32, height: u32) -> Result<Prepared, DrawError> {
+        let start = Instant::now();
         let Lowered {
             frame,
             meshes,
@@ -69,9 +72,13 @@ impl Stream {
         let planned = Instant::now();
         stages.push(("labels", planned - at));
         let (entries, members) = self.entry_rows(plan.as_ref());
-        let view = ViewRow::of(self.view().expect("the lowering checked the view"));
+        let view = ViewRow::of(
+            self.view().expect("the lowering checked the view"),
+            width,
+            height,
+        );
         stages.push(("entries", planned.elapsed()));
-        Ok(Prepared {
+        let mut prepared = Prepared {
             width,
             height,
             frame,
@@ -85,7 +92,10 @@ impl Stream {
             view,
             needs: Vec::new(),
             stages,
-        })
+            preparation: Duration::ZERO,
+        };
+        prepared.preparation = start.elapsed();
+        Ok(prepared)
     }
 }
 
@@ -142,18 +152,20 @@ impl Prepared {
             .map_err(|e| DrawError::Threads(e.to_string()))
     }
 
-    /// How long each stage of the preparation took, in order: `check` (the refusals and the
-    /// background), `records` (the records the order draws, gathered), `meshes` (lowered to screen
-    /// triangles, each offered to the registry), `registry` (the paths offered and the registry
-    /// settled), `paths` (the triangles' identities and the paths lowered to coverage layers),
-    /// `points` (the point blocks), `labels` (the labels' plan), `entries` (the order's table).
+    /// A breakdown of [`Prepared::preparation`]: how long each stage took, in order: `check` (the
+    /// refusals and the background), `records` (the records the order draws, gathered), `meshes`
+    /// (lowered to screen triangles, each offered to the registry), `registry` (the paths offered
+    /// and the registry settled), `paths` (the triangles' identities and the paths lowered to
+    /// coverage layers), `points` (the point blocks), `labels` (the labels' plan), `entries` (the
+    /// order's table). Their sum leaves out the work between stages, so it is at most the
+    /// preparation's time.
     pub fn stages(&self) -> &[(&'static str, Duration)] {
         &self.stages
     }
 
-    /// The whole preparation's time: the sum of [`Prepared::stages`].
+    /// The preparation's wall time, from the call to [`Stream::prepared`] to the finished frame.
     pub fn preparation(&self) -> Duration {
-        self.stages.iter().map(|(_, d)| *d).sum()
+        self.preparation
     }
 
     /// The frame as plain arrays ([`PreparedData`]).
@@ -182,6 +194,20 @@ impl Prepared {
 /// names. Positions are in device pixels (pixel `(x, y)` spans `[x, x + 1)` by `[y, y + 1)`) unless
 /// a field says otherwise; a plane is `[a, b, c, err]`, the value `a + b x + c y` on the pixel
 /// plane and its error bound ([`crate::composite::Plane`]).
+///
+/// **Order.** `triangles`, `layers` and `blocks` are in the order the core's producers hold them,
+/// and each tile's bin lists its rows by ascending index, the order the rasterizer visits them.
+/// A row's index is its identity: `(order, sub)` is neither a unique key nor a total order (a
+/// triangle clipped to the guard band is fanned into several consecutive rows that share it). At
+/// a pixel the core's resolve receives the fragments in one sequence: the opaque pass's (the rows
+/// marked `opaque`, the blocks whose alpha is 255), the triangles by ascending row, then the
+/// layers, then the blocks; then the transparent pass's, in the same producer and row order. Its
+/// rank (`order::rank`, and per sub-sample `order::rank_sample`) puts in front what depth puts in
+/// front and, where depth does not decide, the later painted (`order::painted`: the greater
+/// `(order, sub)`); between two fragments of equal `(order, sub)` that depth does not order, the
+/// earlier in that sequence is in front. So a drawer reproduces that tie from the pass, the
+/// producer and the row index, never from the order its own fragments arrive in. Rows of one
+/// mesh's `surface` meeting at a pixel composite there as one unit (`composite.rs`, **units**).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PreparedData {
     pub version: u32,
@@ -194,10 +220,10 @@ pub struct PreparedData {
     /// The member objects of `instances` records ([`EntryRow::members`]).
     pub entry_objects: Vec<u32>,
     /// Mesh triangles, in the order the rasterizer holds them, and per 64-pixel tile the ones it
-    /// visits there.
+    /// visits there, ascending (see **Order**).
     pub triangles: Vec<TriangleRow>,
     pub triangle_bins: Bins,
-    /// Path layers, and per tile the ones the rasterizer visits there.
+    /// Path layers, and per tile the ones the rasterizer visits there, ascending.
     pub layers: Vec<LayerRow>,
     pub layer_bins: Bins,
     /// The layers' outlines: their edges, but for their horizontal segments ([`EdgeRow`]); their
@@ -233,7 +259,7 @@ pub struct PreparedData {
     /// cells ([`CurveRow::fine_origin`]).
     pub curve_fine_starts: Vec<u32>,
     pub curve_fine_filed: Vec<u32>,
-    /// Point blocks, and per tile the ones the rasterizer visits there.
+    /// Point blocks, and per tile the ones the rasterizer visits there, ascending.
     pub blocks: Vec<BlockRow>,
     pub block_bins: Bins,
     /// The settled plane registry: per record offered (by handle), and per identity (identity `i`
@@ -290,7 +316,9 @@ pub struct EntryRow {
     pub per_member: u32,
 }
 
-/// One mesh triangle on the pixel plane ([`crate::mesh`]).
+/// One mesh triangle on the pixel plane ([`crate::mesh`]): one piece of a mesh's triangle, which
+/// the guard band may cut into several consecutive rows of one `(order, sub)`; told apart by its
+/// row index ([`PreparedData`], **Order**).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TriangleRow {
     /// Its corners in 1/256 pixel, as the rasterizer snaps them, wound so that its edges' functions
@@ -341,7 +369,8 @@ pub struct EdgeRow {
     pub dir: i32,
 }
 
-/// One coverage layer of a path: a fill or a stroke's outline ([`crate::path`]).
+/// One coverage layer of a path: a fill or a stroke's outline ([`crate::path`]), identified by
+/// its row index ([`PreparedData`], **Order**).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct LayerRow {
     pub order: u32,
@@ -510,7 +539,8 @@ pub struct CubicRow {
     pub slope: f64,
 }
 
-/// One point's block of whole pixels ([`crate::points`]).
+/// One point's block of whole pixels ([`crate::points`]), identified by its row index
+/// ([`PreparedData`], **Order**).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BlockRow {
     /// Pixels `x0..x1` by `y0..y1`, inside the frame.
@@ -611,18 +641,19 @@ pub struct ViewRow {
     pub frame_center: [f64; 3],
     pub frame_size: [f64; 2],
     /// The frame-to-pixel mapping of paths and meshes, and of points, `[xx, yy, x0, y0]`
-    /// ([`FrameMap`]): at the view's own pixel size.
+    /// ([`FrameMap`]), at the size the frame is drawn at ([`PreparedData::size`]), as the lowering
+    /// maps them: not at the view's own pixel size, which no per-pixel read uses.
     pub map_paths: [f64; 4],
     pub map_points: [f64; 4],
-    pub pixel_size: [u32; 2],
     /// The grid the geometry was snapped to, in scene units (0 for none).
     pub input_grid: f64,
 }
 
 impl ViewRow {
-    fn of(view: &View) -> ViewRow {
+    /// The view's row for a frame drawn at `width x height`.
+    fn of(view: &View, width: u32, height: u32) -> ViewRow {
         let map = |kind| {
-            let m = FrameMap::of_kind(view, kind, view.pixel_width, view.pixel_height);
+            let m = FrameMap::of_kind(view, kind, width, height);
             [m.xx, m.yy, m.x0, m.y0]
         };
         let mut row = ViewRow {
@@ -635,7 +666,6 @@ impl ViewRow {
             frame_size: [view.frame_width, view.frame_height],
             map_paths: map(RecordKind::Path),
             map_points: map(RecordKind::Points),
-            pixel_size: [view.pixel_width, view.pixel_height],
             input_grid: view.input_grid,
             ..ViewRow::default()
         };

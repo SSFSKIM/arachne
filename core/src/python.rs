@@ -997,10 +997,11 @@ impl PyStream {
     }
 
     /// Draws the frame as ``draw(width, height, overlay=False)`` does, through its prepared
-    /// frame, and returns it with the time each part took: ``(frame, clock)``, ``clock`` a dict of
-    /// ``prepare`` (seconds from the call to the prepared frame), ``rasterize`` (seconds of its
-    /// rasterization alone) and ``stages`` (the preparation's stages in order, as ``(name,
-    /// seconds)``).
+    /// frame, refusing as it refuses, and returns it with the time each part took: ``(frame,
+    /// clock)``, ``clock`` a dict of ``prepare`` (the preparation's wall time in seconds, from the
+    /// call to the prepared frame: ``Prepared::preparation``), ``rasterize`` (seconds of its
+    /// rasterization alone) and ``stages`` (a breakdown of ``prepare``: its stages in order, as
+    /// ``(name, seconds)``, their sum at most ``prepare``).
     #[pyo3(signature = (width, height, *, threads=1))]
     fn draw_clocked<'py>(
         &self,
@@ -1012,9 +1013,9 @@ impl PyStream {
         let stream = &self.stream;
         let (rgba, prepare, rasterize, stages) = py
             .detach(|| {
-                let start = std::time::Instant::now();
+                crate::stream::check_drawing(width, height, threads)?;
                 let prepared = stream.prepared(width, height)?;
-                let prepare = start.elapsed();
+                let prepare = prepared.preparation();
                 let at = std::time::Instant::now();
                 let drawn = prepared.rasterize(threads)?;
                 let rasterize = at.elapsed();
