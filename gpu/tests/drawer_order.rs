@@ -10,7 +10,8 @@
 //! are the core's bit for bit, each order point's rank and each pair's order are the core's; and
 //! every pixel's leaves are the core's contributor report's. Every state of the core's fixtures
 //! without labels is drawn whole the same way. Fragments of one `(order, sub)` keep the core's
-//! input sequence whichever order their lists arrive in.
+//! input sequence whichever order their lists arrive in. With no core reference, two linked
+//! see-through tori whose triangles are listed from another start draw the same frame and leaves.
 
 mod drawer_support;
 
@@ -441,4 +442,130 @@ fn fragments_of_one_order_and_sub_keep_the_core_s_input_sequence_however_their_l
         checked += 1;
     }
     assert!(checked > 0, "no stream holds two fragments of one (order, sub) in a pixel");
+}
+
+/// A torus of `around` steps about its axis and `tube` about its tube, the steps about its axis
+/// counted from `start`: every vertex lies where the same vertex of another start lies, bit for
+/// bit, and the triangles are the same triangles, listed and indexed from another place. `upright`
+/// stands it in the x-z plane.
+fn torus(centre: [f64; 3], upright: bool, around: usize, tube: usize, start: usize) -> Shape {
+    let (big, small) = (1.3, 0.45);
+    let mut positions = Vec::new();
+    for a in 0..around {
+        let theta = std::f64::consts::TAU * ((a + start) % around) as f64 / around as f64;
+        for b in 0..tube {
+            let phi = std::f64::consts::TAU * b as f64 / tube as f64;
+            let ring = big + small * libm::cos(phi);
+            let (x, y, z) = (ring * libm::cos(theta), ring * libm::sin(theta), small * libm::sin(phi));
+            let (y, z) = if upright { (z, y) } else { (y, z) };
+            positions.push([centre[0] + x, centre[1] + y, centre[2] + z]);
+        }
+    }
+    let at = |a: usize, b: usize| ((a % around) * tube + b % tube) as u32;
+    let mut triangles = Vec::new();
+    for a in 0..around {
+        for b in 0..tube {
+            triangles.push([at(a, b), at(a, b + 1), at(a + 1, b + 1)]);
+            triangles.push([at(a, b), at(a + 1, b + 1), at(a + 1, b)]);
+        }
+    }
+    Shape::new(ShapeData::Mesh {
+        positions,
+        triangles,
+        normals: None,
+    })
+}
+
+/// Two see-through tori linked through each other, both wound from `start`.
+fn linked_tori(start: usize) -> Stream {
+    let a = torus([-0.65, 0.0, 0.0], false, 24, 12, start);
+    let b = torus([0.65, 0.0, 0.0], true, 24, 12, start);
+    let ra = probes::mesh_record(1, &a, RED, false);
+    let rb = probes::mesh_record(2, &b, BLUE, false);
+    stream_of(view(), &[(a, ra), (b, rb)])
+}
+
+/// A pixel's bytes, resolve and flags as drawn, and its leaves as reported.
+type Drawn1 = ([u8; 4], u8, u8, Vec<Seen>);
+
+fn per_pixel(r: &arachne_gpu::drawer::Reported) -> Vec<Drawn1> {
+    let mut out: Vec<Drawn1> = (0..(W * H) as usize)
+        .map(|p| {
+            let c = &r.drawn.rgba[4 * p..4 * p + 4];
+            (c.try_into().unwrap(), r.drawn.resolves[p], r.drawn.flags[p], Vec::new())
+        })
+        .collect();
+    for l in &r.leaves {
+        out[(l.y * W + l.x) as usize]
+            .3
+            .push((l.object, l.part, l.shown, l.above, l.crossing));
+    }
+    out
+}
+
+/// Without the core as a reference: one closed see-through surface, its triangles listed from
+/// another start, draws the same bytes, resolves and flags and reports the same leaves at every
+/// pixel, so nothing the drawer decides follows the sequence fragments arrive in past what the
+/// core's own order makes of it. Where the core's own frame or report moves with the start (a
+/// tie its paint order breaks), the pixel is counted and left out; the core holds still
+/// elsewhere.
+#[test]
+fn a_closed_surface_wound_from_another_start_draws_the_same_frame_and_leaves() {
+    let (first, second) = (linked_tori(0), linked_tori(7));
+    let (ca, cb) = (
+        core_frame(&first, W, H).expect("a prepared frame"),
+        core_frame(&second, W, H).expect("a prepared frame"),
+    );
+    let core_leaves = |s: &Stream| {
+        let mut by: BTreeMap<(u32, u32), Vec<Seen>> = BTreeMap::new();
+        for ((x, y), pixel) in s.contributors(0, 0, W, H).unwrap() {
+            let seen = pixel
+                .leaves
+                .iter()
+                .enumerate()
+                .map(|(i, l)| {
+                    let above = pixel.leaves[i + 1..].iter().any(|o| o.object != l.object);
+                    (l.object, l.part, l.shown, above, pixel.crossing)
+                })
+                .collect();
+            by.insert((x, y), seen);
+        }
+        by
+    };
+    let (la, lb) = (core_leaves(&first), core_leaves(&second));
+    let mut d = drawer(W, H);
+    let ours_a = per_pixel(&d.draw_reported(&ca.data).unwrap());
+    let ours_b = per_pixel(&d.draw_reported(&cb.data).unwrap());
+    let (mut moved_core, mut moved, mut seen, mut overlapping) = (0, 0, 0, 0);
+    let mut first_moved = None;
+    for p in 0..(W * H) as usize {
+        let at = (p as u32 % W, p as u32 / W);
+        let still = ca.rgba[4 * p..4 * p + 4] == cb.rgba[4 * p..4 * p + 4]
+            && ca.resolves[p] == cb.resolves[p]
+            && la.get(&at) == lb.get(&at);
+        if !still {
+            moved_core += 1;
+            continue;
+        }
+        if !ours_a[p].3.is_empty() {
+            seen += 1;
+        }
+        if ours_a[p].3.len() > 1 {
+            overlapping += 1;
+        }
+        if ours_a[p] != ours_b[p] {
+            moved += 1;
+            first_moved.get_or_insert((at, ours_a[p].clone(), ours_b[p].clone()));
+        }
+    }
+    println!(
+        "linked tori: {seen} pixels drawn, {overlapping} holding both tori, {moved_core} where the \
+         core's own frame or leaves move with the start, {moved} where only the drawer's do"
+    );
+    assert!(overlapping > 0, "the tori never overlap");
+    assert_eq!(moved, 0, "the drawer moves with the start: first {first_moved:?}");
+    assert!(
+        moved_core * 100 < seen,
+        "the core moves at {moved_core} of {seen} pixels: the scene does not test invariance"
+    );
 }
