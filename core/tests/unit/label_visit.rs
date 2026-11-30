@@ -10,8 +10,8 @@
 //! Unit tests of the core (`label_plan.rs` includes them): the reference is a test build's alone.
 //! Every draw is on one thread, the calling one, which the switches are set on.
 
-use super::{BY_VISIT_PIXELS, LabelPlan};
-use crate::composite::{OWN_FILLS, Rendered, VISIT_DEPTH_ROWS};
+use super::{BY_VISIT_PIXELS, LabelPlan, Outcome};
+use crate::composite::{LABEL_DEPTHS_ASKEW, OWN_FILLS, Rendered, VISIT_DEPTH_ROWS};
 use crate::depth::Planarity;
 use crate::stream::Stream;
 use crate::xf::{
@@ -101,16 +101,71 @@ fn face(slot: u32, corners: &[[f64; 3]], rgba: [f64; 4], owner: u32) -> (Shape, 
 /// A one-glyph label of facing group 7 at `centre`: a white rectangle of half extents `half`
 /// about it, at its fixed orientation.
 fn label(slot: u32, centre: [f64; 3], half: [f64; 2]) -> (Shape, Record) {
+    label_of(slot, 7, centre, half)
+}
+
+/// [`label`], of facing group `group`.
+fn label_of(slot: u32, group: u32, centre: [f64; 3], half: [f64; 2]) -> (Shape, Record) {
     let corners = rect(
         [centre[0] - half[0], centre[0] + half[0]],
         [centre[1] - half[1], centre[1] + half[1]],
         |_, _| centre[2],
     );
-    let (shape, mut r) = path(slot, polygon(&corners), &[(50 + slot, GLYPH), (97, TEX)]);
+    let (shape, mut r) = path(
+        slot,
+        polygon(&corners),
+        &[(50 + slot, GLYPH), (90 + group, TEX)],
+    );
     r.paint.fill = Paint::One(WHITE);
     r.depth.fixed_orientation_centre = Some(centre);
-    r.facing_group = 7;
+    r.facing_group = group;
     (shape, r)
+}
+
+/// A label over one flat sheet at `z` that overlaps its glyph but misses its centre (`x` from
+/// 0.2 to 1.2, the glyph from -0.5 to 0.5): the centre ray decides nothing, so the depths read
+/// over the overlap decide the pair, the sheet qualifying in front of the label (`z` above 0)
+/// and not behind it.
+fn label_beside_a_sheet(z: f64) -> Scene {
+    Scene {
+        items: vec![
+            label(1, [0.0, 0.0, 0.0], [0.5, 0.3]),
+            face(
+                2,
+                &rect([0.2, 1.2], [-1.0, 1.0], |_, _| z),
+                [0.2, 0.3, 0.9, 0.5],
+                1,
+            ),
+        ],
+        ..Scene::default()
+    }
+}
+
+/// Twelve labels, their glyphs overlapping one another in a cluster, under and between three
+/// translucent sheets covering the whole frame (one in front of them, one crossing their depths,
+/// one behind): many label and sheet pairs read at each pixel.
+fn dense_labels() -> Scene {
+    let mut items: Vec<(Shape, Record)> = (0..12u32)
+        .map(|i| {
+            let t = f64::from(i);
+            let centre = [0.08 * t - 0.45, 0.05 * (t % 4.0) - 0.08, 0.04 * t - 0.2];
+            label_of(1 + i, 10 + i, centre, [0.6, 0.35])
+        })
+        .collect();
+    let wide = [-8.0, 8.0];
+    for (k, z) in [(0u32, 1.5), (1, 0.0), (2, -1.5)] {
+        let depth = move |x: f64, _: f64| if k == 1 { z + 0.02 * x } else { z };
+        items.push(face(
+            13 + k,
+            &rect(wide, [-5.0, 5.0], depth),
+            [0.2 + 0.3 * f64::from(k), 0.3, 0.9, 0.4],
+            2 + k,
+        ));
+    }
+    Scene {
+        items,
+        ..Scene::default()
+    }
 }
 
 /// A stroke of `rgba`, `width` wide, along `points`, on no plane of its own.
@@ -292,9 +347,20 @@ fn label_over_a_stroke_pair() -> Scene {
 type Named = (&'static str, fn() -> Scene, bool);
 
 /// The scenes.
-fn scenes() -> [Named; 3] {
+fn scenes() -> [Named; 6] {
     [
         ("a label in a cube", label_in_a_cube, false),
+        (
+            "a label beside a sheet in front of it",
+            || label_beside_a_sheet(0.5),
+            false,
+        ),
+        (
+            "a label beside a sheet behind it",
+            || label_beside_a_sheet(-0.5),
+            false,
+        ),
+        ("dense labels", dense_labels, false),
         (
             "a label over an instanced batch",
             label_over_an_instanced_batch,
@@ -388,4 +454,60 @@ fn the_label_only_visit_makes_no_share_and_only_the_depths_the_plan_reads() {
             "{name}: the label-only visit made {rows} depth rows, visit_pixels {reference_rows}"
         );
     }
+}
+
+/// A sheet overlapping a label's glyph but missing its centre is decided by the depths the visit
+/// reads over the overlap alone: in front of the label it qualifies, behind it it does not,
+/// through the label-only visit as through `visit_pixels`. A wrong read (each fragment given the
+/// next one's depths) changes both outcomes, so the equality above fails on it.
+#[test]
+fn a_sheet_missing_the_label_s_centre_is_decided_by_the_depths_the_visit_reads() {
+    let view = views()[0].clone();
+    for (z, want) in [(0.5, Outcome::Qualifies), (-0.5, Outcome::NotNearer)] {
+        let s = stream(&view, &label_beside_a_sheet(z));
+        let (reference, _, _) = plan(&s, true);
+        let (got, _, _) = plan(&s, false);
+        let outcomes = |p: &LabelPlan| -> Vec<(Outcome, bool)> {
+            p.pairs.iter().map(|q| (q.outcome, q.centre)).collect()
+        };
+        assert_eq!(
+            outcomes(&reference),
+            vec![(want, false)],
+            "z {z}: the reference"
+        );
+        assert_eq!(
+            outcomes(&got),
+            vec![(want, false)],
+            "z {z}: the label-only visit"
+        );
+        let before = LABEL_DEPTHS_ASKEW.replace(true);
+        let (askew, _, _) = plan(&s, false);
+        LABEL_DEPTHS_ASKEW.set(before);
+        assert_ne!(
+            outcomes(&askew),
+            outcomes(&reference),
+            "z {z}: a wrong read leaves the plan"
+        );
+    }
+}
+
+/// Many labels overlapping over sheets covering the frame: the label-only visit makes each
+/// fragment's depth row at most once a pixel, however many labels read it there, and keeps no
+/// row, so it makes no more rows than `visit_pixels`, which makes every fragment's.
+#[test]
+fn many_overlapping_labels_cost_the_label_only_visit_no_more_than_visit_pixels() {
+    let view = views()[0].clone();
+    let s = stream(&view, &dense_labels());
+    let (want, _, reference_rows) = plan(&s, true);
+    let (got, _, rows) = plan(&s, false);
+    assert_same_plan("dense labels", &got, &want);
+    assert!(
+        want.pairs.len() >= 24,
+        "{} pairs of label and sheet",
+        want.pairs.len()
+    );
+    assert!(
+        rows > 0 && rows <= reference_rows,
+        "the label-only visit made {rows} depth rows, visit_pixels {reference_rows}"
+    );
 }
