@@ -556,6 +556,9 @@ class LivePainter:
         #: The scene's mobjects, within :meth:`around`: a surface among
         #: their families draws its faces as one face group.
         self._roots: list[Any] = []
+        #: Within :meth:`around`, the origins its streams name objects by
+        #: (``FrameStream.origins``): a record's, when the frame replays it.
+        self._origins: Any = None
 
     def painter(self, camera: Any) -> Any:
         """The painter of ``camera``'s captures: the path's for the scene's
@@ -569,10 +572,11 @@ class LivePainter:
         if found is None or found[0] is not camera:
             from .painter import painter_class
 
+            stream = _LiveStream(origins=self._origins)
             if self._is_scene_camera(camera):
-                painter = painter_class(self.path)(stream=_LiveStream())
+                painter = painter_class(self.path)(stream=stream)
             else:
-                painter = painter_class("ir_cairo")(stream=_LiveStream())
+                painter = painter_class("ir_cairo")(stream=stream)
             painter.live = True
             found = (camera, painter)
             self._painters[id(camera)] = found
@@ -627,6 +631,7 @@ class LivePainter:
         *,
         reset: bool = False,
         roots: Sequence[Any] = (),
+        origins: Any = None,
     ) -> Iterator[LivePainter]:
         """Within: ``camera``'s captures, and its displays' cameras', are
         described in XF and drawn back from it, as one frame at instant ``t``
@@ -634,10 +639,15 @@ class LivePainter:
         a scene whose frames were asked for on the draw path ``asked``. With
         ``reset``, ``camera``'s array is as its reset just left it, set
         before the frame's route was read: its first capture begins on it.
-        ``roots`` are the scene's mobjects.
+        ``roots`` are the scene's mobjects. ``origins`` names the objects
+        drawn (``FrameStream.origins``), within only; the process's origin
+        table when not given.
         """
         from .painter import deliver, delivered
 
+        self._origins = origins
+        for _, painter in self._painters.values():
+            painter.stream.origins = origins
         self.instant = t
         self._roots = list(roots)
         self.play = play
@@ -680,6 +690,9 @@ class LivePainter:
         finally:
             for restore in reversed(undo):
                 restore()
+            self._origins = None
+            for _, painter in self._painters.values():
+                painter.stream.origins = None
         # A play's static picture is drawn under its first frame: the scene's
         # first frame is both.
         if not static:
@@ -1742,6 +1755,7 @@ def live(
     *,
     reset: bool = False,
     roots: Sequence[Any] = (),
+    origins: Any = None,
 ) -> Iterator[LivePainter | None]:
     """Within: ``camera`` captures through the draw path ``draw_path`` (the
     option of that name, unless given), each capture a frame at the scene's
@@ -1751,7 +1765,9 @@ def live(
     capture begins on that reset (:attr:`.CorePainter.whole`), as one reset
     within does. ``roots`` are the scene's mobjects: a surface among their
     families draws its faces as one face group though a capture's list
-    holds its faces alone.
+    holds its faces alone. ``origins`` names the objects drawn: a record's
+    (``painter.record_origins``) when the captures replay it, the process's
+    origin table when not given.
     """
     from .painter import DRAW_PATHS, camera_path, owned
 
@@ -1772,7 +1788,7 @@ def live(
         _LIVE[camera] = found
         owned(camera, _let_go)
     with found[1].around(
-        camera, t, play, draw_path, reset=reset, roots=roots
+        camera, t, play, draw_path, reset=reset, roots=roots, origins=origins
     ) as painter:
         yield painter
 

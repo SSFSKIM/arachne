@@ -361,10 +361,11 @@ class FrameStream:
     def close(self) -> None:
         """Let go of every object it holds only to describe the next frame
         (the objects drawn, each by its slot, with their containment, cached
-        records, tokens and the displays of the last frame): what it sent
-        stays. A closed stream describes no more frames; its painter is
-        closed with it (:class:`~.painter.Owner`).
+        records, tokens, the displays of the last frame and the origins it
+        named objects by): what it sent stays. A closed stream describes no
+        more frames; its painter is closed with it (:class:`~.painter.Owner`).
         """
+        self.origins = None
         self._slots = {}
         self._cache = {}
         self._blends = {}
