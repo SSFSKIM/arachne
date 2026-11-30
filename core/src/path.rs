@@ -2516,6 +2516,13 @@ impl Paths {
                         f.record = record.map(FlatRecord);
                         f.wide = layer.wide;
                         f.own = self.own_at(layer, x, y);
+                        #[cfg(test)]
+                        if matches!(
+                            crate::composite::OWN_FILL.get(),
+                            crate::composite::OwnFill::Missed(_)
+                        ) {
+                            f.own = layer.own;
+                        }
                         add(x, y, f);
                     }
                 },
