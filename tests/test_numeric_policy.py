@@ -164,21 +164,26 @@ def test_a_callers_own_settings_are_left_alone():
         }))
         """,
         OPENBLAS_CORETYPE="Sandybridge",
+        OPENBLAS_L2_SIZE="1024",
         NPY_DISABLE_CPU_FEATURES="",
     )
     bootstrap = found["in_force"]["bootstrap"]
     assert bootstrap["caller"] == {
         "OPENBLAS_CORETYPE": "Sandybridge",
+        "OPENBLAS_L2_SIZE": "1024",
         "NPY_DISABLE_CPU_FEATURES": "",
     }
+    assert found["env"]["OPENBLAS_L2_SIZE"] == "1024"
     assert found["env"]["OPENBLAS_CORETYPE"] == "Sandybridge"
     assert found["env"]["NPY_DISABLE_CPU_FEATURES"] == ""
     if X86_64:
-        assert sorted(bootstrap["set"]) == ["OPENBLAS_L2_SIZE", "OPENBLAS_NUM_THREADS"]
+        assert bootstrap["set"] == ["OPENBLAS_NUM_THREADS"]
         (library,) = {b["path"]: b for b in found["in_force"]["blas"]}.values()
         assert library["kernel"].lower() == "sandybridge"
         assert library["threads"] == numeric_policy.BLAS_THREADS
-        assert any("Sandybridge kernel" in d for d in found["in_force"]["differences"])
+        differences = found["in_force"]["differences"]
+        assert any("Sandybridge kernel" in d for d in differences)
+        assert "OpenBLAS is told an L2 of 1024 KB" in differences
     else:
         assert bootstrap["set"] == []
         assert found["env"]["OPENBLAS_NUM_THREADS"] is None
@@ -309,3 +314,118 @@ def test_products_and_exp_under_the_policy_match_a_reference_without_blas(
     for case, error in found["worst"].items():
         assert math.isfinite(error), (case, _cpu())
         assert error <= 4, (case, error, _cpu())
+
+
+def test_this_cpu_attests_the_policys_digests(record_property):
+    """Under the policy, this CPU computes the pinned digests (on x86_64);
+    elsewhere the attestation is skipped, and says so.
+    """
+    found = _python(
+        """
+        import json
+        import arachne
+        from arachne import numeric_policy
+        print(json.dumps(numeric_policy.in_force()))
+        """
+    )
+    attested = found["attestation"]
+    record_property("cpu", _cpu())
+    record_property("attestation", json.dumps(attested))
+    if X86_64:
+        assert attested["status"] == "match", (_cpu(), attested)
+        assert set(attested["groups"]) == set(numeric_policy.ATTESTED)
+        assert attested["seconds"] < 0.1, attested
+    else:
+        assert attested == {
+            "status": "skipped",
+            "reason": f"no policy on {found['machine']}",
+        }
+
+
+@pytest.mark.skipif(not X86_64, reason="the digests are x86_64's")
+def test_a_digest_this_cpu_computes_otherwise_is_named_with_the_cpu(monkeypatch):
+    numeric_policy.attestation.cache_clear()
+    monkeypatch.setitem(numeric_policy.ATTESTED, "float64 exp", "0" * 64)
+    try:
+        found = numeric_policy.in_force()
+    finally:
+        numeric_policy.attestation.cache_clear()
+    attested = found["attestation"]
+    assert attested["status"] == "mismatch"
+    assert attested["differ"] == ["float64 exp"]
+    assert found["differences"] == [
+        f"on {attested['cpu']}, float64 exp computes other bytes than the policy's"
+    ]
+
+
+def _mismatched(real):
+    """``in_force`` as on a CPU that computes ``float64 exp`` otherwise."""
+
+    def found():
+        report = real()
+        return {
+            **report,
+            "attestation": {
+                "status": "mismatch",
+                "cpu": "Some CPU",
+                "groups": {},
+                "differ": ["float64 exp"],
+                "seconds": 0.0,
+            },
+            "differences": [
+                "on Some CPU, float64 exp computes other bytes than the policy's"
+            ],
+        }
+
+    return found
+
+
+def test_a_run_whose_frames_count_refuses_an_unattested_cpu(monkeypatch):
+    from arachne.frame_ir import lint
+
+    monkeypatch.setattr(lint, "raised", [])
+    monkeypatch.setattr(
+        numeric_policy, "in_force", _mismatched(numeric_policy.in_force)
+    )
+    monkeypatch.setenv(numeric_policy.IDENTITY, "1")
+    with pytest.raises(
+        numeric_policy.NumericIdentityError, match="Some CPU, float64 exp"
+    ):
+        numeric_policy.at_render()
+    assert lint.raised == []
+
+
+def test_elsewhere_an_unattested_cpu_warns(monkeypatch):
+    from arachne.frame_ir import lint
+
+    monkeypatch.setattr(lint, "raised", [])
+    monkeypatch.setattr(
+        numeric_policy, "in_force", _mismatched(numeric_policy.in_force)
+    )
+    monkeypatch.delenv(numeric_policy.IDENTITY, raising=False)
+    numeric_policy.at_render()
+    ((code, subject, message),) = [(f.code, f.subject, f.message) for f in lint.raised]
+    assert (code, subject) == ("render.numeric_policy", "numpy")
+    assert "on Some CPU, float64 exp computes other bytes" in message
+
+
+def test_a_run_whose_frames_count_refuses_a_policy_the_caller_changed():
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import arachne\nfrom arachne import numeric_policy\nnumeric_policy.at_render()",
+        ],
+        env=_environment(
+            OPENBLAS_CORETYPE="Sandybridge", **{numeric_policy.IDENTITY: "1"}
+        ),
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    if X86_64:
+        assert done.returncode != 0
+        assert "NumericIdentityError" in done.stderr
+        assert "Sandybridge kernel" in done.stderr
+    else:
+        assert done.returncode == 0, done.stderr

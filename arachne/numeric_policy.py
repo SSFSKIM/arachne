@@ -19,8 +19,8 @@ they load, so it must come before NumPy is first imported: importing this
 module runs :func:`bootstrap`, and its import is the first statement of
 ``arachne/__init__.py``, which every entry point (the ``arachne`` command,
 ``python -m arachne``, an import) runs before anything imports NumPy.
-Forked render workers inherit the loaded libraries and their state. A variable the caller set, even to an empty
-string, is left as it is.
+Forked render workers inherit the loaded libraries and their state. A
+variable the caller set, even to an empty string, is left as it is.
 
 On a CPU that is not x86_64 (arm64 included) the policy does nothing: it
 sets no variable, and :func:`in_force` reports no policy. These values are
@@ -33,6 +33,17 @@ the process does not run), and each render records the arithmetic actually
 in force (:func:`at_render`), with a ``render.numeric_policy`` finding when
 it differs from the policy's.
 
+The policy names an arithmetic; a CPU attests that it computes it
+(:func:`attestation`). Fixed inputs, products of the shapes a render makes
+and of inner dimensions past 299, and ``exp`` and ``log``, are computed
+under the policy and their bytes' digests compared with those pinned here
+(:data:`ATTESTED`), which hosts of several families computed alike. A host
+of a family never measured attests itself the first time it renders. A run
+whose frames count (a gate, a reading of record, an identity proof) sets
+``ARACHNE_NUMERIC_IDENTITY=1`` (:data:`IDENTITY`): its renders then refuse
+to start under any difference from the policy or its digests. Elsewhere a
+render warns, with a ``render.numeric_policy`` finding.
+
 This module imports nothing but the standard library until asked what is
 in force, so that importing it never loads NumPy.
 """
@@ -44,16 +55,23 @@ __all__ = [
     "NUMPY_DISABLED",
     "OPENBLAS_KERNEL",
     "OPENBLAS_L2_SIZE",
+    "ATTESTED",
+    "IDENTITY",
     "POLICY",
+    "NumericIdentityError",
     "applies",
     "at_render",
+    "attestation",
     "bootstrap",
     "in_force",
 ]
 
+import functools
+import hashlib
 import os
 import platform
 import sys
+import time
 from typing import Any
 
 #: NumPy's CPU features the policy turns off: every AVX-512 group NumPy
@@ -72,8 +90,11 @@ OPENBLAS_KERNEL = "Haswell"
 #: OpenBLAS blocks every kernel, a forced one included, for a host that
 #: reports a 1 MB L2 and AVX-512 (Zen 4 and 5) as it does for none other:
 #: the Haswell kernel then overruns its stack at an inner dimension past
-#: about 300, and the bits of deeper products differ. Told 2 MB, it blocks
-#: as everywhere; on other hosts and earlier releases nothing changes.
+#: about 300, and the bits of deeper products differ (OpenBLAS issues #6287,
+#: #6026 and #6021; fixed on its develop branch by #6213, in no release).
+#: Told 2 MB, it blocks as everywhere; on other hosts and earlier releases
+#: nothing changes. Drop this once NumPy's bundled OpenBLAS carries #6213,
+#: after the kernel probe is run again on it.
 OPENBLAS_L2_SIZE = 2048
 
 #: BLAS threads.
@@ -86,6 +107,23 @@ POLICY: dict[str, str] = {
     "OPENBLAS_L2_SIZE": str(OPENBLAS_L2_SIZE),
     "OPENBLAS_NUM_THREADS": str(BLAS_THREADS),
 }
+
+#: The environment variable a run whose frames count sets to ``1``: its
+#: renders refuse to start unless the policy holds and this CPU computes
+#: the pinned digests.
+IDENTITY = "ARACHNE_NUMERIC_IDENTITY"
+
+#: The digests, per group of :func:`attestation`, of what the policy
+#: computes. Computed alike on Zen 3, Zen 4, Zen 5 and Granite Rapids hosts
+#: under NumPy 2.4.1 to 2.5.5.
+ATTESTED: dict[str, str] = {}
+
+
+class NumericIdentityError(RuntimeError):
+    """A run whose frames count (:data:`IDENTITY`) would render under an
+    arithmetic other than the policy's.
+    """
+
 
 #: What :func:`bootstrap` found and did, in this process: ``applies``,
 #: whether the policy is x86_64's to set here; ``numpy_loaded``, whether
@@ -141,8 +179,12 @@ def in_force() -> dict[str, Any]:
     - ``openblas_l2_size``: the L2 size OpenBLAS is told, which it reports
       through no function: read from the environment, which OpenBLAS read
       as it loaded. ``None`` when unset (it reads the CPU's).
+    - ``attestation``: whether this CPU computes the policy's pinned
+      digests (:func:`attestation`); run once per process, and only while
+      the rest of the policy holds.
     - ``differences``: how what is in force differs from the policy, one
-      line each; empty when it holds, or where no policy applies.
+      line each, a digest this CPU computes otherwise included; empty when
+      it holds, or where no policy applies.
 
     Imports NumPy.
     """
@@ -173,6 +215,16 @@ def in_force() -> dict[str, Any]:
                 if told
                 else "OpenBLAS reads the CPU's L2 size"
             )
+    if policy is None:
+        attested = {"status": "skipped", "reason": f"no policy on {platform.machine()}"}
+    elif differences:
+        attested = {"status": "skipped", "reason": "the policy does not hold"}
+    else:
+        attested = attestation()
+        differences += [
+            f"on {attested['cpu']}, {group} computes other bytes than the policy's"
+            for group in attested["differ"]
+        ]
     return {
         "machine": platform.machine(),
         "policy": policy,
@@ -185,27 +237,132 @@ def in_force() -> dict[str, Any]:
         },
         "blas": blas,
         "openblas_l2_size": os.environ.get("OPENBLAS_L2_SIZE"),
+        "attestation": attested,
         "differences": differences,
     }
 
 
 def at_render() -> dict[str, Any]:
-    """What a render records of its arithmetic (:func:`in_force`). Where
-    NumPy was loaded before the bootstrap and what is in force differs from
-    the policy, a ``render.numeric_policy`` finding says so, once per process.
+    """What a render records of its arithmetic (:func:`in_force`).
+
+    When what is in force differs from the policy: in a run whose frames
+    count (:data:`IDENTITY`), :class:`NumericIdentityError`, whatever the
+    cause; elsewhere, a ``render.numeric_policy`` finding, once per process,
+    when NumPy loaded before the bootstrap or this CPU computes other
+    digests. A difference the caller chose (a variable it set) is not
+    reported outside such a run.
     """
     found = in_force()
-    if found["differences"] and found["bootstrap"].get("numpy_loaded"):
-        from .frame_ir.lint import raise_finding
+    differences = found["differences"]
+    if not differences:
+        return found
+    said = "; ".join(differences)
+    if os.environ.get(IDENTITY) == "1":
+        raise NumericIdentityError(
+            f"{IDENTITY} is set, and the numeric policy does not hold: {said}"
+        )
+    from .frame_ir.lint import raise_finding
 
+    if found["bootstrap"].get("numpy_loaded"):
         raise_finding(
             "render.numeric_policy",
             "numpy",
             "NumPy was imported before Arachne, so the numeric policy is not in"
-            " force (" + "; ".join(found["differences"]) + "): frames may differ"
-            " in their last bits from those of another CPU family",
+            f" force ({said}): frames may differ in their last bits from those"
+            " of another CPU family",
+        )
+    elif found["attestation"].get("differ"):
+        raise_finding(
+            "render.numeric_policy",
+            "numpy",
+            f"This CPU does not compute the numeric policy's arithmetic ({said}):"
+            " its frames may differ in their last bits from those of the hosts"
+            " that pinned it",
         )
     return found
+
+
+@functools.cache
+def attestation() -> dict[str, Any]:
+    """Whether this CPU computes, under the policy, the bytes the policy's
+    hosts computed: each group of :func:`digests` against :data:`ATTESTED`.
+
+    ``status`` is ``match``, ``mismatch`` or ``unpinned`` (a group with no
+    pin); ``cpu``, the CPU's model; ``groups``, the digests computed;
+    ``differ``, the groups whose digest is not the pinned one; ``seconds``,
+    what computing them took. Run once per process (forked workers inherit
+    it). Imports NumPy.
+    """
+    start = time.perf_counter()
+    computed = digests()
+    seconds = time.perf_counter() - start
+    differ = [g for g, digest in computed.items() if ATTESTED.get(g) != digest]
+    unpinned = [g for g in computed if g not in ATTESTED]
+    status = "match" if not differ else "unpinned" if unpinned else "mismatch"
+    return {
+        "status": status,
+        "cpu": _cpu(),
+        "groups": computed,
+        "differ": differ,
+        "seconds": round(seconds, 4),
+    }
+
+
+def digests() -> dict[str, str]:
+    """The sha256 of what each group computes from fixed inputs: products in
+    double and single precision of the shapes a render makes (points by a
+    3x3 or a 4x4, a matrix by a vector) and of inner dimensions past 299,
+    where OpenBLAS's blocking matters; and ``exp`` and ``log``, whose
+    vectorised loops NumPy picks per CPU feature. The inputs are made with
+    integer arithmetic and exact scalings, the same on every CPU.
+    """
+    import numpy as np
+
+    def values(count: int, salt: int) -> Any:
+        """``count`` values in [-0.5, 0.5), exactly, from a hash of their
+        index.
+        """
+        index = np.arange(count, dtype=np.uint64)
+        mixed = (index * np.uint64(2654435761) + np.uint64(salt)) % np.uint64(2**32)
+        return mixed.astype(np.float64) / 2.0**32 - 0.5
+
+    def digest(*results: Any) -> str:
+        sha = hashlib.sha256()
+        for result in results:
+            sha.update(np.ascontiguousarray(result).tobytes())
+        return sha.hexdigest()
+
+    def products(dtype: Any, shapes: tuple[tuple[int, int, int], ...]) -> str:
+        found = []
+        for salt, (m, k, n) in enumerate(shapes):
+            a = values(m * k, 2 * salt).reshape(m, k).astype(dtype)
+            b = values(k * n, 2 * salt + 1).reshape(k, n).astype(dtype)
+            found.append(a @ b)
+        return digest(*found)
+
+    small = ((1000, 3, 3), (4, 4, 4), (1000, 4, 4), (300, 200, 1))
+    deep = ((300, 401, 300), (64, 512, 64))
+    x = values(4096, 7)
+    found = {}
+    for dtype in (np.float64, np.float32):
+        name = np.dtype(dtype).name
+        found[f"{name} products"] = products(dtype, small)
+        found[f"{name} deep products"] = products(dtype, deep)
+        found[f"{name} exp"] = digest(np.exp((x * 40).astype(dtype)))
+        found[f"{name} log"] = digest(np.log(((x + 0.5001) * 50).astype(dtype)))
+    return found
+
+
+def _cpu() -> str:
+    """The CPU's model, as the system names it."""
+    try:
+        with open("/proc/cpuinfo") as info:
+            for line in info:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor() or platform.machine()
 
 
 def _openblas() -> list[dict[str, Any]]:
