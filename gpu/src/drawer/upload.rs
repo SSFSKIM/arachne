@@ -306,8 +306,6 @@ fn point_3d(t: &[[i64; 3]; 3], v: [i64; 3]) -> [i64; 3] {
     })
 }
 
-/// The most a run's step from its anchor is taken as, in the shader's 32 bits (`paint.wgsl`).
-const STEP_CLAMP: f64 = (1u64 << 29) as f64;
 /// The steepest gradient a run's line is packed for: its stops crossed in 1/4096 of a pixel.
 const STEEPEST: f64 = (1u64 << 28) as f64;
 
@@ -516,6 +514,9 @@ pub(crate) fn pack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The most a run's step from its anchor is taken as, in the shader's 32 bits.
+    const STEP_CLAMP: f64 = (1u64 << 29) as f64;
 
     /// The shader's reading of a run's line (`paint.wgsl`'s `gradient_colour`), in its 32 bits.
     fn shader(line: [u32; 3], j: i64) -> i64 {

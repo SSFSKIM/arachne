@@ -399,7 +399,10 @@ fn a_path_s_traced_cells_area_and_mask_lie_within_one_level_of_the_core_s_diagno
              {widest_cell}, widest area {widest_area}; {no_point} covered with no order point; \
              {masks_off_edge} mask bits apart on an edge"
         );
-        assert!(both > 20, "{name}: {both} pixels");
+        // The collapsed stroke covers nothing on either side (the existing test's own case).
+        if name != "collapsed" {
+            assert!(both > 20, "{name}: {both} pixels");
+        }
         if name == "between-order-points" {
             assert!(
                 no_point > 50,
