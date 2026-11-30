@@ -87,7 +87,9 @@ __all__ = [
     "canonical_order",
     "frame_grid",
     "input_grid",
+    "joinless",
     "path_joins",
+    "places_joins",
     "projects_joins",
     "relative",
     "shades",
@@ -103,6 +105,7 @@ from typing import Any
 import numpy as np
 
 from .joins import joins as cairo_joins
+from .joins import matrix as cairo_matrix
 from .xf import Delta, Record, Shape
 
 #: The fixed grid of positions that order, not place: the camera's depth
@@ -341,17 +344,21 @@ _RECORD: dict[str, Callable[[Any, float], Any]] = {
 _placer: dict[str, Any] = {}
 
 
+def _placing_camera(view: Mapping[str, Any]) -> Any:
+    """CE's 3D camera set from ``view`` as the Cairo drawer sets it."""
+    if "drawer" not in _placer:
+        from .cairo_painter import CairoDrawer
+
+        _placer["drawer"] = CairoDrawer()
+    return _placer["drawer"]._camera(view, "joins")
+
+
 def _placed(view: Mapping[str, Any], points: np.ndarray) -> np.ndarray:
     """A world-space path's points as CE's 3D camera places them for Cairo
     (``ThreeDCamera.project_points``), the camera set from ``view`` as the
     Cairo drawer sets it.
     """
-    if "drawer" not in _placer:
-        from .cairo_painter import CairoDrawer
-
-        _placer["drawer"] = CairoDrawer()
-    camera = _placer["drawer"]._camera(view, "joins")
-    return camera.project_points(points)
+    return _placing_camera(view).project_points(points)
 
 
 def shades(view: Mapping[str, Any] | None) -> bool:
@@ -441,6 +448,9 @@ class Canonical:
         #: follow the view (:meth:`_joins`), so a view that moves them sets the
         #: record again.
         self._joins_sent: dict[int, tuple[int, ...] | None] = {}
+        #: How each held record's joins are decided through a view of the
+        #: camera kind held beside it, by slot (:meth:`_join_way`).
+        self._join_ways: dict[int, tuple[Record, Any, Any]] = {}
         self._decider: Any = None
         if planes:
             import arachne_core
@@ -463,6 +473,7 @@ class Canonical:
             self._records.pop(slot, None)
             self._planes.pop(slot, None)
             self._joins_sent.pop(slot, None)
+            self._join_ways.pop(slot, None)
         for slot, source, group in delta.source:
             # What is held of a record carries its new source, so that the
             # record set again does.
@@ -541,22 +552,43 @@ class Canonical:
                 and record.kind in _PATH_KINDS
                 and record.fields.get("shade_in_3d")
             )
+        decided: dict[int, tuple[int, ...] | None] = {}
         if delta.view is not None and not regrid:
             # A path's joins are decided through the view: each held path
             # whose joins the new view moves is set again with them.
-            setting.update(
+            held_paths = [
                 (slot, record)
                 for slot, record in sorted(self._records.items())
-                if slot not in setting
-                and record.kind == "path"
-                and self._joins(record) != self._joins_sent.get(slot)
+                if slot not in setting and record.kind == "path"
+            ]
+            decided = self._joins_of(held_paths)
+            setting.update(
+                (slot, record)
+                for slot, record in held_paths
+                if decided[slot] != self._joins_sent.get(slot)
             )
+        decided.update(
+            self._joins_of(
+                [
+                    (slot, record)
+                    for slot, record in setting.items()
+                    if slot not in decided
+                ]
+            )
+        )
         normals = self._normals(setting, grid)
         corners = self._corner_normals(setting)
         found.set = [
             (
                 slot,
-                self._record(slot, record, found, normals.get(slot), corners.get(slot)),
+                self._record(
+                    slot,
+                    record,
+                    found,
+                    decided[slot],
+                    normals.get(slot),
+                    corners.get(slot),
+                ),
             )
             for slot, record in setting.items()
         ]
@@ -749,9 +781,13 @@ class Canonical:
         slot: int,
         record: Record,
         found: Delta,
+        joins: tuple[int, ...] | None,
         normals: list[tuple[float, ...]] | None = None,
         corner_normals: tuple[tuple[float, ...], ...] | None = None,
     ) -> Record:
+        """``record`` as the core receives it, carrying ``joins``, its joins
+        as decided through the view held (:meth:`_joins_of`).
+        """
         assert self.grid is not None
         grid = self.grid
         fields = dict(record.fields)
@@ -794,10 +830,9 @@ class Canonical:
             snapped["normals"] = normals
         if corner_normals is not None:
             snapped["corner_normals"] = corner_normals
-        decided = self._joins(record)
-        self._joins_sent[slot] = decided
-        if decided is not None:
-            snapped["joins"] = decided
+        self._joins_sent[slot] = joins
+        if joins is not None:
+            snapped["joins"] = joins
         return Record(record.kind, snapped)
 
     def _part(self, part: Mapping[str, Any], grid: float) -> dict[str, Any]:
@@ -813,6 +848,66 @@ class Canonical:
             )
             for name, value in part.items()
         }
+
+    def _joins_of(
+        self, records: Sequence[tuple[int, Record]]
+    ) -> dict[int, tuple[int, ...] | None]:
+        """Each of ``records``' joins through the view held, by slot, as
+        :meth:`_joins` decides them: the paths of one cubic together
+        (:func:`joinless`), those whose ends may meet and the rest each alone.
+        """
+        view = self._view
+        found: dict[int, tuple[int, ...] | None] = {}
+        together: list[tuple[int, Record]] = []
+        ends: list[np.ndarray] = []
+        for slot, record in records:
+            way = None if view is None else self._join_way(slot, record, view)
+            if way is None:
+                found[slot] = None
+            elif way is _ALONE:
+                found[slot] = self._joins(record)
+            else:
+                together.append((slot, record))
+                ends.append(way)
+        if together:
+            assert view is not None
+            apart = joinless(np.stack(ends), view)
+            for (slot, record), none in zip(together, apart, strict=True):
+                found[slot] = None if none else self._joins(record)
+        return found
+
+    def _join_way(self, slot: int, record: Record, view: Mapping[str, Any]) -> Any:
+        """How ``record``'s joins are decided through ``view`` (:meth:`_joins`):
+        ``None`` where none are, by its kind or its fields (:func:`projects_joins`,
+        which reads of the view only its camera's kind); the first and last
+        of its points where it is a path of one cubic drawing its shape's
+        points, to be decided together (:func:`joinless`); :data:`_ALONE`
+        elsewhere. Held by slot for the record and the camera's kind.
+        """
+        kind = view.get("camera")
+        held = self._join_ways.get(slot)
+        if held is not None and held[0] is record and held[1] == kind:
+            return held[2]
+        fields = record.fields
+        way: Any = _ALONE
+        if record.kind != "path":
+            way = None
+        elif (
+            fields.get("reveal") is not None
+            or fields.get("blend") is not None
+            or fields.get("pre_projected") is not None
+        ):
+            # Points made here, or placed before: decided alone.
+            way = _ALONE
+        elif not projects_joins(fields, view):
+            way = None
+        else:
+            key = fields.get("shape")
+            shape = self._shapes.get(key) if isinstance(key, bytes) else None
+            if shape is not None and len(shape.data) == 4:
+                way = np.asarray(shape.data, dtype=np.float64)[[0, 3]]
+        self._join_ways[slot] = (record, kind, way)
+        return way
 
     def _joins(self, record: Record) -> tuple[int, ...] | None:
         """A stroked path's miter joins as Cairo decides them on its points as
@@ -838,10 +933,12 @@ class Canonical:
 
 
 def projects_joins(fields: Mapping[str, Any], view: Mapping[str, Any]) -> bool:
-    """Whether :func:`path_joins` projects a path record of ``fields``
-    through ``view`` to decide its joins: one stroked, with miter joins,
-    neither placed nor kept facing the camera, and of world space where a 3D
-    camera places its points.
+    """Whether :func:`path_joins` decides the joins of a path record of
+    ``fields`` through ``view``, on its points as Cairo is handed them
+    (placed by a 3D camera first, :func:`places_joins`): one stroked, with
+    miter joins, neither placed nor kept facing the camera, and of world
+    space where a 3D camera places its points. Of the view it reads only
+    whether its camera is a 3D one.
     """
     if fields.get("joint", "auto") not in ("auto", "miter"):
         return False
@@ -869,6 +966,96 @@ def projects_joins(fields: Mapping[str, Any], view: Mapping[str, Any]) -> bool:
         and view.get("camera") == "three_d"
         and fields.get("space", "world") != "world"
     )
+
+
+def places_joins(fields: Mapping[str, Any], view: Mapping[str, Any]) -> bool:
+    """Whether :func:`path_joins` places a path record of ``fields`` through
+    ``view``'s 3D camera to decide its joins: one it decides
+    (:func:`projects_joins`), not placed before, on a 3D camera.
+    """
+    return (
+        projects_joins(fields, view)
+        and fields.get("pre_projected") is None
+        and view.get("camera") == "three_d"
+    )
+
+
+#: A path's joins decided alone (:meth:`Canonical._join_way`).
+_ALONE: Any = object()
+
+#: How many of Cairo's fixed-point units (1/256 px) apart :func:`joinless`
+#: must find a path's two ends, beyond :data:`_SLACK` of the magnitudes it
+#: computed them from, to decide it has no joins: twice the one unit past
+#: which their rounded points differ.
+_APART = 2.0
+#: The part of the magnitudes a value is computed from that :func:`joinless`
+#: allows the same arithmetic over another array to move it by: a million
+#: times what the few operations it takes can.
+_SLACK = 1e-6
+
+
+def joinless(ends: np.ndarray, view: Mapping[str, Any]) -> np.ndarray:
+    """Of paths of one cubic each whose joins :func:`path_joins` decides
+    (:func:`projects_joins`), on their own points or placed by the 3D camera
+    (``pre_projected`` none), given by their first and last points as made
+    (``ends``, ``(n, 2, 3)``): whether it surely decides each none through
+    ``view``, found for all of them in one array operation.
+
+    Cairo joins a path of one cubic only where it closes it, which needs its
+    last point, rounded to its fixed point, to be its first
+    (:func:`.joins.joins`). Placed and mapped here all at once, a path's
+    ends come out within a few units in the last place of the magnitudes
+    they are computed from of where :func:`path_joins` places them alone,
+    the same arithmetic over another array. Where they lie more than
+    :data:`_APART` units apart beyond :data:`_SLACK` of those magnitudes,
+    their rounded points differ, and it decides none. ``False`` wherever
+    that is not sure: ends within a few units of each other, a point near
+    the camera's plane or past it, or one not finite. Ask
+    :func:`path_joins` of those.
+    """
+    ends = np.asarray(ends, dtype=np.float64).reshape(-1, 2, 3)
+    n = len(ends)
+    if not n:
+        return np.zeros(0, dtype=bool)
+    points = ends.reshape(-1, 3)
+    xx, yy, x0, y0 = cairo_matrix(view)
+    with np.errstate(all="ignore"):
+        if view.get("camera") == "three_d":
+            camera = _placing_camera(view)
+            placed = camera.project_points(points)
+            # The magnitudes placing a point adds: its offset from the
+            # frame's centre (a rotation's entries are at most 1), scaled as
+            # the projection scales it. A point within a thousandth of the
+            # camera's plane, or past it, is not sure: there the projection
+            # turns on the last bits of its depth.
+            offset = points - np.asarray(camera.frame_center, dtype=np.float64)
+            size = np.abs(offset).sum(axis=1)
+            focal = float(camera.get_focal_distance())
+            rotated = offset @ np.asarray(camera.get_rotation_matrix()).T
+            depth = focal - rotated[:, 2]
+            steady = (depth > 1e-3 * (abs(focal) + size)) & (focal > 0)
+            # The projection's factor is at most focal / depth, exponential
+            # or not.
+            reach = size * np.abs(focal / depth) * abs(float(camera.get_zoom()))
+        else:
+            placed = points
+            steady = np.ones(len(points), dtype=bool)
+            reach = np.abs(points[:, :2]).sum(axis=1)
+        x = (xx * placed[:, 0] + x0) * 256.0
+        y = (yy * placed[:, 1] + y0) * 256.0
+        slack = _SLACK * (256.0 * max(abs(xx), abs(yy)) * reach + np.abs(x) + np.abs(y))
+        x, y, slack = x.reshape(n, 2), y.reshape(n, 2), slack.reshape(n, 2)
+        margin = _APART + slack.sum(axis=1)
+        apart = (np.abs(x[:, 0] - x[:, 1]) > margin) | (
+            np.abs(y[:, 0] - y[:, 1]) > margin
+        )
+        sure = (
+            steady.reshape(n, 2).all(axis=1)
+            & np.isfinite(x).all(axis=1)
+            & np.isfinite(y).all(axis=1)
+            & np.isfinite(margin)
+        )
+    return apart & sure
 
 
 def path_joins(
