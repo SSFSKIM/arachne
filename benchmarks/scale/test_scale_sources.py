@@ -70,7 +70,7 @@ def test_the_sphere_field_is_n_surfaces_of_the_prototype_resolution():
         assert isinstance(sphere, arachne.Sphere)
         # 8 bands pole to pole by 16 around: the prototype's 8 by 16.
         assert len(sphere.submobjects) == 8 * 16
-        assert sphere.get_width() == pytest.approx(2 * sources.SPHERE_RADIUS, rel=0.05)
+        assert sphere.width == pytest.approx(2 * sources.SPHERE_RADIUS, rel=0.05)
 
 
 def test_the_arrow_count_is_the_arrows_drawn():
