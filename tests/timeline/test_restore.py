@@ -746,8 +746,6 @@ def test_a_frame_after_a_restore_is_described_as_without_it(session_of):
     from arachne.frame_ir.painter import painter_for
 
     drawn = []
-    # Each session drawn before the next opens: an execution's objects are
-    # named by the origins of the execution that ran last.
     for restoring in (True, False):
         session = session_of(
             "DetachedTracker", RESTORE_SCENES, frame_rate=15, draw_path="ir_cairo"
