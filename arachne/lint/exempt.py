@@ -8,7 +8,7 @@ for the stable ids of its family as it is when the exemption is read, so
 it names what it holds whether the scene draws it or not. A bare selector exempts every finding
 about an object it selects; a pair (two selectors) exempts a finding about
 exactly two objects, one selected by each. A finding about no object is
-never exempted by a selector.
+never exempted by a selector, nor one of a code no exemption silences.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from .codes import UNEXEMPTED
 from .findings import Finding, FindingObject
 
 
@@ -90,7 +91,11 @@ class Exemptions:
         return cls(tuple(bare), tuple(pairs))
 
     def exempts(self, finding: Finding) -> bool:
-        """Whether a selector or pair leaves ``finding`` out."""
+        """Whether a selector or pair leaves ``finding`` out: never one of a
+        code no exemption silences (:data:`~.codes.UNEXEMPTED`).
+        """
+        if finding.code in UNEXEMPTED:
+            return False
         objects = finding.objects
         if any(s.selects(o) for s in self.bare for o in objects):
             return True
