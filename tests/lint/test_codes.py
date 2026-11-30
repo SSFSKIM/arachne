@@ -91,9 +91,20 @@ def test_motion_jump_says_which_side_moved():
     assert "side" in CODES["motion.jump"].detail
 
 
-def test_image_codes_are_reserved():
+def test_the_image_codes_and_the_reserved_prefix():
+    """The image checks' codes are in the table, under the prefix kept for
+    them; any other code under it is reserved, never a code.
+    """
     assert RESERVED == ("image.",)
-    assert not any(name.startswith(RESERVED) for name in CODES)
+    images = [
+        (c.code, c.severity, c.cls)
+        for c in CODES.values()
+        if c.code.startswith(RESERVED)
+    ]
+    assert ("image.credit", "error", "Clearance") in images
+    assert ("image.upscaled", "error", "Clearance") in images
+    with pytest.raises(KeyError, match="reserved"):
+        code("image.future")
 
 
 def test_an_unknown_code_is_refused_by_name():

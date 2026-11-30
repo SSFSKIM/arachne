@@ -7,7 +7,9 @@ counted from the play's start; a frozen frame changes nothing and has no
 such samples), and as it ends. What it finds at a sample stays open while
 it is found again, and once it has been on screen for :data:`HOLD_PERSIST`
 from the sample it was first found at to the last it was found at, it is
-reported, ``held``, with that span. It asks four things:
+reported, ``held``, with that span. It asks four things, and the image
+checks (:mod:`.rules.images`) and whether a text over a picture reads
+(:mod:`.rules.legibility`), at home or away from it:
 
 - **a text at the frame's edge**: its glyphs within :data:`TEXT_MARGIN` of
   an edge, or past it (``clip.frame_edge``);
@@ -55,7 +57,8 @@ Each sample is held to the ``pad`` and ``text_gap`` in force at it
 is known whole only at its end, where a held defect is dropped when an
 exemption excuses one of the units it named when first seen
 (:meth:`.ArmedRule.exemptions`; a bare selector anything, a pair the
-geometry of the two it names, never a text drawn under the other).
+geometry of the two it names, never a text drawn under the other; nothing
+excuses a credit, :data:`~.codes.UNEXEMPTED`).
 
 A finding is keyed by the unit it names (:class:`~arachne.lint.parts.Unit`),
 so one rebuilt every frame in place is one finding. A held span decided
@@ -89,6 +92,7 @@ from arachne.timeline.clock import frames_in
 
 from ._scope import Animated, animated, animated_by, asked, named_by
 from .arming import ArmedRule
+from .codes import UNEXEMPTED
 from .departures import departed
 from .exempt import Exemptions
 from .findings import Finding
@@ -99,6 +103,8 @@ from .rules._geometry import box_gap
 from .rules._pairs import _measure, pair_findings
 from .rules._units import Measured, measured_units
 from .rules.frame_edge import edge_findings
+from .rules.images import image_findings, panel_edges
+from .rules.legibility import legibility
 
 if TYPE_CHECKING:
     from arachne.camera.projection import View
@@ -378,9 +384,11 @@ class _Watch:
         for f in edge_findings(parts, edge_terms, margin=TEXT_MARGIN, among=edged):
             found[("edge", f.objects[0].id)] = f
         if home:
-            for f in self._exits(parts, live):
+            # A bare image is asked only whether it covers a text.
+            shapes = [u for u in live if not u.bare]
+            for f in self._exits(parts, shapes):
                 found[("exit", f.objects[0].id)] = f
-            for f in self._left_behind(parts, live, moved):
+            for f in self._left_behind(parts, shapes, moved):
                 found[("strand", f.objects[0].id)] = f
             owned = [self._owned(u) for u in live]
             for f in pair_findings(parts, terms, among=owned, text_only=True):
@@ -390,10 +398,25 @@ class _Watch:
                     continue
                 kind = "cover" if f.code == "occlusion.glyph" else "touch"
                 found[(kind, *(o.id for o in f.objects))] = f
+        # The image checks, at home or not: a panel the frame's edge cuts, a
+        # credit, an enlarged picture, a retrieved image shown bare, a text
+        # that does not read over a picture.
+        for f in panel_edges(parts, terms, among=live):
+            found.setdefault(("exit", f.objects[0].id), f)
+        found.update(image_findings(parts, terms, going=leaving))
+        found.update(legibility(parts, terms, among=live))
+        # What a finding names, among every unit on the frame: the image
+        # checks read what a play carries too (a retrieved image shown bare
+        # is no unit at all).
+        every_id = {u.id: u for u in measured_units(parts)}
         for key, finding in found.items():
             held = self.open.get(key)
             if held is None:
-                units = tuple(by_id[o.id] for o in finding.objects)
+                units = tuple(
+                    by_id.get(o.id) or every_id[o.id]
+                    for o in finding.objects
+                    if o.id in by_id or o.id in every_id
+                )
                 self.open[key] = _Open(at, at, finding, units)
                 continue
             held.last = at
@@ -601,11 +624,14 @@ def _finding(
 
 def _excused(exempt: Exemptions, held: _Open) -> bool:
     """Whether ``exempt`` excuses a held defect, by the units it named when
-    first seen: a bare selector naming any of them excuses anything; a pair
+    first seen: a bare selector naming any of them excuses anything but a
+    code no exemption silences; a pair
     naming both of two excuses their geometry, never a text drawn under the
     other.
     """
     units = held.units
+    if held.finding.code in UNEXEMPTED:
+        return False
     if any(muted(exempt, unit) for unit in units):
         return True
     return (
