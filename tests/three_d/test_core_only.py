@@ -211,6 +211,19 @@ def test_the_display_entry_keys_a_play_s_segment_as_the_do_nothing_entry_did(
     }
 
 
+def test_two_cameras_key_the_shared_display_entry_each_in_full():
+    """Each camera held a lambda of its own; one function shared by two
+    cameras in one key is read in full in each, not as a repeat.
+    """
+    with tempconfig(SMALL):
+        first, second = Camera(), Camera()
+    both = json.loads(
+        get_json({"first": first.display_funcs, "second": second.display_funcs})
+    )
+    assert both["first"] == both["second"]
+    assert "lambda batch, pa: batch" in json.dumps(both["second"])
+
+
 def test_a_wrapper_of_the_display_entry_is_told_from_it():
     with tempconfig(SMALL):
         camera = Camera()
