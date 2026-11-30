@@ -1,13 +1,17 @@
 """Scenes the moved set is read from: a painted parent standing still while
-the dot it holds moves, two overlapping squares of which the lower moves
-beside a square moving alone, an illustration drawn 12 times a second
-moved by an animation, the same with line boil, and a still moved.
+the dot it holds moves, a surface standing still while a dot it holds
+moves apart from it, a square moving wholly outside the frame, two
+overlapping squares of which the lower moves beside a square moving alone,
+an illustration drawn 12 times a second moved by an animation, the same
+with line boil, and a still moved.
 
 Frames here are drawn at 480 x 270 over CE's 8-unit frame height: 33.75
 pixels a unit.
 """
 
 from __future__ import annotations
+
+import numpy as np
 
 from arachne import (
     DOWN,
@@ -18,6 +22,7 @@ from arachne import (
     Dot,
     Square,
     Still,
+    Surface,
     ThreeDScene,
     linear,
     set_timing,
@@ -49,6 +54,35 @@ class StillParent(ThreeDScene):
         parent.add(dot)
         self.add(parent.move_to(LEFT * 2))
         self.play(dot.animate.shift(RIGHT * SHIFT), run_time=RUN, rate_func=linear)
+
+
+class SurfaceWithChild(ThreeDScene):
+    """A flat surface holding a dot of its own, beside it, which moves up
+    while the surface stands: the surface's faces are one drawable, the dot
+    another.
+    """
+
+    def construct(self):
+        surface = Surface(
+            lambda u, v: np.array([u, v, 0.0]),
+            u_range=(-1, 1),
+            v_range=(-1, 1),
+            resolution=(4, 4),
+        ).move_to(LEFT * 3)
+        dot = Dot(color=YELLOW).move_to(RIGHT * 2 + DOWN)
+        surface.add(dot)
+        self.add(surface)
+        self.play(dot.animate.shift(UP * 1.5), run_time=RUN, rate_func=linear)
+
+
+class OffFrame(ThreeDScene):
+    """A square moving up wholly left of the frame, and one standing in it."""
+
+    def construct(self):
+        away = Square(side_length=1, color=RED, fill_opacity=1, stroke_width=0)
+        shown = Square(side_length=1, color=BLUE, fill_opacity=1, stroke_width=0)
+        self.add(away.move_to(LEFT * 12), shown)
+        self.play(away.animate.shift(UP * 2), run_time=RUN, rate_func=linear)
 
 
 class Overlapping(ThreeDScene):

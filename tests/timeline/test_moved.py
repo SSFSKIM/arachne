@@ -12,10 +12,13 @@ unit.
 from __future__ import annotations
 
 import math
+import textwrap
 from fractions import Fraction
 from pathlib import Path
 
+import numpy as np
 import pytest
+from PIL import Image
 
 pytest.importorskip("arachne_compare")
 
@@ -103,10 +106,82 @@ def test_a_still_parent_stands_while_the_dot_it_holds_moves(session_of):
         assert moved[dot] == pytest.approx(per_frame, abs=NEAR)
 
 
+@pytest.mark.parametrize("path", ["cairo", "core"])
+def test_a_surface_stands_while_a_dot_it_holds_moves_apart(session_of, path):
+    """The surface's faces are its drawable; the dot it holds is another:
+    the surface's move is its faces', none, and compared with itself the
+    scene has no finding, though the surface is known whole on the core.
+    """
+    session = _session(session_of, "SurfaceWithChild", path)
+    surface, dot = _id(session, 0, "Surface"), _id(session, 0, "Dot")
+    per_frame = 1.5 / moved_scenes.RUN / 15 * UNIT
+    for moved in _moves(session):
+        assert moved[surface] == 0.0
+        assert moved[dot] == pytest.approx(per_frame, abs=NEAR)
+    maps, frames = _maps(session, path)
+    verdict = _verdict(maps, frames, "surface")
+    assert {f.code for f in verdict.findings} == set()
+
+
+def test_a_drawable_outside_the_frame_at_both_frames_has_not_moved(session_of):
+    """Kept to the frame, a box wholly outside it at both instants is no
+    box at all, wherever its sides went.
+    """
+    session = session_of("OffFrame", SCENES, **FRAME)
+    away = min(
+        (n for n in session.state_at(0).nodes if n.type == "Square"),
+        key=lambda n: n.screen_box[0],
+    ).id
+    moves = _moves(session)
+    assert moves
+    assert all(moved[away] == 0.0 for moved in moves)
+
+
+PICTURED = """\
+from arachne import *
+
+
+class OverAPicture(Scene):
+    def construct(self):
+        self.camera.background_image = {image!r}
+        self.camera.init_background()
+        square = Square(side_length=1, color=RED, fill_opacity=1, stroke_width=0)
+        self.add(square.move_to(LEFT * 3))
+        self.play(square.animate.shift(RIGHT * 3), run_time=0.5, rate_func=linear)
+"""
+
+
+def test_a_square_moved_over_a_background_picture_is_untested(tmp_path, session_of):
+    """Over a picture the camera paints behind everything, the pixels a
+    replay's removal changes need not be all of a drawable's picture: no
+    footprint is known whole, so the moved square is untested, not judged.
+    """
+    rows = np.linspace(0, 255, 270, dtype=np.uint8)[:, None]
+    picture = np.zeros((270, 480, 4), dtype=np.uint8)
+    picture[..., 0] = rows
+    picture[..., 1] = np.linspace(0, 255, 480, dtype=np.uint8)[None, :]
+    picture[..., 3] = 255
+    image = tmp_path / "picture.png"
+    Image.fromarray(picture, mode="RGBA").save(image)
+    scene = tmp_path / "pictured.py"
+    scene.write_text(textwrap.dedent(PICTURED.format(image=str(image))))
+    session = session_of("OverAPicture", scene, **FRAME)
+    square = _id(session, 0, "Square")
+    maps, frames = _maps(session, "cairo")
+    first = maps.map("candidate", 0, None)
+    assert first.objects[square].mask.any()
+    assert first.objects[square].whole is None
+    verdict = _verdict(maps, frames, "pictured")
+    assert {f.code for f in verdict.findings} == set()
+    assert verdict.counts["stale_untested"] == len(frames) - 1
+
+
 @pytest.mark.parametrize(
     ("scene", "settings", "file"),
     [
         ("StillParent", FRAME, SCENES),
+        ("SurfaceWithChild", FRAME, SCENES),
+        ("OffFrame", FRAME, SCENES),
         ("Overlapping", FRAME, SCENES),
         ("Stepped", EVERY_TICK, SCENES),
         ("Boiled", EVERY_TICK, SCENES),
