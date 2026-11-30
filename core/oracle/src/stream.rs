@@ -580,13 +580,13 @@ impl State {
             ));
         }
         let shading = matches!(&view.camera, Camera::ThreeD(c) if c.should_apply_shading);
-        let ce_light = view.light == LightModel::Ce;
+        let soft_light = matches!(view.light, LightModel::SoftDiffuse { .. });
         for (i, e) in self.order.iter().enumerate() {
             let rec = &self.records[&e.slot];
             if is_overlay(rec) {
                 continue;
             }
-            if let Some(r) = self.record_refusal(i as u32, rec, shading, ce_light) {
+            if let Some(r) = self.record_refusal(i as u32, rec, shading, soft_light) {
                 out.push(r);
             }
         }
@@ -599,7 +599,7 @@ impl State {
         entry: u32,
         rec: &Record,
         shading: bool,
-        ce_light: bool,
+        soft_light: bool,
     ) -> Option<Refusal> {
         let unknown = rec.features & !KNOWN_BITS;
         if unknown != 0 {
@@ -636,11 +636,8 @@ impl State {
             .and_then(|k| self.shapes.get(&k))
             .map(Shape::data);
         let mesh = matches!(prototype, Some(ShapeData::Mesh { .. }));
-        if let Some(what) = self.paint_refusal(rec, mesh, shading, ce_light) {
-            if what == OWED_SOFT_LIGHT {
-                return Some(Refusal::of(Reason::RuleOwed, entry, rec, what));
-            }
-            return refuses(what);
+        if let Some((reason, what)) = self.paint_refusal(rec, mesh, shading, soft_light) {
+            return Some(Refusal::of(reason, entry, rec, what));
         }
         match (&rec.body, prototype) {
             (Body::None, _) if rec.kind == RecordKind::Path => {
@@ -694,34 +691,36 @@ impl State {
         None
     }
 
-    /// Contract §11's paint and geometry refusals, read from the paint the record draws with.
+    /// Contract §11's paint and geometry refusals, read from the paint the record draws with: the
+    /// core's (`core_refuses`), or a rule the contract owes (`rule_owed`).
     fn paint_refusal(
         &self,
         rec: &Record,
         mesh: bool,
         shading: bool,
-        ce_light: bool,
-    ) -> Option<String> {
+        soft_light: bool,
+    ) -> Option<(Reason, String)> {
+        let core = |what: &str| Some((Reason::CoreRefuses, what.to_string()));
         let tail = rec.pre_projected.as_ref();
         let shaded = tail.is_none() && shading && rec.depth.shade_in_3d;
         let shaped = rec.geometry.blend.is_some()
             || rec.geometry.reveal.is_some()
             || rec.paint.paint_b.is_some();
         if shaped && rec.kind != RecordKind::Path {
-            return Some("a blend, reveal or paint blend on a record that is not a path".into());
+            return core("a blend, reveal or paint blend on a record that is not a path");
         }
         if shaped && tail.is_some() {
-            return Some("a blend, reveal or paint blend on a pre-projected path".into());
+            return core("a blend, reveal or paint blend on a pre-projected path");
         }
         if rec.clip.is_some() {
-            return Some("a clip".into());
+            return core("a clip");
         }
         if rec.kind == RecordKind::Points {
             return None;
         }
         let mut p = match draw::drawn_paint(&rec.paint, &self.paints) {
             Ok(p) => p,
-            Err(what) => return Some(what.into()),
+            Err(what) => return core(what),
         };
         let mut ends = rec.paint.gradient;
         if let Some(t) = tail {
@@ -740,23 +739,23 @@ impl State {
         ];
         if mesh {
             if strokes.iter().any(|(rows, w)| drawn(rows, Some(*w))) {
-                return Some("a mesh with a stroke".into());
+                return core("a mesh with a stroke");
             }
             if gradient(&p.fill) {
-                return Some("a mesh with a gradient fill".into());
+                return core("a mesh with a gradient fill");
             }
             if rec.dash.is_some() {
-                return Some("a mesh with a dash".into());
+                return core("a mesh with a dash");
             }
             return None;
         }
         if shaded
-            && !ce_light
+            && soft_light
             && (rec.kind == RecordKind::FaceGroup
                 || drawn(&p.fill, None)
                 || strokes.iter().any(|(rows, w)| drawn(rows, Some(*w))))
         {
-            return Some(OWED_SOFT_LIGHT.into());
+            return Some((Reason::RuleOwed, OWED_SOFT_LIGHT.into()));
         }
         if (gradient(&p.fill)
             || strokes
@@ -764,9 +763,8 @@ impl State {
                 .any(|(rows, w)| drawn(rows, Some(*w)) && gradient(rows)))
             && (rec.kind == RecordKind::Instances || (!shaded && ends.is_none()))
         {
-            return Some(
-                "a gradient paint without ends on an unshaded path, or on an instances record"
-                    .into(),
+            return core(
+                "a gradient paint without ends on an unshaded path, or on an instances record",
             );
         }
         if let Some(d) = rec.dash
@@ -776,10 +774,9 @@ impl State {
                 && d.duty <= 1.0
                 && d.phase.is_finite())
         {
-            return Some(
+            return core(
                 "a dash whose period is not finite and above 0, duty not in (0, 1] or phase \
-                 not finite"
-                    .into(),
+                 not finite",
             );
         }
         None
