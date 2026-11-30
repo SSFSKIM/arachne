@@ -1655,8 +1655,8 @@ fn check_shape(shape: &Shape) -> Result<(), StreamError> {
 /// instances of a path) a gradient paint without its ends (but where a camera that shades,
 /// `shading`, lights it between its corners) or on an instance, and dashes it cannot read. A
 /// pre-projected record is judged by its tail's paints and ends, and refused with a blend, reveal
-/// or paint blend. An instance's gradient stroke is judged at `members`, the widest its members
-/// stroke at where they carry widths of their own (XF 1.7, [`member_width`]).
+/// or paint blend. An instance's stroke is judged at `members`, the widest its members stroke at
+/// where they carry widths of their own (XF 1.7, [`member_width`]).
 fn field_refusal(
     rec: &Record,
     paints: &HashMap<Key, Stops>,
@@ -1691,12 +1691,8 @@ fn field_refusal(
     type Rows = Option<Vec<[f64; 4]>>;
     let drawn = |paint: &Rows, width: Option<f64>| paint.is_some() && width.is_none_or(|w| w > 0.0);
     let gradient = |paint: &Rows| paint.as_ref().is_some_and(|r| r.len() > 1);
+    // The widths its strokes are drawn at: an instance's own in place of its block's.
     let strokes = [
-        (&p.stroke, p.stroke_width),
-        (&p.background_stroke, p.background_stroke_width),
-    ];
-    // The widths a gradient stroke is drawn at: a member's own in place of its block's.
-    let graded = [
         (&p.stroke, members.unwrap_or(p.stroke_width)),
         (&p.background_stroke, p.background_stroke_width),
     ];
@@ -1731,7 +1727,7 @@ fn field_refusal(
             None
         }
     } else if (gradient(&p.fill)
-        || graded
+        || strokes
             .iter()
             .any(|(paint, w)| drawn(paint, Some(*w)) && gradient(paint)))
         && (rec.kind == RecordKind::Instances || (!shaded && ends.is_none()))
