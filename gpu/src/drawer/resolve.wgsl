@@ -109,6 +109,10 @@ const FULL: u32 = 0x20000u;
 const OPAQUE: u32 = 0x40000u;
 const CURVE: u32 = 0x80000u;
 const PASS_TRANSPARENT: u32 = 0x100000u;
+// Whole by the list pass's 32-bit area though an edge reaches into the pixel (the record's
+// `MF_NEAR_FULL`): whether the core's 64-bit area is whole there is not known.
+const NEAR_FULL: u32 = 0x200000u;
+const MF_NEAR_FULL: u32 = 0x40000u;
 const KIND_TRI: u32 = 0u;
 const KIND_LAYER: u32 = 1u;
 const KIND_BLOCK: u32 = 2u;
@@ -1567,7 +1571,8 @@ fn load(i: u32, rec: u32) {
     f.colour = pool[at + 3u];
     let mf = pool[at + 4u];
     f.flags = (kind << 24u) | (mf & (AREA | FULL)) | select(0u, OPAQUE, (f.colour >> 24u) == 255u)
-        | select(0u, CURVE, (tflags & T_CURVE) != 0u) | select(PASS_TRANSPARENT, 0u, (tflags & T_OPAQUE) != 0u);
+        | select(0u, CURVE, (tflags & T_CURVE) != 0u) | select(PASS_TRANSPARENT, 0u, (tflags & T_OPAQUE) != 0u)
+        | select(0u, NEAR_FULL, (mf & MF_NEAR_FULL) != 0u);
     if ((mf & AREA) != 0u) {
         if ((mf & FULL) != 0u) {
             f.cov = 0xffffu;
@@ -1702,6 +1707,14 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
         setup();
     }
     let r = resolve(unpack(table[th(H_BACKGROUND) + p]));
+    // The fast path, the hiding and the units read whether a fragment covers the pixel whole
+    // (`Fragment::is_full`). Where a layer is whole only by the list pass's 32-bit area, the
+    // core's may not be: such a pixel is flagged, and its colour stays as made.
+    for (var i = 0u; i < n; i++) {
+        if ((F[i].flags & NEAR_FULL) != 0u && (n > 1u || is_opaque(i))) {
+            undecided = true;
+        }
+    }
     var code = r.code;
     if (undecided) {
         code |= 0x100u;

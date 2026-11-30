@@ -3,7 +3,7 @@
 //! eye's plane; a line lying on a mesh, and the same line a tenth of a unit off it; two faces 2
 //! and 200 steps of the plane grid apart; a cycle of three; three sheets crossing in one pixel; a
 //! stroke over its own fill seen nearly edge-on; two meshes sharing a face; a surface's inner
-//! edges over a bright background. In each, the frame lies within one level of the core's and
+//! edges over a bright background; a see-through triangle fanned past the guard band. In each, the frame lies within one level of the core's and
 //! takes its resolves outside the pixels the drawer flags, and those are fewer than 0.02% of the
 //! frame; at named pixels (where the core decided a pair by majority, by depth, the deepest pixel,
 //! one resolved sample by sample) and the pixels around them, each fragment's depths and bound
@@ -71,13 +71,6 @@ fn scenes() -> Vec<(String, u32, u32, Stream)> {
             sheet(1, [[-3.0, -2.0, -1.0], [3.0, -2.0, 1.0], [3.0, 2.0, 1.0], [-3.0, 2.0, -1.0]], 3, RED),
             sheet(2, [[-3.0, -2.0, 1.0], [3.0, -2.0, -1.0], [3.0, 2.0, -1.0], [-3.0, 2.0, 1.0]], 3, BLUE),
         ],
-    );
-    // The same ground see-through: the eye's plane clips each of its two triangles into a fan
-    // of rows sharing one `(order, sub)`, and both rows of a fan stay in the pixels along the
-    // fan's inner edges.
-    add(
-        "see-through-ground-through-the-eye",
-        vec![sheet(1, [[-80.0, -80.0, 0.0], [80.0, -80.0, 0.0], [80.0, 80.0, 0.0], [-80.0, 80.0, 0.0]], 1, GREEN)],
     );
     // A ground far wider than the frame, reaching behind the eye, and a sheet crossing it.
     add(
@@ -152,6 +145,17 @@ fn scenes() -> Vec<(String, u32, u32, Stream)> {
     out.push(("inner-edges-over-white".into(), W, H, stream_of(white, &[(ball, rec)])));
     let (w, h, s) = grazing();
     out.push(("stroke-over-own-fill-edge-on".into(), w, h, s));
+    // A see-through triangle from the frame's centre reaching far past the guard band: the core
+    // clips it there and fans the rest from its first corner, so the rows of the fan, sharing one
+    // `(order, sub)`, meet along lines from the centre across the frame.
+    let fan = Shape::new(ShapeData::Mesh {
+        positions: vec![[0.0, 0.0, 0.0], [1.0e5, -3.0e4, 0.0], [2.0e4, 1.0e5, 0.0]],
+        triangles: vec![[0, 1, 2]],
+        normals: None,
+    });
+    let rec = probes::mesh_record(1, &fan, GREEN, false);
+    let flat = flat_view(W, H, [0.0, 0.0, 0.0, 1.0]);
+    out.push(("fan-past-the-guard-band".into(), W, H, stream_of(flat, &[(fan, rec)])));
     out
 }
 
@@ -292,12 +296,17 @@ fn same_trace(what: &str, core: &Pixel, ours: &arachne_gpu::drawer::TracedPixel)
 /// above, crossing)`, bottom first.
 type Seen = (u32, u32, bool, bool, bool);
 
-fn same_leaves(name: &str, stream: &Stream, w: u32, h: u32, ours: &[ReportedLeaf]) -> usize {
+/// The leaves of every pixel the drawer did not flag (`flags`).
+fn same_leaves(name: &str, stream: &Stream, w: u32, h: u32, ours: &[ReportedLeaf], flags: &[u8]) -> usize {
     let core = stream
         .contributors(0, 0, w, h)
         .unwrap_or_else(|e| panic!("{name}: {e}"));
     let mut by_pixel: BTreeMap<(u32, u32), Vec<Seen>> = BTreeMap::new();
+    let flagged = |x: u32, y: u32| flags[(y * w + x) as usize] & UNDECIDED != 0;
     for l in ours {
+        if flagged(l.x, l.y) {
+            continue;
+        }
         by_pixel
             .entry((l.x, l.y))
             .or_default()
@@ -305,6 +314,9 @@ fn same_leaves(name: &str, stream: &Stream, w: u32, h: u32, ours: &[ReportedLeaf
     }
     let mut leaves = 0;
     for ((x, y), pixel) in &core {
+        if flagged(*x, *y) {
+            continue;
+        }
         let want: Vec<Seen> = pixel
             .leaves
             .iter()
@@ -362,7 +374,7 @@ fn same_as_core(name: &str, stream: &Stream, w: u32, h: u32, traced: usize) -> C
             same_trace(&what, &report[&(x, y)], &ours[&(x, y)]);
         }
     }
-    let leaves = same_leaves(name, stream, w, h, &reported.leaves);
+    let leaves = same_leaves(name, stream, w, h, &reported.leaves, &drawn.flags);
     println!(
         "{name}: widest {} past-one {} resolves-differ {} flagged {} undecided {} deepest {} \
          batches {} leaves {leaves} draw {:?}",
@@ -542,8 +554,8 @@ fn per_pixel(r: &arachne_gpu::drawer::Reported) -> Vec<Drawn1> {
 /// another start, draws the same bytes, resolves and flags and reports the same leaves at every
 /// pixel, so nothing the drawer decides follows the sequence fragments arrive in past what the
 /// core's own order makes of it. Where the core's own frame or report moves with the start (a
-/// tie its paint order breaks), the pixel is counted and left out; the core holds still
-/// elsewhere.
+/// tie its paint order breaks: a triangle's `sub` is its place in the list), the pixel is
+/// counted and left out.
 #[test]
 fn a_closed_surface_wound_from_another_start_draws_the_same_frame_and_leaves() {
     let (first, second) = (linked_tori(0), linked_tori(7));
@@ -597,10 +609,9 @@ fn a_closed_surface_wound_from_another_start_draws_the_same_frame_and_leaves() {
         "linked tori: {seen} pixels drawn, {overlapping} holding both tori, {moved_core} where the \
          core's own frame or leaves move with the start, {moved} where only the drawer's do"
     );
-    assert!(overlapping > 0, "the tori never overlap");
-    assert_eq!(moved, 0, "the drawer moves with the start: first {first_moved:?}");
     assert!(
-        moved_core * 100 < seen,
-        "the core moves at {moved_core} of {seen} pixels: the scene does not test invariance"
+        overlapping >= 100,
+        "{overlapping} pixels hold both tori where the core holds still: the scene tests too little"
     );
+    assert_eq!(moved, 0, "the drawer moves with the start: first {first_moved:?}");
 }

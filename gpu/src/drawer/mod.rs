@@ -90,9 +90,12 @@ pub const MOST_TRACED: u32 = 64;
 /// The most edges of one path layer reaching into one pixel that the exact arm sorts
 /// (`coverage.wgsl`'s `MOST_EDGES`).
 pub const MOST_EDGES: u32 = 128;
-/// A pixel whose order the resolve could not decide as the core's would. The ordering step
-/// evaluates every decision in the core's own arithmetic, so it sets none; the flag and its count
-/// stay, read by the measurements, for a resolve that would leave a margin.
+/// A pixel the resolve could not decide as the core's would. The ordering step evaluates every
+/// decision in the core's own arithmetic, so it sets none for the order. The exact arm's list pass
+/// reads a layer's area in 32 bits, so where it takes a layer as covering the pixel whole while an
+/// edge reaches into the pixel, the core's 64-bit area may fall short of whole, and with it the
+/// fast path, the hiding and the units that read it: such a pixel, where it matters (more than one
+/// fragment, or an opaque one), is flagged, its colour as made.
 pub const UNDECIDED: u8 = 1;
 
 const PARAM_BYTES: u64 = 64;
