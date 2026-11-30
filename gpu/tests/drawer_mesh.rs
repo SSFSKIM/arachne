@@ -23,7 +23,7 @@ fn every_mesh_only_state_lies_within_one_level_of_the_core_with_its_masks_exact(
         let mesh_only = !data.triangles.is_empty()
             && data.layers.is_empty()
             && data.blocks.is_empty()
-            && data.labels.as_ref().is_none_or(|l| l.groups.is_empty())
+            && data.labels.is_none()
             && data.needs.is_empty();
         if !mesh_only {
             continue;

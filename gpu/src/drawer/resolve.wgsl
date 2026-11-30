@@ -1,119 +1,143 @@
 // The resolve: one pixel's fragment list read whole and made its colour, as the core's
-// `composite::resolve_pixel_traced` makes it (without labels, which the drawer refuses for now):
-// the fast path, the coverage resolve over units, the sample resolve, each composited with Cairo's
-// 8-bit "over" on encoded colour.
+// `composite::resolve_pixel_traced` makes it (without labels, which the drawer refuses): the
+// fast path, the coverage resolve over units, the sample resolve, each composited with Cairo's
+// 8-bit "over" on encoded colour; and, asked for, the pixel's leaves as the core's contributor
+// report finds them (`contributors::of_pixel_placed`), from the same draw.
 //
 // The list arrives in no order. The fragments are first put in the core's input sequence (the
 // opaque pass, then the transparent; within each, meshes, paths, blocks; within each, ascending
-// row), where one point's coincident blocks are coalesced as the opaque pass coalesces them.
+// row), where one point's coincident plain fragments are coalesced as the opaque pass coalesces
+// them.
 //
-// THE ORDERING STEP is everything between the marks below: a fragment's depth at an order point,
-// whether two fragments are one depth there, the pixel's pairwise orders and the ranks. Here a
-// depth is its item's plane read in 32-bit floats, two depths tie where the core's own error
-// bounds hold them one depth, and a comparison inside the 32-bit evaluation's own error marks the
-// pixel undecided. What the core adds there (a curve's and a fringe's depths, a key on a shared
-// identity's plane, `coplanar_tied`, `near_parallel`, `lines`, `own_layers`, a stroke over its own
-// fill, the labels' placement, the exact second evaluation) replaces this step and nothing after.
+// THE ORDERING STEP is everything between the marks below, a port of the core's: a fragment's
+// depth at each order point and its bound (`composite::Depths::of`, `Producer::point_depths`,
+// `plane_depths`, `composite::strokes_on_own_fills`), which depth a fragment is read at against
+// which neighbour (`Depths::against`), the pair rules (`order::tied`, `coplanar_tied`,
+// `within_term`, `lines`, `lines_term`, `near_parallel`, `own_layers`), and the pixel's and each
+// order point's orders (`order::shared`, `Shared::decided`, `ranked`). Its arithmetic is the
+// core's: every 64-bit float operation the core makes, in the core's order, on the core's own
+// numbers from the table, in soft binary64 (`f64.wgsl`), so each decision is the core's bit for
+// bit. A comparison is first tried in 32-bit floats with a bound on that evaluation's own error
+// (`relation32`); only a comparison the bound decides is taken from it, the rest are made again
+// in 64 bits.
 
 struct Params {
     width: u32,
     height: u32,
     tiles_x: u32,
     batch: u32,
-    // Where each producer's rows start in `table`, in words.
-    tri_base: u32,
-    layer_base: u32,
-    block_base: u32,
+    // 0 the frame; MODE_LEAVES also each pixel's leaves into `out`; MODE_TRACE also what the
+    // window's pixels read into `out`.
+    mode: u32,
+    // `out`'s words.
+    out_words: u32,
+    // The traced window, pixels `x0..x1` by `y0..y1`.
+    wx0: u32,
+    wy0: u32,
+    wx1: u32,
+    wy1: u32,
     pad0: u32,
     pad1: u32,
     pad2: u32,
     pad3: u32,
     pad4: u32,
     pad5: u32,
-    pad6: u32,
-    pad7: u32,
-    pad8: u32,
 }
 
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read> member: array<u32>;
-@group(0) @binding(2) var<storage, read> pix: array<u32>;
+// Per pixel its list's head and count (`lists.wgsl`), then from word 2 * width * height, per
+// pixel its resolve (0 background, 1 fast, 2 coverage, 3 sample) | its flags << 8.
+@group(0) @binding(2) var<storage, read_write> pix: array<u32>;
 @group(0) @binding(3) var<storage, read> pool: array<u32>;
-// Per item (RES_WORDS): order, sub (a block's: its depth's hash), surface, flags (1 opaque pass, 2
-// depth along a curve), its depth plane a, b, c and error bound as 32-bit floats, the hash of its
-// plane's 64-bit a, b, c.
-@group(0) @binding(4) var<storage, read> table: array<u32>;
-@group(0) @binding(5) var<storage, read> background: array<u32>;
-// Per pixel: its resolve (0 background, 1 fast, 2 coverage, 3 sample), | 0x100 decided inside the
-// 32-bit evaluation's error, | 0x200 a depth read along a curve, which this resolve does not port.
-@group(0) @binding(6) var<storage, read_write> classes: array<u32>;
-@group(0) @binding(7) var<storage, read_write> control: array<atomic<u32>>;
-
-// Per record of the pool, ROW_WORDS * 2 words: its fragment's rows of the pixel's pairwise orders.
-@group(0) @binding(8) var<storage, read_write> scratch: array<u32>;
+// `table` is binding 4 (`table.wgsl`).
+@group(0) @binding(5) var<storage, read_write> control: array<atomic<u32>>;
+// Per record of the pool, SCRATCH_WORDS: its fragment's rows of the pixel's pairwise orders (in
+// front, strong), and, for the first fragment of a leaf, the leaf's row of the contributor
+// report's `before`.
+@group(0) @binding(6) var<storage, read_write> scratch: array<u32>;
+// Per record of the pool, ROWS_WORDS: at each order point, the curve segment its depth is read
+// on (a stroke's), or the outline segment its fringe is read at (`outline.wgsl`; NONE: at the
+// point itself).
+@group(0) @binding(7) var<storage, read_write> rows: array<u32>;
+// The leaves (LEAF_WORDS each) or the window's traces (TRACE_WORDS a pixel).
+@group(0) @binding(8) var<storage, read_write> out: array<u32>;
 
 override STRIDE: u32 = 12u;
 
 // The most fragments one pixel's resolve holds. A shader's running time must be bounded, so a
 // pixel holding more is refused by name, with its count. The bound is what the resolve's private
 // and function memory allow together within WGSL's guaranteed 8,192 bytes, from this layout:
-// - per fragment, its `Frag` (48 bytes), one byte in each of the seven index lanes (7), and 16
-//   bytes left to the ordering step that replaces this one: FRAGMENT_BYTES;
-// - fixed, at most FIXED_BYTES: the order points' offsets (128), the shown set (16), the private
-//   scalars (40), and every function's own variables summed (at most 584; fewer are ever live at
-//   once).
-// Nothing quadratic in the bound is private: the pairwise orders live in `scratch`, a region per
-// pool record, so their size follows the pool. N is a multiple of 4 (four lane bytes a word) and
-// below 256 (a lane byte holds an index or a count). The drawer's unit test measures this layout
-// as naga lays it out (`drawer::tests`).
+// - per fragment, its `Frag` (48 bytes) and one byte in each of the seven index lanes (7):
+//   FRAGMENT_BYTES;
+// - fixed, at most FIXED_BYTES: the order points' offsets (136), the shown set (16), the private
+//   scalars, and the deepest chain of calls' own variables (the drawer's unit test measures it).
+// Nothing quadratic in the bound is private: the pairwise orders and the contributor report's
+// `before` live in `scratch`, a region per pool record, so their size follows the pool. N is a
+// multiple of 4 (four lane bytes a word) and below 255 (a lane byte holds an index, a count, or
+// 255 for none). The drawer's unit test measures this layout as naga lays it out
+// (`drawer::tests`).
 const PRIVATE_BUDGET: u32 = 8192u;
-const FIXED_BYTES: u32 = 768u;
-const FRAGMENT_BYTES: u32 = 71u;
+const FIXED_BYTES: u32 = 1600u;
+const FRAGMENT_BYTES: u32 = 55u;
 const N: u32 = ((PRIVATE_BUDGET - FIXED_BYTES) / FRAGMENT_BYTES) / 4u * 4u;
 const ROW_WORDS: u32 = (N + 31u) / 32u;
 const PAIR_STRIDE: u32 = 2u * ROW_WORDS;
-const RES_WORDS: u32 = 12u;
+const SCRATCH_WORDS: u32 = 3u * ROW_WORDS;
+const ROWS_WORDS: u32 = 16u;
+const LEAF_WORDS: u32 = 4u;
+// A traced pixel: its count, resolve, flat, a word spare; per fragment its order, sub, colour and
+// the order points it covers, its depths' bound and its 16 depths (64-bit); each order point's
+// rank of every fragment covering it, front first, a byte each (255 past its end); each
+// fragment's rows of the pairwise orders.
+const TRACE_WORDS: u32 = 4u + 38u * N + 4u * N + PAIR_STRIDE * N;
+const MODE_LEAVES: u32 = 1u;
+const MODE_TRACE: u32 = 2u;
 const SPLIT: u32 = 0x80000000u;
+// Frag.flags: the fill whose depth a stroke takes (`strokes_on_own_fills`), 0xff none; FRINGE its
+// depth read at its outline where an order point lies outside it; AREA, FULL as listed; OPAQUE;
+// CURVE its depth along a curve; PASS_TRANSPARENT; its producer << 24.
+const FILL_NONE: u32 = 0xffu;
+const FRINGE: u32 = 0x100u;
 const AREA: u32 = 0x10000u;
 const FULL: u32 = 0x20000u;
 const OPAQUE: u32 = 0x40000u;
 const CURVE: u32 = 0x80000u;
 const PASS_TRANSPARENT: u32 = 0x100000u;
+const KIND_TRI: u32 = 0u;
+const KIND_LAYER: u32 = 1u;
 const KIND_BLOCK: u32 = 2u;
 const ERROR_BOUND: u32 = 1u;
-const NONE: u32 = 0xffffffffu;
+const ERROR_LEAVES: u32 = 4u;
 const PIXEL: u32 = 99u;
-const TIE: u32 = 0u;
-const NEARER: u32 = 1u;
-const FARTHER: u32 = 2u;
-// A 64-bit float's unit roundoff (the core's read error), and a bound on a 32-bit evaluation of
-// a + b x + c y from 64-bit coefficients (their conversion and the evaluation's own rounding).
-const U64: f32 = 1.1102230246251565e-16;
-const E32: f32 = 4.8e-7;
 
 struct Frag {
     rec: u32,
+    // Its row in its producer's table.
+    row: u32,
     order: u32,
     sub: u32,
     surface: u32,
-    // Producer (0 meshes, 1 paths, 2 blocks) << 24 | AREA, FULL, OPAQUE, CURVE, PASS_TRANSPARENT.
     flags: u32,
-    // The order points its coverage is not zero at.
+    // Bits 0..15: the order points it covers (its coverage there not zero); bits 16..31: those
+    // where its depth is its own fill's (`strokes_on_own_fills`).
     cov: u32,
     colour: u32,
-    hash: u32,
-    plane: vec4<f32>,
+    // Its depths' bound (`Depths::err`) and its own share (`Fragment::own`), 64-bit.
+    err: vec2<u32>,
+    own: vec2<u32>,
 }
 
 var<private> F: array<Frag, N>;
 var<private> n: u32;
-var<private> px: f32;
-var<private> py: f32;
+var<private> pxu: u32;
+var<private> pyu: u32;
 var<private> flat: bool;
 var<private> undecided: bool;
 // Seven lanes of N bytes: the pixel's order (`ORD`, `no` long); the fragments the sub-samples are
 // ranked among, once ranked (`RSET`, `nr` long); a rank's output, what is left to rank, and its
-// input; each unit's first and end place in the order (`nu` units).
+// input; each unit's first and end place in the order (`nu` units). The leaves reuse them once
+// the colour is made.
 const ORD: u32 = 0u;
 const RSET: u32 = 1u;
 const RK_OUT: u32 = 2u;
@@ -138,14 +162,6 @@ fn set_lane(l: u32, i: u32, v: u32) {
     let shift = 8u * (at % 4u);
     lanes[at / 4u] = (lanes[at / 4u] & ~(255u << shift)) | ((v & 255u) << shift);
 }
-
-// Each order point's offset in its pixel (`composite::sample_point`).
-var<private> SPX: array<f32, 16> = array<f32, 16>(
-    0.03125, 0.46875, 0.71875, 0.84375, 0.15625, 0.28125, 0.53125, 0.90625,
-    0.09375, 0.40625, 0.65625, 0.78125, 0.21875, 0.34375, 0.59375, 0.96875);
-var<private> SPY: array<f32, 16> = array<f32, 16>(
-    0.09375, 0.03125, 0.15625, 0.21875, 0.46875, 0.28125, 0.34375, 0.40625,
-    0.65625, 0.53125, 0.71875, 0.59375, 0.84375, 0.78125, 0.96875, 0.90625);
 
 fn unpack(v: u32) -> vec4<u32> {
     return vec4<u32>(v & 255u, (v >> 8u) & 255u, (v >> 16u) & 255u, v >> 24u);
@@ -251,55 +267,331 @@ fn painted(a: u32, b: u32) -> u32 {
 
 // ---- THE ORDERING STEP ----------------------------------------------------------------------
 
-fn depth(i: u32, k: u32) -> f32 {
-    let p = F[i].plane;
-    return p.x + p.y * (px + SPX[k]) + p.z * (py + SPY[k]);
+// Fragment `i`'s item row in the table, its path layer's extra row, its identities, shares and
+// flat record.
+fn item(i: u32) -> u32 {
+    return th(source(i)) + F[i].row * RES_WORDS;
 }
 
-// The core's error bound of `i`'s depth anywhere in the pixel (`Depths::of_plane`), and the
-// 32-bit evaluation's own.
-fn err_core(i: u32) -> f32 {
-    let p = F[i].plane;
-    return p.w + 4.0 * U64 * (abs(p.x) + abs(p.y) * (px + 1.0) + abs(p.z) * (py + 1.0));
+fn lx_of(i: u32) -> u32 {
+    return th(H_LX) + F[i].row * LX_WORDS;
 }
 
-fn err32(i: u32) -> f32 {
-    let p = F[i].plane;
-    return E32 * (abs(p.x) + abs(p.y) * (px + 1.0) + abs(p.z) * (py + 1.0));
+fn is_path(i: u32) -> bool {
+    return source(i) == KIND_LAYER;
 }
 
-// `a` against `b` at order point `k`, both covering it: one depth (`order::tied`), or which is
-// nearer. Where the 32-bit reading cannot tell the core's answer, it is taken as read and the
-// pixel is marked undecided.
+fn ident(i: u32, s: u32) -> u32 {
+    return table[item(i) + 12u + s];
+}
+
+fn snap_of(i: u32) -> vec2<u32> {
+    return td(item(i) + 16u);
+}
+
+fn wide_of(i: u32) -> vec2<u32> {
+    return td(item(i) + 18u);
+}
+
+fn record_of(i: u32) -> u32 {
+    return table[item(i) + 20u];
+}
+
+fn fill_of(i: u32) -> u32 {
+    return F[i].flags & FILL_NONE;
+}
+
+fn rows_at(i: u32, k: u32) -> u32 {
+    return rows[F[i].rec * ROWS_WORDS + k];
+}
+
+// `composite::shared_identity`: where in `a`'s identities lies the first one `b` holds too; NONE.
+fn shared_identity(a: u32, b: u32) -> u32 {
+    for (var s = 0u; s < 4u; s++) {
+        let p = ident(a, s);
+        if (p != 0u && (p == ident(b, 0u) || p == ident(b, 1u) || p == ident(b, 2u) || p == ident(b, 3u))) {
+            return s;
+        }
+    }
+    return NONE;
+}
+
+// `order::one_plane`.
+fn one_plane(a: u32, b: u32) -> bool {
+    return shared_identity(a, b) != NONE;
+}
+
+// `order::own_layers`: one path's fill and one of its own strokes.
+fn own_layers(a: u32, b: u32) -> bool {
+    return is_path(a) && is_path(b) && F[a].order == F[b].order && F[a].sub / 3u == F[b].sub / 3u
+        && F[a].sub != F[b].sub && (F[a].sub % 3u == 1u || F[b].sub % 3u == 1u);
+}
+
+// Order point `k`'s coordinates, 64-bit, as `composite::sample_point` makes them (16: the
+// pixel's centre).
+fn spx(k: u32) -> vec2<u32> {
+    return sample_x(pxu, k);
+}
+
+fn spy(k: u32) -> vec2<u32> {
+    return sample_y(pyu, k);
+}
+
+// `x + 1.0`, `y + 1.0` of the pixel, where `Depths` reads a plane's rounding.
+fn corner_x() -> vec2<u32> {
+    return d_from_u32(pxu + 1u);
+}
+
+fn corner_y() -> vec2<u32> {
+    return d_from_u32(pyu + 1u);
+}
+
+// Fragment `i`'s depth at order point `k` as its producer reads it (`Depths::of`): along its
+// curve at the segment its read found (`Producer::point_depths`, `curve.wgsl`); for a sloped
+// fill at its fringe, its plane at the outline's nearest point (`path::fringe_depths`);
+// elsewhere its plane (`Depths::of_plane`).
+fn base_depth(i: u32, k: u32) -> vec2<u32> {
+    if ((F[i].flags & CURVE) != 0u) {
+        return d_add(curve_key(rows_at(i, k), pxu, pyu, k), D_ZERO);
+    }
+    let t = item(i);
+    let a = td(t + 4u);
+    let b = td(t + 6u);
+    let c = td(t + 8u);
+    if ((F[i].flags & FRINGE) != 0u) {
+        let code = rows_at(i, k);
+        if (code != NONE) {
+            let q = outline_point(code, D2(spx(k), spy(k)));
+            return d_add(plane_at(a, b, c, q.x, q.y), D_ZERO);
+        }
+        return d_add(plane_at(a, b, c, spx(k), spy(k)), D_ZERO);
+    }
+    if (d_eq(b, D_ZERO) && d_eq(c, D_ZERO)) {
+        return d_add(a, D_ZERO);
+    }
+    return plane_at(a, b, c, spx(k), spy(k));
+}
+
+// Its depth at `k` as the order reads it against a fragment it shares no plane with: its own,
+// or its own fill's where `strokes_on_own_fills` took that.
+fn own_depth(i: u32, k: u32) -> vec2<u32> {
+    if (((F[i].cov >> (16u + k)) & 1u) != 0u) {
+        return base_depth(fill_of(i), k);
+    }
+    return base_depth(i, k);
+}
+
+// Where `a` is read against `b` on a plane both lie on (`Depths::against`): its path layer's
+// key on the first identity of its own that `b` lies on too, where it has one (its row in
+// H_ON_PLANE, `Producer::plane_depths`); NONE: its own depths.
+fn against_row(a: u32, b: u32) -> u32 {
+    if (!is_path(a)) {
+        return NONE;
+    }
+    let s = shared_identity(a, b);
+    if (s == NONE) {
+        return NONE;
+    }
+    let lx = lx_of(a);
+    let bits = table[lx + 1u] >> 4u;
+    if (((bits >> s) & 1u) == 0u) {
+        return NONE;
+    }
+    return th(H_ON_PLANE) + (table[lx + 15u] + countOneBits(bits & ((1u << s) - 1u))) * 8u;
+}
+
+struct Read {
+    d: vec2<u32>,
+    e: vec2<u32>,
+}
+
+// `a`'s depth at `k` and its bound, as read against `b` (`Depths::against`).
+fn read_against(a: u32, b: u32, k: u32) -> Read {
+    let row = against_row(a, b);
+    if (row != NONE) {
+        let pa = td(row);
+        let pb = td(row + 2u);
+        let pc = td(row + 4u);
+        return Read(d_add(plane_at(pa, pb, pc, spx(k), spy(k)), D_ZERO),
+            d_add(td(row + 6u), read_error(pa, pb, pc, corner_x(), corner_y())));
+    }
+    return Read(own_depth(a, k), F[a].err);
+}
+
+// `order::tied`.
+fn tied(a: vec2<u32>, ea: vec2<u32>, b: vec2<u32>, eb: vec2<u32>) -> bool {
+    return d_eq(a, b) || (d_is_finite(a) && d_is_finite(b) && d_le(d_abs(d_sub(a, b)), d_add(ea, eb)));
+}
+
+// `within_term`'s and `lines_term`'s `reach`: `e + (|d| + e) share`.
+fn reach(d: vec2<u32>, e: vec2<u32>, share: vec2<u32>) -> vec2<u32> {
+    return d_add(e, d_mul(d_add(d_abs(d), e), share));
+}
+
+// `within_term`'s share of `f` against `other`: its `wide` where both carry one, else its `snap`.
+fn share_of(f: u32, other: u32) -> vec2<u32> {
+    if (d_ge(wide_of(f), D_ZERO) && d_ge(wide_of(other), D_ZERO)) {
+        return wide_of(f);
+    }
+    return snap_of(f);
+}
+
+// `order::within_term`.
+fn within_term(a: u32, ra: Read, b: u32, rb: Read) -> bool {
+    let sa = share_of(a, b);
+    let sb = share_of(b, a);
+    return !(d_is_finite(sa) && d_is_finite(sb))
+        || tied(ra.d, reach(ra.d, ra.e, sa), rb.d, reach(rb.d, rb.e, sb));
+}
+
+// `order::lines`.
+fn lines(a: u32, b: u32) -> bool {
+    return d_ge(F[a].own, D_ZERO) && d_ge(F[b].own, D_ZERO) && !one_plane(a, b);
+}
+
+// `order::near_parallel`, as `depth::tested` runs it: the lower handle first.
+fn near_parallel(a: u32, b: u32) -> bool {
+    let ha = record_of(a) - 1u;
+    let hb = record_of(b) - 1u;
+    return near_parallel_records(min(ha, hb), max(ha, hb));
+}
+
+// `order::coplanar_tied`.
+fn coplanar_tied(a: u32, ra: Read, b: u32, rb: Read) -> bool {
+    if (one_plane(a, b)) {
+        return within_term(a, ra, b, rb);
+    }
+    if (lines(a, b)) {
+        return tied(ra.d, reach(ra.d, ra.e, F[a].own), rb.d, reach(rb.d, rb.e, F[b].own));
+    }
+    return record_of(a) != 0u && record_of(b) != 0u && within_term(a, ra, b, rb) && near_parallel(a, b);
+}
+
+// What `order::shared` reads of `a` against `b` at an order point both cover: R_TIE where they
+// are one depth (`tied`, `coplanar_tied`); R_A_NEARER where `a`'s depth is the less; R_A_LESS and
+// R_A_GREATER `total_cmp`'s order of the two (what `order::ordered` reads where depth decides).
+const R_TIE: u32 = 1u;
+const R_A_NEARER: u32 = 2u;
+const R_A_LESS: u32 = 4u;
+const R_A_GREATER: u32 = 8u;
+const R_UNKNOWN: u32 = 0x80000000u;
+
 fn relation(a: u32, b: u32, k: u32) -> u32 {
-    if (F[a].hash == F[b].hash && all(F[a].plane.xyz == F[b].plane.xyz)) {
-        return TIE;
+    let quick = relation32(a, b, k);
+    if (quick != R_UNKNOWN) {
+        return quick;
     }
-    let da = depth(a, k);
-    let db = depth(b, k);
-    let d = abs(da - db);
-    let t = err_core(a) + err_core(b);
-    let e = err32(a) + err32(b);
-    if (d > t + e) {
-        return select(FARTHER, NEARER, da < db);
+    let ra = read_against(a, b, k);
+    let rb = read_against(b, a, k);
+    var r = 0u;
+    if (tied(ra.d, ra.e, rb.d, rb.e) || coplanar_tied(a, ra, b, rb)) {
+        r = R_TIE;
     }
-    if (d + e <= t) {
-        return TIE;
+    if (d_lt(ra.d, rb.d)) {
+        r |= R_A_NEARER;
     }
-    undecided = true;
-    if (d <= t) {
-        return TIE;
+    let c = d_total_cmp(ra.d, rb.d);
+    if (c < 0) {
+        r |= R_A_LESS;
+    } else if (c > 0) {
+        r |= R_A_GREATER;
     }
-    return select(FARTHER, NEARER, da < db);
+    return r;
 }
 
-// `order::at_sample` of `a` against `b` at `k` (0 in front, 1 equal, 2 behind), both covering it.
+// Whether `a`'s depth at `k` against `b` is its item's plane read at the point: no curve, no
+// fringe there, not its fill's, no plane row against `b`.
+fn plain_read(a: u32, b: u32, k: u32) -> bool {
+    let f = F[a].flags;
+    if ((f & CURVE) != 0u || ((F[a].cov >> (16u + k)) & 1u) != 0u) {
+        return false;
+    }
+    if ((f & FRINGE) != 0u && rows_at(a, k) != NONE) {
+        return false;
+    }
+    return against_row(a, b) == NONE;
+}
+
+// The 32-bit tier: `relation` where its 32-bit evaluation decides it, else R_UNKNOWN. Two depths
+// read on one plane's identical coefficients are one depth (`tied`'s `a == b`). Otherwise each
+// depth is read in 32 bits from its plane's coefficients as 32-bit floats (`v`), the order
+// point's coordinates exact; `v` lies within `E = 2^-20 (|a| + |b x| + |c y|) + 2^-100` of the
+// 64-bit read (the coefficients' conversion, `2^-24` of each term; the 32-bit evaluation's own
+// roundings, `3 2^-24`; the 64-bit read's, `3 2^-53`; and a flushed subnormal, below `2^-126`).
+// The pair is one depth in the core only where `|da - db|` is at most `ea + eb` (`tied`) or the
+// reaches of `coplanar_tied`'s term, each at most `e + (|d| + e) s` with `s` the share that
+// applies (`snap` or `wide`, `own` for `lines`); where `|va - vb|` less both `E`s exceeds the
+// largest of those, read from above, by a margin past the 32-bit rounding of the test itself,
+// the two are not one depth, and `va < vb` is `da < db`. A share that is not finite, and any
+// coefficient or bound that is not a finite 32-bit float, leave it to the 64-bit tier.
+// A 64-bit float's magnitude, rounded up to a 32-bit float.
+fn mag_up(v: vec2<u32>) -> f32 {
+    return max(abs(d_to_f32_up(v)), abs(d_to_f32_down(v)));
+}
+
+fn relation32(a: u32, b: u32, k: u32) -> u32 {
+    if (!plain_read(a, b, k) || !plain_read(b, a, k)) {
+        return R_UNKNOWN;
+    }
+    let ta = item(a);
+    let tb = item(b);
+    if (table[ta + 4u] == table[tb + 4u] && table[ta + 5u] == table[tb + 5u]
+        && table[ta + 6u] == table[tb + 6u] && table[ta + 7u] == table[tb + 7u]
+        && table[ta + 8u] == table[tb + 8u] && table[ta + 9u] == table[tb + 9u]
+        && d_is_finite(td(ta + 4u)) && d_is_finite(td(ta + 6u)) && d_is_finite(td(ta + 8u))) {
+        return R_TIE;
+    }
+    let x = f32(pxu * 32u + SAMPLE_X32[k]) * 0.03125;
+    let y = f32(pyu * 32u + SAMPLE_Y32[k]) * 0.03125;
+    let pa = vec3<f32>(bitcast<f32>(table[ta + 21u]), bitcast<f32>(table[ta + 22u]), bitcast<f32>(table[ta + 23u]));
+    let pb = vec3<f32>(bitcast<f32>(table[tb + 21u]), bitcast<f32>(table[tb + 22u]), bitcast<f32>(table[tb + 23u]));
+    let ma = abs(pa.x) + abs(pa.y * x) + abs(pa.z * y);
+    let mb = abs(pb.x) + abs(pb.y * x) + abs(pb.z * y);
+    // Not finite (an infinite coefficient or term) or a NaN: the 64-bit tier.
+    if (!(ma <= 3.0e38) || !(mb <= 3.0e38)) {
+        return R_UNKNOWN;
+    }
+    let va = pa.x + pa.y * x + pa.z * y;
+    let vb = pb.x + pb.y * x + pb.z * y;
+    let big_a = ma * 9.5367431640625e-7 + 7.888609052210118e-31;
+    let big_b = mb * 9.5367431640625e-7 + 7.888609052210118e-31;
+    let ea = d_to_f32_up(F[a].err);
+    let eb = d_to_f32_up(F[b].err);
+    var sa = 0.0;
+    var sb = 0.0;
+    if (one_plane(a, b) || (record_of(a) != 0u && record_of(b) != 0u)) {
+        sa = mag_up(share_of(a, b));
+        sb = mag_up(share_of(b, a));
+    }
+    if (d_ge(F[a].own, D_ZERO) && d_ge(F[b].own, D_ZERO)) {
+        sa = max(sa, mag_up(F[a].own));
+        sb = max(sb, mag_up(F[b].own));
+    }
+    let t = ea + eb + (abs(va) + big_a + ea) * sa + (abs(vb) + big_b + eb) * sb;
+    if (!(t <= 3.0e38) || !(ea >= 0.0) || !(eb >= 0.0)) {
+        return R_UNKNOWN;
+    }
+    let gap = abs(va - vb) * (1.0 - 2.384185791015625e-7) - (big_a + big_b);
+    if (gap > t * (1.0 + 3.814697265625e-6) + 7.52316384526264e-37) {
+        if (va < vb) {
+            return R_A_NEARER | R_A_LESS;
+        }
+        return R_A_GREATER;
+    }
+    return R_UNKNOWN;
+}
+
+// `order::at_sample` of `a` against `b` at `k` (0 in front, 1 equal, 2 behind), both covering it:
+// paint order where weak (`weak_at`: own layers, one depth), else `total_cmp`'s.
 fn at_sample(a: u32, b: u32, k: u32) -> u32 {
     let r = relation(a, b, k);
-    if (r == TIE) {
+    if (own_layers(a, b) || (r & R_TIE) != 0u) {
         return painted(a, b);
     }
-    return select(2u, 0u, r == NEARER);
+    if ((r & R_A_LESS) != 0u) {
+        return 0u;
+    }
+    return select(1u, 2u, (r & R_A_GREATER) != 0u);
 }
 
 // The sub-sample orders as the resolve reads them (`front_at`, `behind_at`, `strong_at`): flat,
@@ -321,36 +613,38 @@ fn behind_at(a: u32, b: u32, k: u32) -> bool {
     return covers(a, k) && covers(b, k) && at_sample(a, b, k) == 2u;
 }
 
+// `order::strong_at`.
 fn strong_at(a: u32, b: u32, k: u32) -> bool {
     if (flat) {
         return false;
     }
-    return covers(a, k) && covers(b, k) && relation(a, b, k) != TIE;
+    return covers(a, k) && covers(b, k) && !own_layers(a, b) && (relation(a, b, k) & R_TIE) == 0u;
 }
 
 // The pixel's pairwise orders, in the scratch region of each fragment's record: row `a` (at
 // `a`'s record) holds bit `b` where `a` is in front of `b` (table 0), and where depth decided that
 // pair (table 1).
-fn pair_word(table: u32, a: u32, b: u32) -> u32 {
-    return F[a].rec * PAIR_STRIDE + table * ROW_WORDS + b / 32u;
+fn pair_word(table_: u32, a: u32, b: u32) -> u32 {
+    return F[a].rec * SCRATCH_WORDS + table_ * ROW_WORDS + b / 32u;
 }
 
-fn bit_of(table: u32, a: u32, b: u32) -> bool {
-    return ((scratch[pair_word(table, a, b)] >> (b % 32u)) & 1u) != 0u;
+fn bit_of(table_: u32, a: u32, b: u32) -> bool {
+    return ((scratch[pair_word(table_, a, b)] >> (b % 32u)) & 1u) != 0u;
 }
 
-fn set_bit(table: u32, a: u32, b: u32) {
-    let w = pair_word(table, a, b);
+fn set_bit(table_: u32, a: u32, b: u32) {
+    let w = pair_word(table_, a, b);
     scratch[w] |= 1u << (b % 32u);
 }
 
 // Each pair's order at the pixel (`order::shared`, `Shared::decided`): flat, paint order;
-// otherwise from the order points both cover: depth where every one that is not a tie agrees,
-// the majority where they disagree, paint order where none decides.
+// otherwise from the order points both cover: paint order between a path's fill and its own
+// stroke, depth where every one that is not a tie agrees, the majority where they disagree,
+// paint order where none decides.
 fn pair_orders() {
     for (var a = 0u; a < n; a++) {
         for (var w = 0u; w < PAIR_STRIDE; w++) {
-            scratch[F[a].rec * PAIR_STRIDE + w] = 0u;
+            scratch[F[a].rec * SCRATCH_WORDS + w] = 0u;
         }
     }
     for (var a = 0u; a < n; a++) {
@@ -368,13 +662,15 @@ fn pair_orders() {
                     }
                     both += 1u;
                     let r = relation(a, b, k);
-                    if (r == NEARER) {
-                        a_front += 1u;
-                    } else if (r == FARTHER) {
-                        b_front += 1u;
+                    if ((r & R_TIE) == 0u) {
+                        if ((r & R_A_NEARER) != 0u) {
+                            a_front += 1u;
+                        } else {
+                            b_front += 1u;
+                        }
                     }
                 }
-                if (both > 0u && (a_front > 0u || b_front > 0u)) {
+                if (both > 0u && !own_layers(a, b) && (a_front > 0u || b_front > 0u)) {
                     strong = true;
                     if (b_front == 0u) {
                         o = 0u;
@@ -398,6 +694,135 @@ fn pair_orders() {
             }
         }
     }
+}
+
+// What the order reads of each fragment before any pair (`Depths::of`, then
+// `strokes_on_own_fills`): its own share, its depths' bound, and where its depths do not come
+// from its plane at the point, which curve or outline segment gives each (`rows`).
+fn setup() {
+    let cx = corner_x();
+    let cy = corner_y();
+    for (var i = 0u; i < n; i++) {
+        F[i].flags |= FILL_NONE;
+        F[i].own = D_NEG_INF;
+        if (is_path(i)) {
+            F[i].own = td(lx_of(i) + 4u);
+        }
+        if ((F[i].flags & CURVE) != 0u) {
+            // `path::own_at`, `Producer::point_depths` along the curve.
+            F[i].own = curve_own(F[i].row, pxu, pyu);
+            let r = curve_read(F[i].row, pxu, pyu);
+            for (var k = 0u; k < 16u; k++) {
+                rows[F[i].rec * ROWS_WORDS + k] = r.seg[k];
+            }
+            F[i].err = r.err;
+            continue;
+        }
+        let t = item(i);
+        let a = td(t + 4u);
+        let b = td(t + 6u);
+        let c = td(t + 8u);
+        let e = td(t + 10u);
+        let inside = pool[F[i].rec * STRIDE + 4u] & 0xffffu;
+        if (is_path(i) && !(d_eq(b, D_ZERO) && d_eq(c, D_ZERO)) && inside != 0xffffu) {
+            // `path::fringe_depths`: at an order point outside its outline (the rasterizer's own
+            // point test, the record's mask), the plane at the outline's nearest point; the bound
+            // the plane's own and the most any read rounds.
+            let lx = lx_of(i);
+            var rounding = read_error(a, b, c, cx, cy);
+            for (var k = 0u; k < 17u; k++) {
+                var q = D2(spx(k), spy(k));
+                var code = NONE;
+                if (k < 16u && ((inside >> k) & 1u) == 0u) {
+                    code = nearest_on_outline(lx, q, pyu);
+                    if (code != NONE) {
+                        q = outline_point(code, q);
+                    }
+                }
+                if (k < 16u) {
+                    rows[F[i].rec * ROWS_WORDS + k] = code;
+                }
+                rounding = d_max(rounding, read_error(a, b, c, q.x, q.y));
+            }
+            F[i].flags |= FRINGE;
+            F[i].err = d_add(e, rounding);
+            continue;
+        }
+        // `Depths::of_plane`.
+        F[i].err = d_add(e, read_error(a, b, c, cx, cy));
+    }
+    // `composite::strokes_on_own_fills`: where a stroke drawn after its fill and the fill both
+    // cover an order point, the stroke takes the nearer of the two depths there.
+    for (var j = 0u; j < n; j++) {
+        if (!is_path(j) || F[j].sub % 3u != 1u) {
+            continue;
+        }
+        for (var i = 0u; i < n; i++) {
+            if (F[i].sub < F[j].sub || !own_layers(i, j)) {
+                continue;
+            }
+            let on_err = F[j].err;
+            let own_err = F[i].err;
+            var err = D_ZERO;
+            var taken = 0u;
+            for (var k = 0u; k < 16u; k++) {
+                if (cov8(j, k) == 0u || cov8(i, k) == 0u) {
+                    err = d_max(err, own_err);
+                    continue;
+                }
+                let f = base_depth(j, k);
+                let s = base_depth(i, k);
+                let nearer = d_lt(f, s);
+                if (nearer) {
+                    taken |= 1u << k;
+                }
+                var e = own_err;
+                if (tied(f, on_err, s, own_err)) {
+                    e = d_max(on_err, own_err);
+                } else if (nearer) {
+                    e = on_err;
+                }
+                err = d_max(err, e);
+            }
+            F[i].err = err;
+            F[i].cov |= taken << 16u;
+            F[i].flags = (F[i].flags & ~FILL_NONE) | j;
+        }
+    }
+}
+
+// Whether every fragment's depths, and every plane row it has, equal the first fragment's at
+// every order point (`resolve_pixel_traced`'s `flat`): paint order then decides every pair.
+fn flat_pixel() -> bool {
+    var first: array<vec2<u32>, 16>;
+    for (var k = 0u; k < 16u; k++) {
+        first[k] = own_depth(0u, k);
+    }
+    for (var i = 0u; i < n; i++) {
+        for (var k = 0u; k < 16u; k++) {
+            if (!d_eq(own_depth(i, k), first[k])) {
+                return false;
+            }
+        }
+        if (!is_path(i)) {
+            continue;
+        }
+        let lx = lx_of(i);
+        let bits = table[lx + 1u] >> 4u;
+        for (var s = 0u; s < 4u; s++) {
+            if (((bits >> s) & 1u) == 0u) {
+                continue;
+            }
+            let row = th(H_ON_PLANE) + (table[lx + 15u] + countOneBits(bits & ((1u << s) - 1u))) * 8u;
+            for (var k = 0u; k < 16u; k++) {
+                let d = d_add(plane_at(td(row), td(row + 2u), td(row + 4u), spx(k), spy(k)), D_ZERO);
+                if (!d_eq(d, first[k])) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 fn front_in(mode: u32, a: u32, b: u32) -> bool {
@@ -637,12 +1062,7 @@ fn resolve(bg: vec4<u32>) -> Resolved {
         }
         return Resolved(2u, blend(unpack(F[0].colour), coverage8(0u), bg));
     }
-    flat = true;
-    for (var i = 1u; i < n; i++) {
-        if (F[i].hash != F[0].hash || any(F[i].plane.xyz != F[0].plane.xyz)) {
-            flat = false;
-        }
-    }
+    flat = flat_pixel();
     pair_orders();
     ranked_samples = false;
     for (var q = 0u; q < n; q++) {
@@ -674,7 +1094,7 @@ fn resolve(bg: vec4<u32>) -> Resolved {
             var kept = 0u;
             for (var q = 0u; q < no; q++) {
                 let f = lane(ORD, q);
-                if (is_shown(f) || (F[f].cov == 0u && q < p)) {
+                if (is_shown(f) || (mask_of(f) == 0u && q < p)) {
                     set_lane(ORD, kept, f);
                     kept += 1u;
                 }
@@ -794,34 +1214,299 @@ fn resolve(bg: vec4<u32>) -> Resolved {
     return Resolved(3u, composite_samples(bg));
 }
 
+// ---- The leaves: the contributor report from the same draw ---------------------------------
+
+// Fragment `i`'s leaf, `(object, part)` (`Stream::leaf_of`): an `instances` record's member
+// reporting its own object, else its record's object and its entry's part.
+fn leaf_key(i: u32) -> vec2<u32> {
+    let e = th(H_ENTRIES) + F[i].order * 4u;
+    let per = table[e + 2u];
+    if (per > 0u) {
+        return vec2<u32>(table[th(H_ENTRY_OBJECTS) + table[e + 3u] + F[i].sub / per], 0u);
+    }
+    return vec2<u32>(table[e], table[e + 1u]);
+}
+
+// The lanes the leaves reuse once the colour is made: each fragment's leaf; each leaf's first
+// fragment, its state (L_COVERED, L_SHOWN, L_SEEN at this order point, L_PLACED), its nearest
+// place in the pixel's one order; and the leaves front to back.
+const L_OF: u32 = USTART;
+const L_FIRST: u32 = UEND;
+const L_STATE: u32 = ORD;
+const L_NEAR: u32 = RSET;
+const L_ORDER: u32 = RK_IN;
+const L_COVERED: u32 = 1u;
+const L_SHOWN: u32 = 2u;
+const L_SEEN: u32 = 4u;
+const L_PLACED: u32 = 8u;
+// A leaf's flags as written: shown; a leaf of another object lies above it; the pixel is a
+// crossing (`PixelContributors::crossing`); its place, bottom first, << 8; the pixel's count of
+// leaves << 16.
+const LEAF_SHOWN: u32 = 1u;
+const LEAF_ABOVE: u32 = 2u;
+const LEAF_CROSSING: u32 = 4u;
+
+fn before_word(a: u32, b: u32) -> u32 {
+    return F[lane(L_FIRST, a)].rec * SCRATCH_WORDS + 2u * ROW_WORDS + b / 32u;
+}
+
+fn is_before(a: u32, b: u32) -> bool {
+    return ((scratch[before_word(a, b)] >> (b % 32u)) & 1u) != 0u;
+}
+
+// `of_pixel_placed`'s `centre`: by the nearest place in the pixel's one order, then by leaf.
+fn centre_first(a: u32, b: u32) -> bool {
+    let na = lane(L_NEAR, a);
+    let nb = lane(L_NEAR, b);
+    return na < nb || (na == nb && a < b);
+}
+
+// `contributors::of_pixel_placed` with no label placed: the leaves covering an order point, each
+// once, bottom first, with what the object map reads of each, appended to `out`.
+fn leaves(p: u32) {
+    // Leaves by first appearance among the fragments, and each fragment's leaf.
+    var nl = 0u;
+    for (var i = 0u; i < n; i++) {
+        let key = leaf_key(i);
+        var l = nl;
+        for (var m = 0u; m < nl; m++) {
+            if (all(leaf_key(lane(L_FIRST, m)) == key)) {
+                l = m;
+                break;
+            }
+        }
+        if (l == nl) {
+            set_lane(L_FIRST, nl, i);
+            set_lane(L_STATE, nl, 0u);
+            nl += 1u;
+        }
+        set_lane(L_OF, i, l);
+    }
+    var crossing = false;
+    if (n == 1u) {
+        if (mask_of(0u) != 0u) {
+            set_lane(L_STATE, 0u, L_COVERED | L_SHOWN);
+        }
+        set_lane(L_ORDER, 0u, 0u);
+    } else {
+        for (var l = 0u; l < nl; l++) {
+            for (var w = 0u; w < ROW_WORDS; w++) {
+                scratch[F[lane(L_FIRST, l)].rec * SCRATCH_WORDS + 2u * ROW_WORDS + w] = 0u;
+            }
+        }
+        // Each order point's fragments as the sample resolve ranks them, front to back: a leaf
+        // shown where no fragment of another leaf in front of it there is opaque and covers the
+        // point whole; `before[a][b]` where a fragment of `a` lies before one of `b`.
+        rank_these(1u);
+        for (var k = 0u; k < 16u; k++) {
+            let m = rank_point(k);
+            for (var l = 0u; l < nl; l++) {
+                set_lane(L_STATE, l, lane(L_STATE, l) & ~L_SEEN);
+            }
+            var covered_whole = false;
+            for (var q = 0u; q < m; q++) {
+                let i = lane(RK_OUT, q);
+                let l = lane(L_OF, i);
+                var st = lane(L_STATE, l) | L_COVERED;
+                if ((st & L_SEEN) == 0u) {
+                    st |= L_SEEN;
+                    if (!covered_whole) {
+                        st |= L_SHOWN;
+                    }
+                }
+                set_lane(L_STATE, l, st);
+                if ((F[i].colour >> 24u) == 255u && cov8(i, k) == 255u) {
+                    covered_whole = true;
+                }
+                for (var r = q + 1u; r < m; r++) {
+                    let lb = lane(L_OF, lane(RK_OUT, r));
+                    if (lb != l) {
+                        scratch[before_word(l, lb)] |= 1u << (lb % 32u);
+                    }
+                }
+            }
+        }
+        for (var a = 0u; a < nl; a++) {
+            for (var b = a + 1u; b < nl; b++) {
+                if (is_before(a, b) && is_before(b, a)) {
+                    crossing = true;
+                }
+            }
+        }
+        // The pixel's one order, ranked through cycles (`order::rank_through_cycles` of the
+        // pixel's pairwise orders), and each leaf's nearest place in it.
+        for (var q = 0u; q < n; q++) {
+            set_lane(RK_IN, q, q);
+        }
+        rank(n, PIXEL, true);
+        for (var l = 0u; l < nl; l++) {
+            set_lane(L_NEAR, l, 255u);
+        }
+        for (var q = 0u; q < n; q++) {
+            let l = lane(L_OF, lane(RK_OUT, q));
+            if (lane(L_NEAR, l) == 255u) {
+                set_lane(L_NEAR, l, q);
+            }
+        }
+        // Front to back: every order point's order kept, the rest by the centre's; where no
+        // order keeps them all, a crossing, ordered by the centre's alone.
+        var live = 0u;
+        for (var l = 0u; l < nl; l++) {
+            if ((lane(L_STATE, l) & L_COVERED) != 0u) {
+                live += 1u;
+            }
+        }
+        var placed = 0u;
+        if (!crossing) {
+            while (placed < live) {
+                var pick = NONE;
+                for (var b = 0u; b < nl; b++) {
+                    let sb = lane(L_STATE, b);
+                    if ((sb & L_COVERED) == 0u || (sb & L_PLACED) != 0u) {
+                        continue;
+                    }
+                    var ready = true;
+                    for (var a = 0u; a < nl; a++) {
+                        let sa = lane(L_STATE, a);
+                        if (a != b && (sa & L_COVERED) != 0u && (sa & L_PLACED) == 0u && is_before(a, b)) {
+                            ready = false;
+                            break;
+                        }
+                    }
+                    if (ready && (pick == NONE || centre_first(b, pick))) {
+                        pick = b;
+                    }
+                }
+                if (pick == NONE) {
+                    crossing = true;
+                    break;
+                }
+                set_lane(L_ORDER, placed, pick);
+                set_lane(L_STATE, pick, lane(L_STATE, pick) | L_PLACED);
+                placed += 1u;
+            }
+        }
+        if (crossing) {
+            for (var l = 0u; l < nl; l++) {
+                set_lane(L_STATE, l, lane(L_STATE, l) & ~L_PLACED);
+            }
+            for (var q = 0u; q < live; q++) {
+                var pick = NONE;
+                for (var l = 0u; l < nl; l++) {
+                    let st = lane(L_STATE, l);
+                    if ((st & L_COVERED) != 0u && (st & L_PLACED) == 0u
+                        && (pick == NONE || centre_first(l, pick))) {
+                        pick = l;
+                    }
+                }
+                set_lane(L_ORDER, q, pick);
+                set_lane(L_STATE, pick, lane(L_STATE, pick) | L_PLACED);
+            }
+        }
+    }
+    var live = 0u;
+    for (var l = 0u; l < nl; l++) {
+        if ((lane(L_STATE, l) & L_COVERED) != 0u) {
+            live += 1u;
+        }
+    }
+    if (live == 0u) {
+        return;
+    }
+    let at = atomicAdd(&control[9], live);
+    if ((at + live) * LEAF_WORDS > P.out_words) {
+        report(ERROR_LEAVES, p, live);
+        return;
+    }
+    for (var q = 0u; q < live; q++) {
+        let l = lane(L_ORDER, q);
+        let key = leaf_key(lane(L_FIRST, l));
+        var flags = select(0u, LEAF_SHOWN, (lane(L_STATE, l) & L_SHOWN) != 0u)
+            | select(0u, LEAF_CROSSING, crossing) | ((live - 1u - q) << 8u) | (live << 16u);
+        for (var r = 0u; r < q; r++) {
+            if (leaf_key(lane(L_FIRST, lane(L_ORDER, r))).x != key.x) {
+                flags |= LEAF_ABOVE;
+                break;
+            }
+        }
+        let w = (at + q) * LEAF_WORDS;
+        out[w] = p;
+        out[w + 1u] = key.x;
+        out[w + 2u] = key.y;
+        out[w + 3u] = flags;
+    }
+}
+
+// What a traced pixel read (`TRACE_WORDS`), for the tests that compare it with the core's
+// `resolve_trace`: each fragment's depths and bound as the order reads them against a fragment
+// it shares no plane with (`Reads::depths`, `Reads::err`), each order point's rank of every
+// fragment covering it (`Reads::samples_all`), the pixel's pairwise orders (`Pixel::pairs`).
+fn trace(code: u32) {
+    let base = ((pyu - P.wy0) * (P.wx1 - P.wx0) + (pxu - P.wx0)) * TRACE_WORDS;
+    out[base] = n;
+    out[base + 1u] = code;
+    out[base + 2u] = select(0u, 1u, flat && n > 1u);
+    out[base + 3u] = 0u;
+    for (var i = 0u; i < n; i++) {
+        let w = base + 4u + i * 38u;
+        out[w] = F[i].order;
+        out[w + 1u] = F[i].sub;
+        out[w + 2u] = F[i].colour;
+        out[w + 3u] = mask_of(i);
+        out[w + 4u] = F[i].err.x;
+        out[w + 5u] = F[i].err.y;
+        for (var k = 0u; k < 16u; k++) {
+            let d = own_depth(i, k);
+            out[w + 6u + 2u * k] = d.x;
+            out[w + 7u + 2u * k] = d.y;
+        }
+    }
+    rank_these(1u);
+    for (var k = 0u; k < 16u; k++) {
+        let m = rank_point(k);
+        let w = base + 4u + 38u * N + k * (N / 4u);
+        for (var q = 0u; q < N / 4u; q++) {
+            var word = 0u;
+            for (var b = 0u; b < 4u; b++) {
+                var v = 255u;
+                if (4u * q + b < m) {
+                    v = lane(RK_OUT, 4u * q + b);
+                }
+                word |= v << (8u * b);
+            }
+            out[w + q] = word;
+        }
+    }
+    for (var i = 0u; i < n; i++) {
+        let w = base + 4u + 42u * N + i * PAIR_STRIDE;
+        for (var q = 0u; q < PAIR_STRIDE; q++) {
+            out[w + q] = select(0u, scratch[F[i].rec * SCRATCH_WORDS + q], n > 1u);
+        }
+    }
+}
+
 // The input sequence's key of a fragment: the opaque pass first, then by producer, then by row.
 fn sequence_key(f: Frag) -> u32 {
-    let row = pool[f.rec * STRIDE + 1u] & 0x3fffffffu;
-    return select(0u, 0x80000000u, (f.flags & PASS_TRANSPARENT) != 0u) | ((f.flags >> 24u) << 29u) | row;
+    return select(0u, 0x80000000u, (f.flags & PASS_TRANSPARENT) != 0u) | ((f.flags >> 24u) << 29u) | f.row;
 }
 
 fn load(i: u32, rec: u32) {
     let at = rec * STRIDE;
-    let item = pool[at + 1u];
-    let kind = item >> 30u;
-    let row = item & 0x3fffffffu;
-    var base = P.tri_base;
-    if (kind == 1u) {
-        base = P.layer_base;
-    } else if (kind == 2u) {
-        base = P.block_base;
-    }
-    let t = base + row * RES_WORDS;
+    let it = pool[at + 1u];
+    let kind = it >> 30u;
+    let row = it & 0x3fffffffu;
+    let t = th(kind) + row * RES_WORDS;
     let tflags = table[t + 3u];
     var f: Frag;
     f.rec = rec;
+    f.row = row;
     f.order = table[t];
     f.sub = select(table[t + 1u], pool[at + 2u], kind == KIND_BLOCK);
     f.surface = table[t + 2u];
     f.colour = pool[at + 3u];
     let mf = pool[at + 4u];
     f.flags = (kind << 24u) | (mf & (AREA | FULL)) | select(0u, OPAQUE, (f.colour >> 24u) == 255u)
-        | select(0u, CURVE, (tflags & 2u) != 0u) | select(PASS_TRANSPARENT, 0u, (tflags & 1u) != 0u);
+        | select(0u, CURVE, (tflags & T_CURVE) != 0u) | select(PASS_TRANSPARENT, 0u, (tflags & T_OPAQUE) != 0u);
     if ((mf & AREA) != 0u) {
         if ((mf & FULL) != 0u) {
             f.cov = 0xffffu;
@@ -838,10 +1523,30 @@ fn load(i: u32, rec: u32) {
     } else {
         f.cov = mf & 0xffffu;
     }
-    f.plane = vec4<f32>(bitcast<f32>(table[t + 4u]), bitcast<f32>(table[t + 5u]),
-        bitcast<f32>(table[t + 6u]), bitcast<f32>(table[t + 7u]));
-    f.hash = table[t + 8u];
+    f.err = D_ZERO;
+    f.own = D_NEG_INF;
     F[i] = f;
+}
+
+// `composite::plain`: opaque, a mask covering every order point, and carrying nothing the order
+// reads but its depth, its draw order and its producer.
+fn plain(f: Frag) -> bool {
+    let t = th(f.flags >> 24u) + f.row * RES_WORDS;
+    return (f.flags & (PASS_TRANSPARENT | AREA)) == 0u && (f.flags & OPAQUE) != 0u
+        && (f.cov & 0xffffu) == 0xffffu && f.surface == 0u && (f.flags >> 24u) != KIND_LAYER
+        && table[t + 12u] == 0u && table[t + 13u] == 0u && table[t + 14u] == 0u && table[t + 15u] == 0u
+        && table[t + 20u] == 0u && d_eq(td(t + 18u), D_NEG_INF);
+}
+
+// `composite::repeats`: one record's, one producer's, at one depth plane with one bound and one
+// snap share.
+fn repeats(a: Frag, b: Frag) -> bool {
+    let ta = th(a.flags >> 24u) + a.row * RES_WORDS;
+    let tb = th(b.flags >> 24u) + b.row * RES_WORDS;
+    return a.order == b.order && a.sub != b.sub && (a.flags >> 24u) == (b.flags >> 24u)
+        && d_eq(td(ta + 4u), td(tb + 4u)) && d_eq(td(ta + 6u), td(tb + 6u))
+        && d_eq(td(ta + 8u), td(tb + 8u)) && d_eq(td(ta + 10u), td(tb + 10u))
+        && table[ta + 16u] == table[tb + 16u] && table[ta + 17u] == table[tb + 17u];
 }
 
 fn report(code: u32, p: u32, count: u32) {
@@ -908,23 +1613,18 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
         F[at] = f;
         n += 1u;
     }
-    // The opaque pass keeps the later of one point record's coincident blocks at one depth
-    // (`composite::OpaquePass::add`, `repeats`).
+    // The opaque pass keeps the later of two plain fragments one stands for the other of
+    // (`composite::OpaquePass::add`, `plain`, `repeats`), in the place of the first.
     var kept = 0u;
     var last = NONE;
     for (var i = 0u; i < n; i++) {
         let f = F[i];
-        let plain = source(i) == KIND_BLOCK && (f.flags & PASS_TRANSPARENT) == 0u && (f.flags & OPAQUE) != 0u;
-        if (plain) {
-            if (last != NONE) {
-                let held = F[last];
-                if (held.order == f.order && held.sub != f.sub && held.hash == f.hash
-                    && all(held.plane == f.plane)) {
-                    if (f.sub > held.sub) {
-                        F[last] = f;
-                    }
-                    continue;
+        if (plain(f)) {
+            if (last != NONE && repeats(F[last], f)) {
+                if (f.order > F[last].order || (f.order == F[last].order && f.sub > F[last].sub)) {
+                    F[last] = f;
                 }
+                continue;
             }
             last = kept;
         }
@@ -932,27 +1632,26 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
         kept += 1u;
     }
     n = kept;
-    px = f32(x);
-    py = f32(y);
+    pxu = x;
+    pyu = y;
     undecided = false;
-    var unported = false;
-    if (n > 1u) {
-        for (var i = 0u; i < n; i++) {
-            if ((F[i].flags & CURVE) != 0u) {
-                unported = true;
-            }
-        }
+    flat = false;
+    let tracing = P.mode == MODE_TRACE && x >= P.wx0 && x < P.wx1 && y >= P.wy0 && y < P.wy1;
+    if (n > 1u || tracing) {
+        setup();
     }
-    let r = resolve(unpack(background[p]));
+    let r = resolve(unpack(table[th(H_BACKGROUND) + p]));
     var code = r.code;
     if (undecided) {
         code |= 0x100u;
         atomicAdd(&control[6], 1u);
     }
-    if (unported) {
-        code |= 0x200u;
-        atomicAdd(&control[7], 1u);
+    pix[2u * P.width * P.height + p] = code;
+    if (P.mode == MODE_LEAVES) {
+        leaves(p);
     }
-    classes[p] = code;
+    if (tracing) {
+        trace(code);
+    }
     return r.colour;
 }

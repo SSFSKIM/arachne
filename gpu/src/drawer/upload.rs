@@ -1,17 +1,32 @@
 //! The prepared frame packed into the drawer's tables, straight from the core's arrays
 //! ([`PreparedData`]), with no copy of them in between: each producer's rows in chunks of at most
 //! one storage binding (the shaders' row layouts are documented beside them: `mesh.wgsl`,
-//! `lists.wgsl`, `coverage.wgsl`, `paint.wgsl`), and one table the resolve reads per item.
+//! `lists.wgsl`, `coverage.wgsl`, `paint.wgsl`), and one table the resolve reads: per item what
+//! the core's order reads of its fragments, every 64-bit float as its two words, and the
+//! frame's background, entries, outlines, curves and registry (`resolve.wgsl`, "The table").
 
 use arachne_core::prepared::{BlockRow, LayerRow, PreparedData, TriangleRow};
 
 pub(crate) const TRI_WORDS: usize = 28;
 pub(crate) const LAYER_WORDS: usize = 12;
 pub(crate) const BLOCK_WORDS: usize = 8;
-/// Per item of the resolve's table: order, sub, surface, flags, the depth plane's `a, b, c` and
-/// error bound as 32-bit floats, the hash of its 64-bit `a, b, c`; three words for the ordering
-/// step that replaces this one.
-pub(crate) const RES_WORDS: usize = 12;
+/// Per item of the resolve's table (`resolve.wgsl`'s `RES_WORDS`): order, sub, surface, flags;
+/// its depth plane `a, b, c, err` as 64-bit floats; its identities; its `snap` and `wide` shares
+/// as 64-bit floats; its flat record's handle plus one; its plane's `a, b, c` as 32-bit floats.
+pub(crate) const RES_WORDS: usize = 24;
+/// The table's header: where each of its parts starts, in words (`resolve.wgsl`'s `H_*`).
+pub(crate) const HEAD_WORDS: usize = 24;
+/// Per path layer, what its depth reads beyond its item's row (`resolve.wgsl`'s `LX_WORDS`).
+pub(crate) const LX_WORDS: usize = 16;
+/// Per edge of an outline: its ends as 64-bit floats and its winding.
+pub(crate) const EDGE64_WORDS: usize = 9;
+/// Per curve, per segment, per joint, per split and per cubic (`resolve.wgsl`'s `*_WORDS`).
+pub(crate) const CURVE_WORDS: usize = 16;
+pub(crate) const SEG_WORDS: usize = 20;
+pub(crate) const JOINT_WORDS: usize = 8;
+pub(crate) const CUBIC_WORDS: usize = 28;
+/// Per registry record: its own plane's unrounded normal, its tolerance along it, its points.
+pub(crate) const REG_WORDS: usize = 10;
 const EDGE_WORDS: usize = 5;
 const LIT_WORDS: usize = 30;
 /// Per composite run of a gradient's layer: its start, the parameter there (64 bits), its step
@@ -37,9 +52,8 @@ pub(crate) struct Chunk {
 
 pub(crate) struct Tables {
     pub chunks: Vec<Chunk>,
+    /// The resolve's table, its header first.
     pub resolve: Vec<u32>,
-    /// Where each producer's rows start in `resolve`, in words.
-    pub bases: [u32; 3],
 }
 
 fn packed(c: [u8; 4]) -> u32 {
@@ -52,19 +66,6 @@ fn f(v: f64) -> u32 {
 
 fn corner(b: [u32; 4]) -> [u32; 2] {
     [b[0] | b[1] << 16, b[2] | b[3] << 16]
-}
-
-/// The hash of a plane's 64-bit `a, b, c` (a negative zero as zero): planes equal in 64 bits hash
-/// equal, which the resolve reads, with their 32-bit coefficients, as one depth.
-pub(crate) fn plane_hash(p: [f64; 4]) -> u32 {
-    let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
-    for v in &p[..3] {
-        let bits = (v + 0.0).to_bits();
-        h ^= bits;
-        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h ^= h >> 31;
-    }
-    (h ^ (h >> 32)) as u32
 }
 
 /// A triangle's row (`mesh.wgsl`). Its edge constants are moved to its box's corner, in 128 bits,
@@ -271,29 +272,6 @@ pub(crate) fn step_words(inc: f64) -> [u32; 3] {
     [m as u32, (m >> 32) as u32 | negative << 31, e as u32]
 }
 
-fn resolve_row(
-    order: u32,
-    sub: u32,
-    surface: u32,
-    flags: u32,
-    plane: [f64; 4],
-) -> [u32; RES_WORDS] {
-    [
-        order,
-        sub,
-        surface,
-        flags,
-        f(plane[0]),
-        f(plane[1]),
-        f(plane[2]),
-        f(plane[3]),
-        plane_hash(plane),
-        0,
-        0,
-        0,
-    ]
-}
-
 /// Rows `0..count` of a producer whose rows take `words` words each, in chunks.
 fn fixed(
     chunks: &mut Vec<Chunk>,
@@ -388,46 +366,275 @@ pub(crate) fn pack(
             Ok(())
         },
     )?;
+    let resolve = table(data, table_words)?;
+    Ok(Tables { chunks, resolve })
+}
+
+/// A 64-bit float's two words, low first.
+fn d(v: f64) -> [u32; 2] {
+    let b = v.to_bits();
+    [b as u32, (b >> 32) as u32]
+}
+
+/// An index that may be -1 (none) as a word, `u32::MAX` for none.
+fn index_word(i: i64) -> u32 {
+    u32::try_from(i).unwrap_or(u32::MAX)
+}
+
+/// An item's row of the resolve's table.
+#[allow(clippy::too_many_arguments)]
+fn item_row(
+    out: &mut Vec<u32>,
+    order: u32,
+    sub: u32,
+    surface: u32,
+    flags: u32,
+    plane: [f64; 4],
+    identities: [u32; 4],
+    snap: f64,
+    wide: f64,
+    record: u32,
+) {
+    out.extend([order, sub, surface, flags]);
+    for v in plane {
+        out.extend(d(v));
+    }
+    out.extend(identities);
+    out.extend(d(snap));
+    out.extend(d(wide));
+    out.push(record);
+    out.extend([f(plane[0]), f(plane[1]), f(plane[2])]);
+}
+
+/// The resolve's table (`resolve.wgsl`, "The table"): refused (the reason) past `table_words`.
+fn table(data: &PreparedData, table_words: usize) -> Result<Vec<u32>, String> {
+    // Item flags, as `resolve.wgsl` reads them.
+    const OPAQUE: u32 = 1;
+    const CURVE: u32 = 2;
+    const PATH: u32 = 4;
     let items = data.triangles.len() + data.layers.len() + data.blocks.len();
-    if items * RES_WORDS > table_words {
+    let on_planes: usize = data
+        .layers
+        .iter()
+        .map(|l| l.on_plane_set.iter().filter(|s| **s).count())
+        .sum();
+    let words = HEAD_WORDS
+        + items * RES_WORDS
+        + data.background.len() / 4
+        + data.entries.len() * 4
+        + data.entry_objects.len()
+        + data.layers.len() * LX_WORDS
+        + on_planes * 8
+        + data.edges.len() * EDGE64_WORDS
+        + data.flats.len() * 6
+        + data.bands.len() * 2
+        + data.band_edges.len()
+        + data.centrelines.len() * CURVE_WORDS
+        + data.curve_segments.len() * SEG_WORDS
+        + data.curve_joints.len() * JOINT_WORDS
+        + data.curve_splits.len() * 4
+        + data.curve_cubics.len() * CUBIC_WORDS
+        + data.curve_tile_starts.len()
+        + data.curve_tiled.len()
+        + data.registry.len() * REG_WORDS
+        + data.registry_points.len() * 6;
+    if words > table_words {
         return Err(format!(
-            "the frame holds {items} items, past the {} one storage binding's resolve table holds",
-            table_words / RES_WORDS
+            "the resolve's table takes {} bytes ({items} items, {} registry points, {} curve \
+             segments), past one storage binding's {}",
+            words * 4,
+            data.registry_points.len(),
+            data.curve_segments.len(),
+            table_words * 4
         ));
     }
-    let mut resolve = Vec::with_capacity(items * RES_WORDS);
+    let mut out = vec![0u32; HEAD_WORDS];
+    out.reserve(words - HEAD_WORDS);
+    let mut head = [0u32; HEAD_WORDS];
+    // 0..3: the producers' item rows.
+    head[0] = out.len() as u32;
     for t in &data.triangles {
-        resolve.extend(resolve_row(
+        item_row(
+            &mut out,
             t.order,
             t.sub,
             t.surface,
-            u32::from(t.opaque),
+            if t.opaque { OPAQUE } else { 0 },
             t.depth,
-        ));
+            t.identities,
+            t.snap,
+            t.wide,
+            t.record,
+        );
     }
+    head[1] = out.len() as u32;
     for l in &data.layers {
-        let flags = u32::from(l.opaque) | u32::from(l.depth == 1) << 1;
-        resolve.extend(resolve_row(l.order, l.sub, 0, flags, l.plane));
+        let flags = if l.opaque { OPAQUE } else { 0 } | if l.depth == 1 { CURVE } else { 0 } | PATH;
+        item_row(
+            &mut out, l.order, l.sub, 0, flags, l.plane, l.identities, l.snap, l.wide, l.record,
+        );
     }
+    head[2] = out.len() as u32;
     for b in &data.blocks {
-        resolve.extend(resolve_row(
+        let flags = if b.colour[3] == 255 { OPAQUE } else { 0 };
+        item_row(
+            &mut out,
             b.order,
             0,
             0,
-            u32::from(b.colour[3] == 255),
+            flags,
             b.depth,
-        ));
+            [0; 4],
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            0,
+        );
     }
-    let bases = [
-        0,
-        (data.triangles.len() * RES_WORDS) as u32,
-        ((data.triangles.len() + data.layers.len()) * RES_WORDS) as u32,
-    ];
-    Ok(Tables {
-        chunks,
-        resolve,
-        bases,
-    })
+    // 3: the background, one pixel a word.
+    head[3] = out.len() as u32;
+    out.extend(words_of_bytes(&data.background));
+    // 4, 5: per order index its leaf's object and part, the sub-orders each `instances` member
+    // draws and its members' first place in the member objects; the member objects.
+    head[4] = out.len() as u32;
+    for e in &data.entries {
+        out.extend([e.object, e.part, e.per_member, e.members[0]]);
+    }
+    head[5] = out.len() as u32;
+    out.extend(&data.entry_objects);
+    // 6, 7: per layer what its depth reads; its keys on its identities' planes, set ones only.
+    head[6] = out.len() as u32;
+    let mut on_plane_rows = Vec::with_capacity(on_planes * 8);
+    for l in &data.layers {
+        let mut set = 0u32;
+        for (k, s) in l.on_plane_set.iter().enumerate() {
+            if *s {
+                set |= 1 << k;
+            }
+        }
+        let first = on_plane_rows.len() / 8;
+        for k in 0..4 {
+            if l.on_plane_set[k] {
+                for v in l.on_plane[k] {
+                    on_plane_rows.extend(d(v));
+                }
+            }
+        }
+        let mut row = [0u32; LX_WORDS];
+        row[0] = if l.depth == 1 { l.curve } else { u32::MAX };
+        row[1] = u32::from(l.on_fill) | set << 4;
+        row[2..4].copy_from_slice(&d(l.body));
+        row[4..6].copy_from_slice(&d(l.own));
+        row[6..8].copy_from_slice(&d(l.shift));
+        row[8..10].copy_from_slice(&l.edges);
+        row[10..12].copy_from_slice(&l.flats);
+        row[12] = l.band0;
+        row[13..15].copy_from_slice(&l.bands);
+        row[15] = first as u32;
+        out.extend(row);
+    }
+    head[7] = out.len() as u32;
+    out.extend(on_plane_rows);
+    // 8..11: the outlines: edges, flats, bands and their edges, every index absolute.
+    head[8] = out.len() as u32;
+    for e in &data.edges {
+        for v in [e.x0, e.y0, e.x1, e.y1] {
+            out.extend(d(v));
+        }
+        out.push(e.dir as u32);
+    }
+    head[9] = out.len() as u32;
+    for fl in &data.flats {
+        for v in fl {
+            out.extend(d(*v));
+        }
+    }
+    head[10] = out.len() as u32;
+    for b in &data.bands {
+        out.extend(b);
+    }
+    head[11] = out.len() as u32;
+    out.extend(&data.band_edges);
+    // 12..18: the curves, their segments, joints, splits, cubics and tile lists.
+    head[12] = out.len() as u32;
+    for c in &data.centrelines {
+        let mut row = [0u32; CURVE_WORDS];
+        row[0..2].copy_from_slice(&c.segments);
+        row[2..4].copy_from_slice(&d(c.margin));
+        row[4] = c.across;
+        row[5] = c.down;
+        row[6..8].copy_from_slice(&c.tile_starts);
+        row[8..10].copy_from_slice(&c.joints);
+        row[10..12].copy_from_slice(&c.splits);
+        row[12..14].copy_from_slice(&d(c.joined_most));
+        row[14..16].copy_from_slice(&d(c.scale));
+        out.extend(row);
+    }
+    head[13] = out.len() as u32;
+    for s in &data.curve_segments {
+        for v in [s.p0[0], s.p0[1], s.k0, s.p1[0], s.p1[1], s.k1, s.error, s.turn] {
+            out.extend(d(v));
+        }
+        out.extend([
+            index_word(s.partners[0]),
+            index_word(s.partners[1]),
+            index_word(s.cubic),
+            0,
+        ]);
+    }
+    head[14] = out.len() as u32;
+    for j in &data.curve_joints {
+        out.push(j.segment);
+        for v in [j.gap, j.tol, j.key] {
+            out.extend(d(v));
+        }
+        out.push(u32::from(j.split));
+    }
+    head[15] = out.len() as u32;
+    for s in &data.curve_splits {
+        out.extend(d(s[0]));
+        out.extend(d(s[1]));
+    }
+    head[16] = out.len() as u32;
+    for c in &data.curve_cubics {
+        for v in [
+            c.length, c.step, c.chord, c.far, c.lateral, c.along[0], c.along[1], c.low, c.high,
+            c.kmax, c.kends, c.span, c.adjacent, c.slope,
+        ] {
+            out.extend(d(v));
+        }
+    }
+    head[17] = out.len() as u32;
+    out.extend(&data.curve_tile_starts);
+    head[18] = out.len() as u32;
+    out.extend(&data.curve_tiled);
+    // 19, 20: the registry's records and their points, what the near-parallel test reads.
+    head[19] = out.len() as u32;
+    for r in &data.registry {
+        for v in r.own.unrounded_normal {
+            out.extend(d(v));
+        }
+        out.extend(d(r.own_tolerance));
+        out.extend(r.points);
+    }
+    head[20] = out.len() as u32;
+    for p in &data.registry_points {
+        for v in p {
+            out.extend(d(*v));
+        }
+    }
+    head[21] = data.size[0];
+    head[22] = data.size[1];
+    head[23] = out.len() as u32;
+    debug_assert_eq!(out.len(), words);
+    out[..HEAD_WORDS].copy_from_slice(&head);
+    Ok(out)
+}
+
+/// Bytes as little-endian words (a background's pixels).
+fn words_of_bytes(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
 }
 
 #[cfg(test)]
@@ -681,15 +888,4 @@ mod tests {
         }
     }
 
-    #[test]
-    fn equal_planes_hash_equal_and_a_negative_zero_is_zero() {
-        assert_eq!(
-            plane_hash([1.5, 0.0, -2.0, 1e-9]),
-            plane_hash([1.5, -0.0, -2.0, 3.0])
-        );
-        assert_ne!(
-            plane_hash([1.5, 0.0, -2.0, 0.0]),
-            plane_hash([1.5, 0.0, -2.000001, 0.0])
-        );
-    }
 }

@@ -10,7 +10,7 @@ use arachne_core::composite::{SAMPLES, area_coverage, sample_point};
 use arachne_core::scanline::{self, Edge};
 use arachne_core::stream::Stream;
 use arachne_core::xf::*;
-use arachne_gpu::drawer::{Arm, UNDECIDED, UNPORTED};
+use arachne_gpu::drawer::{Arm, UNDECIDED};
 use drawer_support::core_common::streams::every_state;
 use drawer_support::core_common::{flat_view, three_d_view};
 use drawer_support::{core_frame, drawer, gap};
@@ -221,7 +221,7 @@ fn a_lit_face_s_colour_lies_within_one_level_of_the_core_s() {
     // (the fast resolve); the others are the resolve's, whose ordering step is the core's own only
     // in part, and flagged where the 32-bit reading could not decide.
     let fast = core.resolves.iter().filter(|r| **r == 1).count();
-    let g = gap(&core, &drawn, w, UNDECIDED | UNPORTED);
+    let g = gap(&core, &drawn, w, UNDECIDED);
     println!(
         "soft sphere: {fast} pixels of one face in front; widest {} past-one {} resolves-differ {} flagged {}",
         g.widest, g.past_one, g.resolve, g.flagged

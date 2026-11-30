@@ -8,11 +8,12 @@
 //! published into its pixel's list (`lists.wgsl`), and a full-frame pass resolves each pixel's
 //! list as the core's `resolve_pixel_traced` does, compositing with Cairo's 8-bit "over"
 //! (`resolve.wgsl`). The resolve's **ordering step** (each fragment's depth at the order points,
-//! which pairs tie, the pairwise orders, the ranks) is the plane read in 32 bits; the core's own
-//! (depths along curves and fringes, keys on shared identities' planes, the pair rules, the exact
-//! second evaluation) replaces that step and nothing else. A pixel whose order the 32-bit reading
-//! could not decide is flagged [`UNDECIDED`]; a pixel of several fragments one of which takes its
-//! depth along a curve is flagged [`UNPORTED`].
+//! which pairs tie, the pairwise orders, the ranks) is a port of the core's (`order.rs`,
+//! `composite::Depths`, a curve's and a fringe's reads, the near-parallel test) on the prepared
+//! frame's own numbers, every 64-bit float operation the core's in soft binary64 (`f64.wgsl`),
+//! after a 32-bit first try whose own error bound decides only what it can. Asked for
+//! ([`Drawer::draw_reported`]), the same draw also reports each pixel's leaves as the core's
+//! contributor report finds them.
 //!
 //! **Tiles and batches.** The fragments are first counted per 64-pixel tile by the very pipeline
 //! that lists them. Tiles are packed in order into batches whose lists fit the fragment pool (one
@@ -21,8 +22,8 @@
 //! (`render.unsupported`, naming the pixel and its count). Nothing is published past the pool: a
 //! batch whose lists met it is thrown away whole and drawn again split.
 //!
-//! **What it refuses.** A prepared frame of another layout version, one stating a need, one
-//! placing labels; a table past one storage binding; a device below WebGPU's default limits or
+//! **What it refuses.** A prepared frame of another layout version, one stating a need, one with
+//! a labels table; a table past one storage binding; a device below WebGPU's default limits or
 //! without stores from the fragment stage and storage reads in the vertex stage
 //! ([`OpenError::Incapable`]).
 
@@ -50,7 +51,13 @@ const LISTS: &str = concat!(
     include_str!("coverage.wgsl"),
     include_str!("lists.wgsl"),
 );
-const RESOLVE: &str = include_str!("resolve.wgsl");
+const RESOLVE: &str = concat!(
+    include_str!("f64.wgsl"),
+    include_str!("table.wgsl"),
+    include_str!("curve.wgsl"),
+    include_str!("outline.wgsl"),
+    include_str!("resolve.wgsl"),
+);
 
 /// The most fragments one pixel's resolve holds (`resolve.wgsl`'s `N`, derived there alike): a
 /// shader's loops must be bounded, and the resolve keeps each fragment in its private memory, within
@@ -59,23 +66,32 @@ const RESOLVE: &str = include_str!("resolve.wgsl");
 pub const LOOP_BOUND: u32 = ((PRIVATE_BUDGET - FIXED_BYTES) / FRAGMENT_BYTES) / 4 * 4;
 /// WGSL's guaranteed private memory, which the resolve's private and function memory stay within.
 pub const PRIVATE_BUDGET: u32 = 8192;
-/// The resolve's memory that does not grow with its bound: the order points' offsets, the shown
-/// set, its private scalars, and its functions' own variables summed.
-pub const FIXED_BYTES: u32 = 768;
-/// One fragment's share of the resolve's private memory: its `Frag` (48), a byte in each of seven
-/// index lanes (7), and 16 left to the ordering step that replaces the resolve's own.
-pub const FRAGMENT_BYTES: u32 = 71;
+/// The resolve's memory that does not grow with its bound: the order points' coordinates, the
+/// shown set, its private scalars, and the deepest chain of calls' own variables.
+pub const FIXED_BYTES: u32 = 1600;
+/// One fragment's share of the resolve's private memory: its `Frag` (48) and a byte in each of
+/// seven index lanes (7).
+pub const FRAGMENT_BYTES: u32 = 55;
+/// A row of bits over the fragments of the bound.
+const ROW_WORDS: u32 = LOOP_BOUND.div_ceil(32);
 /// The resolve's scratch per pool record (storage, not private): its fragment's two rows of the
-/// pixel's pairwise orders, a bit per fragment of the bound.
-const PAIR_WORDS: u32 = 2 * LOOP_BOUND.div_ceil(32);
+/// pixel's pairwise orders, and a leaf's row of the contributor report's `before`.
+const SCRATCH_WORDS: u32 = 3 * ROW_WORDS;
+/// Per pool record (storage): at each order point, the curve or outline segment its fragment's
+/// depth is read at.
+const ROWS_WORDS: u32 = 16;
+/// One reported leaf's words, and one traced pixel's (`resolve.wgsl`'s `TRACE_WORDS`).
+const LEAF_WORDS: u32 = 4;
+const TRACE_WORDS: u32 = 4 + 38 * LOOP_BOUND + 4 * LOOP_BOUND + 2 * ROW_WORDS * LOOP_BOUND;
+/// The most pixels one [`Drawer::draw_resolve_traced`] window holds.
+pub const MOST_TRACED: u32 = 64;
 /// The most edges of one path layer reaching into one pixel that the exact arm sorts
 /// (`coverage.wgsl`'s `MOST_EDGES`).
 pub const MOST_EDGES: u32 = 128;
-/// A pixel the resolve's 32-bit depth reading could not decide as the core's would.
+/// A pixel whose order the resolve could not decide as the core's would. The ordering step
+/// evaluates every decision in the core's own arithmetic, so it sets none; the flag and its count
+/// stay, read by the measurements, for a resolve that would leave a margin.
 pub const UNDECIDED: u8 = 1;
-/// A pixel of several fragments, one with its depth along a curve, which this resolve does not
-/// port.
-pub const UNPORTED: u8 = 2;
 
 const PARAM_BYTES: u64 = 64;
 const MODE_COUNT_TILES: u32 = 0;
@@ -84,6 +100,10 @@ const MODE_LIST: u32 = 2;
 const ERROR_BOUND: u32 = 1;
 const ERROR_EDGES: u32 = 2;
 const ERROR_BANDS: u32 = 3;
+const ERROR_LEAVES: u32 = 4;
+const MODE_FRAME: u32 = 0;
+const MODE_LEAVES: u32 = 1;
+const MODE_TRACE: u32 = 2;
 const CONTROL_WORDS: usize = 16;
 const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Uint;
 
@@ -235,10 +255,10 @@ impl Pipelines {
             entries: &[
                 layout_entry(0, S::FRAGMENT, Uniform),
                 layout_entry(1, S::FRAGMENT, ro),
-                layout_entry(2, S::FRAGMENT, ro),
+                layout_entry(2, S::FRAGMENT, rw),
                 layout_entry(3, S::FRAGMENT, ro),
                 layout_entry(4, S::FRAGMENT, ro),
-                layout_entry(5, S::FRAGMENT, ro),
+                layout_entry(5, S::FRAGMENT, rw),
                 layout_entry(6, S::FRAGMENT, rw),
                 layout_entry(7, S::FRAGMENT, rw),
                 layout_entry(8, S::FRAGMENT, rw),
@@ -364,9 +384,8 @@ pub struct DrawStats {
     pub split_tiles: u32,
     /// The most fragments one pixel held.
     pub deepest: u32,
-    /// Pixels flagged [`UNDECIDED`] and [`UNPORTED`].
+    /// Pixels flagged [`UNDECIDED`].
     pub undecided: u64,
-    pub unported: u64,
     pub pool_records: u64,
     pub record_bytes: u32,
     /// Storage buffers the producers' rows took.
@@ -380,13 +399,67 @@ pub struct DrawStats {
 }
 
 /// A drawn frame: CE's pixel bytes (premultiplied RGBA, rows top first), each pixel's resolve as
-/// the core codes it (`composite::Resolve`), each pixel's flags ([`UNDECIDED`], [`UNPORTED`]).
+/// the core codes it (`composite::Resolve`), each pixel's flags ([`UNDECIDED`]).
 #[derive(Clone, Debug)]
 pub struct Drawn {
     pub rgba: Vec<u8>,
     pub resolves: Vec<u8>,
     pub flags: Vec<u8>,
     pub stats: DrawStats,
+}
+
+/// One leaf of a pixel, from the draw that made the pixel ([`Drawer::draw_reported`]): what the
+/// core's contributor report (`Stream::contributors`) holds of it that the object map reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReportedLeaf {
+    pub x: u32,
+    pub y: u32,
+    /// The leaf, `(object, part)`: its record's object and its entry's part, an `instances`
+    /// record's member reporting its own object.
+    pub object: u32,
+    pub part: u32,
+    /// At one order point at least it covers, no fragment of another leaf in front of it there is
+    /// opaque and covers that point whole (`Leaf::shown`).
+    pub shown: bool,
+    /// A leaf of another object lies above it: later in the pixel's leaves, bottom first.
+    pub above: bool,
+    /// The pixel is a crossing (`PixelContributors::crossing`): its order points order two of its
+    /// leaves both ways, or no one order of its leaves keeps every point's.
+    pub crossing: bool,
+}
+
+/// A drawn frame and its leaves ([`Drawer::draw_reported`]).
+#[derive(Clone, Debug)]
+pub struct Reported {
+    pub drawn: Drawn,
+    /// Every leaf covering an order point of each pixel, pixels in row order, each pixel's
+    /// leaves bottom first, as the core lists them.
+    pub leaves: Vec<ReportedLeaf>,
+}
+
+/// What one pixel's resolve read, for the tests that compare it with the core's
+/// `Stream::resolve_trace` ([`Drawer::draw_resolve_traced`]): fragments in the core's input
+/// sequence, as its entries are.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct TracedPixel {
+    /// The resolve, as [`Drawn::resolves`] codes it, and its flags.
+    pub resolve: u8,
+    pub flags: u8,
+    /// One depth row for every fragment (the core's `Reads::flat`).
+    pub flat: bool,
+    /// Each fragment's order, sub, colour (premultiplied, the frame's byte order) and the order
+    /// points it covers (the core's `Entry`).
+    pub entries: Vec<(u32, u32, [u8; 4], u16)>,
+    /// Each fragment's depth at each order point and their bound, as the order reads them against
+    /// a fragment it shares no plane with (`Reads::depths`, `Reads::err`).
+    pub depths: Vec<[f64; 16]>,
+    pub err: Vec<f64>,
+    /// Each order point's rank of every fragment covering it, front first (`Reads::samples_all`).
+    pub samples: Vec<Vec<usize>>,
+    /// Each pair `a < b`: the one in front at the pixel (`None`: neither), and whether depth
+    /// decided it (`Pixel::pairs`).
+    pub pairs: Vec<(usize, usize, Option<usize>, bool)>,
 }
 
 /// One fragment as a pixel's list holds it: for the tests that compare lists with the core's.
@@ -414,6 +487,93 @@ fn attempts_fit(pool_records: u64, undercount: u64) -> bool {
         .is_some_and(|attempts| attempts < 1 << 32)
 }
 
+/// What a draw is asked for beside its frame: nothing, every pixel's leaves, or what the resolve
+/// read at a window's pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ask {
+    Frame,
+    Leaves,
+    Trace([u32; 4]),
+}
+
+/// What [`Drawer::draw_inner`] gives back for each [`Ask`].
+struct Out {
+    drawn: Drawn,
+    lists: Option<BTreeMap<(u32, u32), Vec<Listed>>>,
+    leaves: Vec<ReportedLeaf>,
+    traced: BTreeMap<(u32, u32), TracedPixel>,
+}
+
+/// The traced window's pixels from the resolve's words (`resolve.wgsl`'s `trace`), each pixel
+/// [`TRACE_WORDS`]: its count, resolve, flat; per fragment its entry, bound and depths; each
+/// order point's rank, a byte a fragment; each fragment's rows of the pairwise orders.
+fn traced_pixels(words: &[u32], win: [u32; 4]) -> BTreeMap<(u32, u32), TracedPixel> {
+    let most = LOOP_BOUND as usize;
+    let row = ROW_WORDS as usize;
+    let d = |lo: u32, hi: u32| f64::from_bits(u64::from(lo) | u64::from(hi) << 32);
+    let mut out = BTreeMap::new();
+    for y in win[1]..win[3] {
+        for x in win[0]..win[2] {
+            let base = (((y - win[1]) * (win[2] - win[0]) + (x - win[0])) * TRACE_WORDS) as usize;
+            let t = &words[base..base + TRACE_WORDS as usize];
+            let n = t[0] as usize;
+            if n == 0 {
+                continue;
+            }
+            let mut entries = Vec::with_capacity(n);
+            let mut depths = Vec::with_capacity(n);
+            let mut err = Vec::with_capacity(n);
+            for i in 0..n {
+                let w = 4 + 38 * i;
+                entries.push((t[w], t[w + 1], t[w + 2].to_le_bytes(), t[w + 3] as u16));
+                err.push(d(t[w + 4], t[w + 5]));
+                depths.push(std::array::from_fn(|k| d(t[w + 6 + 2 * k], t[w + 7 + 2 * k])));
+            }
+            let samples = (0..16)
+                .map(|k| {
+                    let w = 4 + 38 * most + k * (most / 4);
+                    (0..most)
+                        .map(|q| (t[w + q / 4] >> (8 * (q % 4))) & 0xff)
+                        .take_while(|&v| v != 255)
+                        .map(|v| v as usize)
+                        .collect()
+                })
+                .collect();
+            let bit = |table: usize, a: usize, b: usize| {
+                let w = 4 + 42 * most + a * 2 * row + table * row + b / 32;
+                (t[w] >> (b % 32)) & 1 != 0
+            };
+            let mut pairs = Vec::new();
+            for a in 0..n {
+                for b in a + 1..n {
+                    let front = if bit(0, a, b) {
+                        Some(a)
+                    } else if bit(0, b, a) {
+                        Some(b)
+                    } else {
+                        None
+                    };
+                    pairs.push((a, b, front, bit(1, a, b)));
+                }
+            }
+            out.insert(
+                (x, y),
+                TracedPixel {
+                    resolve: (t[1] & 0xff) as u8,
+                    flags: (t[1] >> 8) as u8,
+                    flat: t[2] != 0,
+                    entries,
+                    depths,
+                    err,
+                    samples,
+                    pairs,
+                },
+            );
+        }
+    }
+    out
+}
+
 /// A drawer of one frame size on one device.
 pub struct Drawer {
     opened: Opened,
@@ -423,8 +583,8 @@ pub struct Drawer {
     tuning: Tuning,
     target: wgpu::Texture,
     view: wgpu::TextureView,
+    /// Per pixel its list's head and count, then per pixel its resolve and flags.
     pix: wgpu::Buffer,
-    classes: wgpu::Buffer,
     control: wgpu::Buffer,
     empty: wgpu::Buffer,
 }
@@ -464,10 +624,11 @@ impl Drawer {
                 "a frame of {width} x {height} does not fit the drawer (1 to {side} a side)"
             )));
         }
-        if pixels * 8 > opened.limits.max_storage_buffer_binding_size {
+        if pixels * 12 > opened.limits.max_storage_buffer_binding_size {
             return Err(OpenError::InvalidSize(format!(
-                "a frame of {width} x {height} needs {} bytes of list heads, past one storage binding",
-                pixels * 8
+                "a frame of {width} x {height} needs {} bytes of list heads and resolves, past one \
+                 storage binding",
+                pixels * 12
             )));
         }
         let pipes = opened
@@ -503,8 +664,7 @@ impl Drawer {
             })
         };
         Ok(Drawer {
-            pix: buffer("drawer heads", pixels * 8),
-            classes: buffer("drawer classes", pixels * 4),
+            pix: buffer("drawer heads", pixels * 12),
             control: buffer("drawer control", CONTROL_WORDS as u64 * 4),
             empty: buffer("drawer empty", 16),
             grid: Grid::new(width, height),
@@ -550,9 +710,15 @@ impl Drawer {
     }
 
     /// The fragment pool's records: what one storage binding holds, or less under [`Tuning`]. The
-    /// resolve's scratch, [`PAIR_WORDS`] per record, fits one binding as well.
+    /// resolve's scratch ([`SCRATCH_WORDS`] per record) and its rows ([`ROWS_WORDS`] per record)
+    /// fit one binding each as well: at WebGPU's default binding, the rows' 64 bytes a record
+    /// bound the pool at 2,097,152 records.
     pub fn pool_records(&self) -> u64 {
-        let per = self.arm.record_bytes().max(PAIR_WORDS * 4);
+        let per = self
+            .arm
+            .record_bytes()
+            .max(SCRATCH_WORDS * 4)
+            .max(ROWS_WORDS * 4);
         let most = self.opened.limits.max_storage_buffer_binding_size / u64::from(per);
         self.tuning.pool_records.map_or(most, |p| p.clamp(1, most))
     }
@@ -567,7 +733,40 @@ impl Drawer {
     /// the pool or past [`LOOP_BOUND`] fragments, a path layer with more than [`MOST_EDGES`] edges
     /// reaching into one pixel; [`DrawError::SizeMismatch`] for a frame of another size.
     pub fn draw_data(&mut self, data: &PreparedData) -> Result<Drawn, DrawError> {
-        Ok(self.draw_inner(data, None)?.0)
+        Ok(self.draw_inner(data, None, Ask::Frame)?.drawn)
+    }
+
+    /// `data` drawn as [`Drawer::draw_data`] draws it, and from the same draw every pixel's leaves
+    /// as the core's contributor report (`Stream::contributors`) finds them: each resolve lists
+    /// them once it has made its pixel's colour, before its batch's fragments are thrown away.
+    /// Refused as [`Drawer::draw_data`] refuses, and, by name, where a round's leaves pass the room
+    /// read back for them.
+    pub fn draw_reported(&mut self, data: &PreparedData) -> Result<Reported, DrawError> {
+        let out = self.draw_inner(data, None, Ask::Leaves)?;
+        Ok(Reported {
+            drawn: out.drawn,
+            leaves: out.leaves,
+        })
+    }
+
+    /// [`Drawer::draw_data`], and what the resolve read at each pixel of `window` (`[x0, y0, x1,
+    /// y1]`, at most [`MOST_TRACED`] pixels) that holds a fragment.
+    #[doc(hidden)]
+    pub fn draw_resolve_traced(
+        &mut self,
+        data: &PreparedData,
+        window: [u32; 4],
+    ) -> Result<(Drawn, BTreeMap<(u32, u32), TracedPixel>), DrawError> {
+        let (w, h) = self.size();
+        let window = [window[0].min(w), window[1].min(h), window[2].min(w), window[3].min(h)];
+        let pixels = window[2].saturating_sub(window[0]) * window[3].saturating_sub(window[1]);
+        if pixels == 0 || pixels > MOST_TRACED {
+            return Err(DrawError::Invalid(format!(
+                "a traced window of {pixels} pixels (1 to {MOST_TRACED})"
+            )));
+        }
+        let out = self.draw_inner(data, None, Ask::Trace(window))?;
+        Ok((out.drawn, out.traced))
     }
 
     /// [`Drawer::draw_data`], and the lists of the pixels of `window` (`[x0, y0, x1, y1]`) as the
@@ -578,8 +777,8 @@ impl Drawer {
         data: &PreparedData,
         window: [u32; 4],
     ) -> Result<(Drawn, BTreeMap<(u32, u32), Vec<Listed>>), DrawError> {
-        let (drawn, lists) = self.draw_inner(data, Some(window))?;
-        Ok((drawn, lists.unwrap_or_default()))
+        let out = self.draw_inner(data, Some(window), Ask::Frame)?;
+        Ok((out.drawn, out.lists.unwrap_or_default()))
     }
 
     fn check(&self, data: &PreparedData) -> Result<(), DrawError> {
@@ -607,9 +806,9 @@ impl Drawer {
                 data.background.len()
             )));
         }
-        if data.labels.as_ref().is_some_and(|l| !l.groups.is_empty()) {
+        if data.labels.is_some() {
             return Err(unsupported(
-                "the frame places labels, which this drawer does not draw yet",
+                "the frame has a labels table, which this drawer does not draw yet",
             ));
         }
         Ok(())
@@ -873,6 +1072,10 @@ impl Drawer {
                     control[4]
                 )))
             }
+            ERROR_LEAVES => Err(unsupported(format!(
+                "pixel ({x}, {y}): its {} leaves pass the room read back for its round's leaves",
+                control[4]
+            ))),
             ERROR_BANDS => {
                 let layer = control[5] as usize;
                 let order = data.layers.get(layer).map_or(0, |l| l.order);
@@ -890,7 +1093,8 @@ impl Drawer {
         &mut self,
         data: &PreparedData,
         window: Option<[u32; 4]>,
-    ) -> Result<(Drawn, Option<BTreeMap<(u32, u32), Vec<Listed>>>), DrawError> {
+        ask: Ask,
+    ) -> Result<Out, DrawError> {
         let start = Instant::now();
         self.check(data)?;
         let device = &self.opened.device;
@@ -906,12 +1110,6 @@ impl Drawer {
             .map(|c| self.storage("drawer chunk", &c.words))
             .collect::<Result<_, _>>()?;
         let table = self.storage("drawer resolve table", &tables.resolve)?;
-        self.fits_binding("the background", data.background.len() as u64)?;
-        let background = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("drawer background"),
-            contents: &data.background,
-            usage: wgpu::BufferUsages::STORAGE,
-        });
         self.opened.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.target,
@@ -942,8 +1140,32 @@ impl Drawer {
         let scratch = self.scratch_buffer(
             "drawer resolve scratch",
             "the resolve's pairwise orders",
-            pool_records * u64::from(PAIR_WORDS) * 4,
+            pool_records * u64::from(SCRATCH_WORDS) * 4,
         )?;
+        let rows = self.scratch_buffer(
+            "drawer resolve rows",
+            "the resolve's rows",
+            pool_records * u64::from(ROWS_WORDS) * 4,
+        )?;
+        let pixels = u64::from(w) * u64::from(h);
+        // A traced window's pixels, written once by the batch that holds each, read at the end.
+        let trace_out = match ask {
+            Ask::Trace(win) => {
+                let n = u64::from((win[2] - win[0]) * (win[3] - win[1]));
+                Some(self.scratch_buffer(
+                    "drawer resolve trace",
+                    "the traced window",
+                    n * u64::from(TRACE_WORDS) * 4,
+                )?)
+            }
+            _ => None,
+        };
+        let (mode, win) = match ask {
+            Ask::Frame => (MODE_FRAME, [0; 4]),
+            Ask::Leaves => (MODE_LEAVES, [0; 4]),
+            Ask::Trace(win) => (MODE_TRACE, win),
+        };
+        let mut reported = Vec::new();
         let uploaded = start.elapsed();
         let tiles = grid.tiles();
         let undercount = self.tuning.undercount.max(1);
@@ -1007,8 +1229,11 @@ impl Drawer {
             self.scratch_buffer("drawer counters", "the per-tile counts", tiles as u64 * 8)?;
         let mut encoder = self.encoder();
         encoder.clear_buffer(&self.control, 0, None);
-        encoder.clear_buffer(&self.classes, 0, None);
+        encoder.clear_buffer(&self.pix, pixels * 8, Some(pixels * 4));
         encoder.clear_buffer(&counters, 0, None);
+        if let Some(t) = &trace_out {
+            encoder.clear_buffer(t, 0, None);
+        }
         let params = self.params(
             &tables
                 .chunks
@@ -1132,10 +1357,27 @@ impl Drawer {
             ..DrawStats::default()
         };
         let mut lists = window.map(|_| BTreeMap::new());
+        let resolve_slot = |b: u32| -> [u32; 16] {
+            let mut p = [0u32; 16];
+            p[..10].copy_from_slice(&[
+                w,
+                h,
+                grid.tiles_x,
+                b,
+                mode,
+                0,
+                win[0],
+                win[1],
+                win[2],
+                win[3],
+            ]);
+            p
+        };
         let mut left = std::collections::VecDeque::from(tiles::batches(&regions, pool_records));
         while !left.is_empty() {
             stats.rounds += 1;
-            let (take, m, per_chunk) = self.round(&tables, left.make_contiguous())?;
+            let (take, m, per_chunk) =
+                self.round(&tables, left.make_contiguous(), ask == Ask::Leaves)?;
             let pending: Vec<Vec<Region>> = left.drain(..take).collect();
             let member = self.storage("drawer member", &m.words)?;
             let n = tables.chunks.len();
@@ -1155,17 +1397,26 @@ impl Drawer {
                     let inst_base: usize = per_chunk[k][..b].iter().map(Vec::len).sum();
                     slots.push(base(MODE_LIST, b as u32, inst_base as u32, c, tiles as u32));
                 }
-                let mut p = [0u32; 16];
-                p[..7].copy_from_slice(&[
-                    w,
-                    h,
-                    grid.tiles_x,
-                    b as u32,
-                    tables.bases[0],
-                    tables.bases[1],
-                    tables.bases[2],
-                ]);
-                slots.push(p);
+                slots.push(resolve_slot(b as u32));
+            }
+            // The leaves this round's batches may list: at most one a fragment, its batches'
+            // fragments at most the pool each.
+            let leaves_out = (ask == Ask::Leaves)
+                .then(|| {
+                    self.scratch_buffer(
+                        "drawer leaves",
+                        "a round's leaves",
+                        pending.len() as u64 * pool_records * u64::from(LEAF_WORDS) * 4,
+                    )
+                })
+                .transpose()?;
+            let out_buffer = leaves_out
+                .as_ref()
+                .or(trace_out.as_ref())
+                .unwrap_or(&self.empty);
+            let out_words = (out_buffer.size() / 4) as u32;
+            for slot in slots.iter_mut().skip(n).step_by(n + 1) {
+                slot[5] = out_words;
             }
             let params = self.params(&slots)?;
             let groups: Vec<wgpu::BindGroup> = (0..n)
@@ -1181,7 +1432,7 @@ impl Drawer {
                 })
                 .collect();
             let resolve_group =
-                self.resolve_group(&params, &member, &pool, &table, &background, &scratch);
+                self.resolve_group(&params, &member, &pool, &table, &scratch, &rows, out_buffer);
             let batch_stats = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("drawer batch stats"),
                 size: pending.len() as u64 * 8,
@@ -1189,7 +1440,8 @@ impl Drawer {
                 mapped_at_creation: false,
             });
             let mut encoder = self.encoder();
-            encoder.clear_buffer(&self.pix, 0, None);
+            encoder.clear_buffer(&self.pix, 0, Some(pixels * 8));
+            encoder.clear_buffer(&self.control, 36, Some(4));
             for b in 0..pending.len() {
                 encoder.clear_buffer(&self.control, 0, Some(8));
                 let draws: Vec<(Kind, &wgpu::BindGroup, usize, u32)> = tables
@@ -1225,7 +1477,26 @@ impl Drawer {
             self.refusal(&read[1], data)?;
             stats.deepest = stats.deepest.max(read[1][8]);
             stats.undecided = u64::from(read[1][6]);
-            stats.unported = u64::from(read[1][7]);
+            if let Some(out) = &leaves_out {
+                let count = u64::from(read[1][9]);
+                let words = &self.read(self.encoder(), &[(out, 0, count * u64::from(LEAF_WORDS) * 4)])?[0];
+                for leaf in words.chunks_exact(LEAF_WORDS as usize) {
+                    let flags = leaf[3];
+                    reported.push((
+                        leaf[0],
+                        (flags >> 8) & 0xff,
+                        ReportedLeaf {
+                            x: leaf[0] % w,
+                            y: leaf[0] / w,
+                            object: leaf[1],
+                            part: leaf[2],
+                            shown: flags & 1 != 0,
+                            above: flags & 2 != 0,
+                            crossing: flags & 4 != 0,
+                        },
+                    ));
+                }
+            }
             for (b, batch) in pending.iter().enumerate() {
                 let (allocated, overflow) = (read[0][2 * b], read[0][2 * b + 1]);
                 if overflow == 0 {
@@ -1248,32 +1519,50 @@ impl Drawer {
         let (rgba, classes) = self.read_frame()?;
         stats.upload = uploaded;
         stats.draw = start.elapsed() - uploaded;
-        Ok((
-            Drawn {
+        reported.sort_by_key(|&(p, place, _)| (p, place));
+        let traced = match (ask, &trace_out) {
+            (Ask::Trace(win), Some(t)) => {
+                let words = &self.read(self.encoder(), &[(t, 0, t.size())])?[0];
+                traced_pixels(words, win)
+            }
+            _ => BTreeMap::new(),
+        };
+        Ok(Out {
+            drawn: Drawn {
                 rgba,
                 resolves: classes.iter().map(|c| (c & 0xff) as u8).collect(),
                 flags: classes.iter().map(|c| (c >> 8) as u8).collect(),
                 stats,
             },
             lists,
-        ))
+            leaves: reported.into_iter().map(|(_, _, l)| l).collect(),
+            traced,
+        })
     }
 
     /// How many of the batches `left` one round draws, with their membership and each chunk's
-    /// instances: all of them, halved until the round's params fit one uniform buffer and its
-    /// membership and each chunk's instances one storage binding. Refused by name where one batch
+    /// instances: all of them, halved until the round's params fit one uniform buffer, its
+    /// membership and each chunk's instances one storage binding, and with `leaves` the room for
+    /// their leaves (one a fragment, a pool of fragments a batch) one storage binding. Refused by name where one batch
     /// alone does not fit.
     #[allow(clippy::type_complexity)]
     fn round(
         &self,
         tables: &Tables,
         left: &[Vec<Region>],
+        leaves: bool,
     ) -> Result<(usize, Membership, Vec<Vec<Vec<u32>>>), DrawError> {
         let binding = self.opened.limits.max_storage_buffer_binding_size;
         let n = tables.chunks.len() as u64;
         let mut take = left.len();
+        let leaf_room = self.pool_records() * u64::from(LEAF_WORDS) * 4;
         loop {
-            let reason = if take as u64 * (n + 1) > self.most_slots() {
+            let reason = if leaves && take as u64 * leaf_room > binding {
+                format!(
+                    "its leaves' room of {} bytes, past one storage binding's {binding}",
+                    take as u64 * leaf_room
+                )
+            } else if take as u64 * (n + 1) > self.most_slots() {
                 format!(
                     "{} parameter slots, past the {} one uniform buffer holds",
                     take as u64 * (n + 1),
@@ -1311,14 +1600,16 @@ impl Drawer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_group(
         &self,
         params: &wgpu::Buffer,
         member: &wgpu::Buffer,
         pool: &wgpu::Buffer,
         table: &wgpu::Buffer,
-        background: &wgpu::Buffer,
         scratch: &wgpu::Buffer,
+        rows: &wgpu::Buffer,
+        out: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
         let uniform = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
             buffer: params,
@@ -1331,10 +1622,10 @@ impl Drawer {
             self.pix.as_entire_binding(),
             pool.as_entire_binding(),
             table.as_entire_binding(),
-            background.as_entire_binding(),
-            self.classes.as_entire_binding(),
             self.control.as_entire_binding(),
             scratch.as_entire_binding(),
+            rows.as_entire_binding(),
+            out.as_entire_binding(),
         ];
         let entries: Vec<wgpu::BindGroupEntry> = entries
             .into_iter()
@@ -1444,7 +1735,7 @@ impl Drawer {
         let padded = (u64::from(w) * 4).div_ceil(align) * align;
         let staging = self.opened.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("drawer frame read-back"),
-            size: padded * u64::from(h) + self.classes.size(),
+            size: padded * u64::from(h) + u64::from(w) * u64::from(h) * 4,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1470,12 +1761,13 @@ impl Drawer {
                 depth_or_array_layers: 1,
             },
         );
+        let pixels = u64::from(w) * u64::from(h);
         encoder.copy_buffer_to_buffer(
-            &self.classes,
-            0,
+            &self.pix,
+            pixels * 8,
             &staging,
             padded * u64::from(h),
-            self.classes.size(),
+            pixels * 4,
         );
         let submission = self.opened.queue.submit(Some(encoder.finish()));
         let bytes = self.map(&staging, submission)?;
@@ -1511,7 +1803,25 @@ mod tests {
     fn the_bounds_named_here_are_the_shaders_own() {
         let resolve = naga::front::wgsl::parse_str(RESOLVE).expect("the resolve parses");
         assert_eq!(constant(&resolve, "N"), LOOP_BOUND);
-        assert_eq!(constant(&resolve, "PAIR_STRIDE"), PAIR_WORDS);
+        assert_eq!(constant(&resolve, "FIXED_BYTES"), FIXED_BYTES);
+        assert_eq!(constant(&resolve, "FRAGMENT_BYTES"), FRAGMENT_BYTES);
+        assert_eq!(constant(&resolve, "ROW_WORDS"), ROW_WORDS);
+        assert_eq!(constant(&resolve, "SCRATCH_WORDS"), SCRATCH_WORDS);
+        assert_eq!(constant(&resolve, "ROWS_WORDS"), ROWS_WORDS);
+        assert_eq!(constant(&resolve, "LEAF_WORDS"), LEAF_WORDS);
+        assert_eq!(constant(&resolve, "TRACE_WORDS"), TRACE_WORDS);
+        assert_eq!(constant(&resolve, "MODE_LEAVES"), MODE_LEAVES);
+        assert_eq!(constant(&resolve, "MODE_TRACE"), MODE_TRACE);
+        assert_eq!(constant(&resolve, "ERROR_LEAVES"), ERROR_LEAVES);
+        assert_eq!(constant(&resolve, "RES_WORDS") as usize, upload::RES_WORDS);
+        assert_eq!(constant(&resolve, "LX_WORDS") as usize, upload::LX_WORDS);
+        assert_eq!(constant(&resolve, "EDGE64_WORDS") as usize, upload::EDGE64_WORDS);
+        assert_eq!(constant(&resolve, "CURVE_WORDS") as usize, upload::CURVE_WORDS);
+        assert_eq!(constant(&resolve, "SEG_WORDS") as usize, upload::SEG_WORDS);
+        assert_eq!(constant(&resolve, "JOINT_WORDS") as usize, upload::JOINT_WORDS);
+        assert_eq!(constant(&resolve, "CUBIC_WORDS") as usize, upload::CUBIC_WORDS);
+        assert_eq!(constant(&resolve, "REG_WORDS") as usize, upload::REG_WORDS);
+        assert_eq!(constant(&resolve, "H_END") as usize + 1, upload::HEAD_WORDS);
         let lists = naga::front::wgsl::parse_str(LISTS).expect("the lists parse");
         assert_eq!(constant(&lists, "MOST_EDGES"), MOST_EDGES);
         assert_eq!(constant(&lists, "ERROR_EDGES"), ERROR_EDGES);
@@ -1519,8 +1829,35 @@ mod tests {
         assert_eq!(constant(&resolve, "ERROR_BOUND"), ERROR_BOUND);
     }
 
-    /// The bytes a module keeps in the private address space, and its functions' own variables
-    /// summed (an upper bound on what any chain of calls holds at once), as naga lays them out.
+    /// The functions `block` calls, nested blocks included.
+    fn calls(block: &naga::Block, out: &mut Vec<naga::Handle<naga::Function>>) {
+        for statement in block.iter() {
+            match statement {
+                naga::Statement::Call { function, .. } => out.push(*function),
+                naga::Statement::Block(b) => calls(b, out),
+                naga::Statement::If { accept, reject, .. } => {
+                    calls(accept, out);
+                    calls(reject, out);
+                }
+                naga::Statement::Switch { cases, .. } => {
+                    for c in cases {
+                        calls(&c.body, out);
+                    }
+                }
+                naga::Statement::Loop {
+                    body, continuing, ..
+                } => {
+                    calls(body, out);
+                    calls(continuing, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The bytes a module keeps in the private address space, and the most its functions' own
+    /// variables hold at once along any chain of calls from an entry point (WGSL has no
+    /// recursion: a function's own and the deepest of its callees'), as naga lays them out.
     fn memory(module: &naga::Module) -> (u32, u32) {
         let mut layouter = naga::proc::Layouter::default();
         layouter
@@ -1538,12 +1875,25 @@ mod tests {
                 .map(|(_, l)| layouter[l.ty].size)
                 .sum()
         };
-        let function = module.functions.iter().map(|(_, f)| own(f)).sum::<u32>()
-            + module
-                .entry_points
-                .iter()
-                .map(|e| own(&e.function))
-                .sum::<u32>();
+        // Each function's deepest chain, callees first (naga orders a callee before its callers).
+        let mut deepest: std::collections::HashMap<naga::Handle<naga::Function>, u32> =
+            std::collections::HashMap::new();
+        let chain = |f: &naga::Function,
+                     deepest: &std::collections::HashMap<naga::Handle<naga::Function>, u32>| {
+            let mut called = Vec::new();
+            calls(&f.body, &mut called);
+            own(f) + called.iter().map(|h| deepest[h]).max().unwrap_or(0)
+        };
+        for (h, f) in module.functions.iter() {
+            let d = chain(f, &deepest);
+            deepest.insert(h, d);
+        }
+        let function = module
+            .entry_points
+            .iter()
+            .map(|e| chain(&e.function, &deepest))
+            .max()
+            .unwrap_or(0);
         (private, function)
     }
 
@@ -1553,28 +1903,20 @@ mod tests {
         let (private, function) = memory(&resolve);
         let n = LOOP_BOUND;
         // Per fragment: its Frag and its seven lane bytes; the rest is fixed.
-        let per_fragment = FRAGMENT_BYTES - 16;
-        let fixed = private + function - per_fragment * n;
+        let fixed = private + function - FRAGMENT_BYTES * n;
         let left = PRIVATE_BUDGET - private - function;
         println!(
-            "RESOLVE MEMORY at N = {n}: private {private} bytes, functions' own {function} bytes; \
-             per fragment {per_fragment} bytes ({}), fixed {fixed} bytes (budgeted {FIXED_BYTES}); \
-             {left} bytes left of {PRIVATE_BUDGET}, {} reserved to the ordering step (16 per \
-             fragment), {} beyond",
-            per_fragment * n,
-            16 * n,
-            left.saturating_sub(16 * n)
+            "RESOLVE MEMORY at N = {n}: private {private} bytes, deepest chain of calls' own \
+             {function} bytes; per fragment {FRAGMENT_BYTES} bytes ({}), fixed {fixed} bytes \
+             (budgeted {FIXED_BYTES}); {left} bytes left of {PRIVATE_BUDGET}",
+            FRAGMENT_BYTES * n,
         );
         assert!(
             fixed <= FIXED_BYTES,
             "fixed {fixed} past the budgeted {FIXED_BYTES}"
         );
-        assert!(
-            left >= 16 * n,
-            "{left} bytes left, below the ordering step's {}",
-            16 * n
-        );
-        assert!(n % 4 == 0 && n < 256);
+        assert!(private + function <= PRIVATE_BUDGET);
+        assert!(n % 4 == 0 && n < 255);
         // The exact coverage's and the lists' own memory, for the record.
         let lists = naga::front::wgsl::parse_str(LISTS).expect("the lists parse");
         let (private, function) = memory(&lists);
