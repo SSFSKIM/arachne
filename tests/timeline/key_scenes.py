@@ -152,6 +152,20 @@ MADE_WITH_ARGUMENTS = {
     "VideoMobject": lambda: VideoMobject("fixture:numbered-clip"),
     "Window": lambda: Window(Square(), width=1, height=1),
     "World": _world,
+    "ContourPlot": lambda: ContourPlot(
+        lambda x, y: x * x + y * y, (-1, 1), (-1, 1), levels=[0.5], filled=True
+    ),
+    "RegionPlot": lambda: RegionPlot(lambda x, y: 1 - x * x - y * y, (-2, 2), (-2, 2)),
+    "ScatterPlot": lambda: ScatterPlot([(0, 0), (1, 1)]),
+    "ListLinePlot": lambda: ListLinePlot([(0, 0), (1, 1)]),
+    "Histogram": lambda: Histogram([0, 1, 1, 2], bins=2),
+    "ErrorBars": lambda: ErrorBars([(0, 0), (1, 1)], [0.5, 0.25]),
+    "DensityPlot": lambda: DensityPlot(
+        lambda x, y: x, (0, 1), (0, 1), resolution=(4, 4)
+    ),
+    "ComplexPlot": lambda: ComplexPlot(
+        lambda z: z, (-1, 1), (-1, 1), resolution=(4, 4)
+    ),
 }
 
 

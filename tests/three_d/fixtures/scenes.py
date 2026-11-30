@@ -32,9 +32,15 @@ import numpy as np
 from arachne import (
     DEGREES,
     RIGHT,
+    CapStyleType,
+    ContourPlot,
     Dot3D,
     Graph,
+    LineJointType,
+    ListLinePlot,
     ManimColor,
+    RegionPlot,
+    ScatterPlot,
     StreamLines,
     ThreeDScene,
 )
@@ -397,7 +403,181 @@ class GraphDeclared(Probe):
         self.put("graph", graph)
 
 
+# contour_level
+
+CONTOUR_R = 2.0
+CONTOUR_WIDTH = 10
+
+
+def _contour_band(view: View) -> str | None:
+    phi, theta = view.probe.phi, view.probe.theta
+    centre = project([0, 0, 0], phi, theta)[0]
+    radius = float(np.hypot(*(project([CONTOUR_R, 0, 0], phi, theta)[0] - centre)))
+    return _touched_within(
+        view.frame(),
+        lambda p: np.abs(np.hypot(*(p - centre).T) - radius),
+        line_px(CONTOUR_WIDTH) / 2 + 1,
+    )
+
+
+class ContourLevel(Probe):
+    """The level curve of ``x^2 + y^2`` at ``r^2 = 4``, seen from above: the
+    circle of radius 2 about the origin, projected to the circle of radius
+    ``2 * SCALE`` (45 px) about the frame's centre, stroked
+    ``line_px(10)`` (2.25 px) wide.
+    """
+
+    NAME = "contour_level"
+    CHECKS = (
+        Check(
+            "every touched pixel lies within 1 px of the stroke about the projected "
+            "circle of radius 2 * SCALE (its centre within half the stroke's width "
+            "plus 1 px of the circle)",
+            _contour_band,
+        ),
+        Check(
+            "32 points of the circle, evenly spaced, are stroked",
+            lambda view: _all_stroked(view, _ring(CONTOUR_R, 32)),
+        ),
+    )
+
+    def build(self) -> None:
+        self.put(
+            "contour",
+            ContourPlot(
+                lambda x, y: x * x + y * y,
+                (-3, 3),
+                (-3, 3),
+                levels=[CONTOUR_R * CONTOUR_R],
+                color=WHITE,
+                stroke_width=CONTOUR_WIDTH,
+            ),
+        )
+
+
+# region_disc
+
+REGION_R = 2.0
+#: How far inside or outside the disc's projected edge a sample stays, in pixels.
+CLEAR = 2.5
+
+
+def _region_inside(view: View) -> str | None:
+    inner = REGION_R - CLEAR / SCALE
+    points = np.concatenate(
+        [[[0.0, 0.0, 0.0]], _ring(0.5 * REGION_R, 16), _ring(inner, 16, 0.5)]
+    )
+    return _all_colored(view, points, rgba(FILL))
+
+
+def _region_outside(view: View) -> str | None:
+    points = np.concatenate(
+        [
+            _ring(REGION_R + CLEAR / SCALE, 16),
+            _ring(2.6, 16, 0.5),
+            _ring(3.4, 16, 0.25),
+        ]
+    )
+    return _all_colored(view, points, BACKGROUND)
+
+
+class RegionDisc(Probe):
+    """The region where ``r^2 - x^2 - y^2 >= 0`` in the box ``[-3, 3]^2``,
+    ``r = 2``, filled opaque and unstroked, seen from above: the disc of
+    radius ``2 * SCALE`` about the frame's centre.
+    """
+
+    NAME = "region_disc"
+    CHECKS = (
+        Check(
+            "pixels sampled inside the disc, 2.5 px or more from its edge, are the fill",
+            _region_inside,
+        ),
+        Check(
+            "pixels sampled outside the disc, 2.5 px or more from its edge, inside the "
+            "box and outside it, are the background",
+            _region_outside,
+        ),
+    )
+
+    def build(self) -> None:
+        self.put(
+            "region",
+            RegionPlot(
+                lambda x, y: REGION_R * REGION_R - x * x - y * y,
+                (-3, 3),
+                (-3, 3),
+                fill_color=FILL,
+                fill_opacity=1.0,
+                stroke_width=0,
+            ),
+        )
+
+
+# list_points
+
+LIST_DATA = ((-4.0, -1.5), (-2.0, 1.0), (0.0, -0.5), (2.0, 2.0), (4.0, 0.5))
+LIST_WIDTH = 10
+
+
+def _list_marks(view: View) -> str | None:
+    points = [[x, y, 0.0] for x, y in LIST_DATA]
+    return _all_colored(view, points, rgba(RED))
+
+
+def _list_line(view: View) -> str | None:
+    points = np.array([[x, y, 0.0] for x, y in LIST_DATA])
+    found = _all_stroked(view, points, hide=("marks",))
+    if found:
+        return found
+    middles = (points[1:] + points[:-1]) / 2
+    found = _all_stroked(view, middles, hide=("marks",))
+    if found:
+        return f"between data, {found}"
+    line = project(points, 0, -90)
+    return _touched_within(
+        view.frame(("marks",)),
+        lambda p: to_polyline(p, line),
+        line_px(LIST_WIDTH) / 2 + 1,
+    )
+
+
+class ListPoints(Probe):
+    """Five data as a scatter plot over a line plot of the same data, seen
+    from above: each datum's pixel is its mark, and without the marks the line
+    passes through each datum's pixel and between them in order, and nowhere
+    else.
+    """
+
+    NAME = "list_points"
+    CHECKS = (
+        Check("each datum's pixel is its mark's colour", _list_marks),
+        Check(
+            "without the marks, each datum's pixel and each midpoint between "
+            "consecutive data is stroked, and every touched pixel lies within 1 px "
+            "of the stroke of the polyline through the data in order",
+            _list_line,
+        ),
+    )
+
+    def build(self) -> None:
+        self.put(
+            "line",
+            ListLinePlot(
+                LIST_DATA,
+                color=WHITE,
+                stroke_width=LIST_WIDTH,
+                joint_type=LineJointType.ROUND,
+                cap_style=CapStyleType.ROUND,
+            ),
+        )
+        self.put("marks", ScatterPlot(LIST_DATA, color=RED, radius=0.15))
+
+
 PROBES: tuple[type[Probe], ...] = (
     StreamUniform,
     GraphDeclared,
+    ContourLevel,
+    RegionDisc,
+    ListPoints,
 )
