@@ -121,9 +121,10 @@ class Picture:
     pixels given as an array), whether it is retrieved (it carries a
     sidecar), whether a framed image holds it, the background colour (RGB,
     0 to 1) it is laid over, and its pixels as the frame held them
-    (``raster``: rows from the top, :func:`pixels_of`; ``None`` where it
-    gives none). The raster is taken when the frame is read, never later
-    from the object, which a recording moves on from.
+    (``raster``: rows from the top, :func:`pixels_of`). The raster is taken
+    when the frame is read, never later from the object, which a recording
+    moves on from, and only of a still image, whose pixels the record holds:
+    any other picture has none.
     """
 
     path: str | None
@@ -287,8 +288,19 @@ def picture_of(
         retrieved=retrieved,
         framed=any(is_framed(m) for m in chain),
         ground=ground,
-        raster=pixels_of(mob),
+        raster=_held_raster(mob),
     )
+
+
+def _held_raster(mob: Mobject) -> np.ndarray | None:
+    """The pixels a still image holds (the record keeps them, so taking
+    them costs nothing); ``None`` for any other picture, whose pixels are
+    decoded when asked (a clip's frame, copied at partial opacity) and are
+    not read.
+    """
+    from arachne.mobject.types.image_mobject import ImageMobject
+
+    return pixels_of(mob) if isinstance(mob, ImageMobject) else None
 
 
 def pixels_of(mob: Any) -> np.ndarray | None:
