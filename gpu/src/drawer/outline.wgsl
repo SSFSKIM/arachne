@@ -195,3 +195,67 @@ fn near_parallel_records(low: u32, high: u32) -> bool {
     }
     return d_le(high_dihedral, d_mul(d_add(turns[0], turns[1]), D_ONE_M2U));
 }
+
+// `scanline::mask` at pixel (x, y), in the core's arithmetic: each order point's nonzero winding of
+// the layer's edges listed for its tile row (`Layer::candidates`), a ray to the left, half-open in
+// y (`e.y0 <= py < e.y1` and `e.x_at(py) < px`). The read `x_at` (`x0 + (py - y0) (x1 - x0) /
+// (y1 - y0)`) lies within 8u (|x0| + |x1|) of the span [min(x0, x1), max(x0, x1)] (u = 2^-53: five
+// roundings in the term, which the exact quotient keeps within |x1 - x0|, one in the sum), so an
+// edge whose span lies clear of the point by 2^-48 (|x0| + |x1|) decides without the division;
+// the others are read as the core reads them.
+fn mask64(lx: u32, x: u32, y: u32) -> u32 {
+    var winding: array<i32, 16>;
+    let band0 = table[lx + 12u];
+    let b_first = table[lx + 13u];
+    let b_end = table[lx + 14u];
+    let band = y / TILE;
+    if (band < band0 || band - band0 >= b_end - b_first) {
+        return 0u;
+    }
+    let row = th(H_BANDS) + (b_first + band - band0) * 2u;
+    let top = d_from_u32(y);
+    let bottom = d_from_u32(y + 1u);
+    let right = d_from_u32(x + 1u);
+    for (var e = table[row]; e < table[row + 1u]; e++) {
+        let w = th(H_EDGES) + table[th(H_BAND_EDGES) + e] * EDGE64_WORDS;
+        let x0 = td(w);
+        let y0 = td(w + 2u);
+        let x1 = td(w + 4u);
+        let y1 = td(w + 6u);
+        let dir = bitcast<i32>(table[w + 8u]);
+        if (d_le(y1, top) || d_ge(y0, bottom) || d_ge(d_min(x0, x1), right)) {
+            continue;
+        }
+        let margin = d_mul(D_32U, d_add(d_abs(x0), d_abs(x1)));
+        let clear_left = d_add(d_max(x0, x1), margin);
+        let clear_right = d_sub(d_min(x0, x1), margin);
+        for (var k = 0u; k < 16u; k++) {
+            let px = sample_x(x, k);
+            let py = sample_y(y, k);
+            if (!(d_le(y0, py) && d_lt(py, y1))) {
+                continue;
+            }
+            var left: bool;
+            if (d_le(py, y0)) {
+                left = d_lt(x0, px);
+            } else if (d_lt(clear_left, px)) {
+                left = true;
+            } else if (d_ge(clear_right, px)) {
+                left = false;
+            } else {
+                let at = d_add(x0, d_div(d_mul(d_sub(py, y0), d_sub(x1, x0)), d_sub(y1, y0)));
+                left = d_lt(at, px);
+            }
+            if (left) {
+                winding[k] += dir;
+            }
+        }
+    }
+    var mask = 0u;
+    for (var k = 0u; k < 16u; k++) {
+        if (winding[k] != 0) {
+            mask |= 1u << k;
+        }
+    }
+    return mask;
+}

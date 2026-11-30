@@ -567,6 +567,20 @@ fn mag_up(v: vec2<u32>) -> f32 {
     return max(abs(d_to_f32_up(v)), abs(d_to_f32_down(v)));
 }
 
+// Whether a 32-bit float's encoding is finite with magnitude below 2^e, and a 64-bit float's: read
+// from the words, before any arithmetic, because WGSL may assume float arithmetic finite.
+fn f32_below(w: u32, e: u32) -> bool {
+    return ((w >> 23u) & 0xffu) < 127u + e;
+}
+
+fn f64_below(v: vec2<u32>, e: u32) -> bool {
+    return ((v.y >> 20u) & 0x7ffu) < 1023u + e;
+}
+
+// The 32-bit tier runs only on operands whose every intermediate stays finite with room: plane
+// coefficients below 2^40 (with x, y below 2^14 each term is below 2^54, each read below 2^56),
+// bounds below 2^40, shares below 2^20 (so T stays below 2^79 and the gap below 2^58); anything
+// else, an infinite key or an unbounded share among them, goes to the 64-bit tier.
 fn relation32(a: u32, b: u32, k: u32) -> u32 {
     if (!plain_read(a, b, k) || !plain_read(b, a, k)) {
         return R_UNKNOWN;
@@ -579,36 +593,46 @@ fn relation32(a: u32, b: u32, k: u32) -> u32 {
         && d_is_finite(td(ta + 4u)) && d_is_finite(td(ta + 6u)) && d_is_finite(td(ta + 8u))) {
         return R_TIE;
     }
-    let x = f32(pxu * 32u + SAMPLE_X32[k]) * 0.03125;
-    let y = f32(pyu * 32u + SAMPLE_Y32[k]) * 0.03125;
-    let pa = vec3<f32>(bitcast<f32>(table[ta + 21u]), bitcast<f32>(table[ta + 22u]), bitcast<f32>(table[ta + 23u]));
-    let pb = vec3<f32>(bitcast<f32>(table[tb + 21u]), bitcast<f32>(table[tb + 22u]), bitcast<f32>(table[tb + 23u]));
-    let ma = abs(pa.x) + abs(pa.y * x) + abs(pa.z * y);
-    let mb = abs(pb.x) + abs(pb.y * x) + abs(pb.z * y);
-    // Not finite (an infinite coefficient or term) or a NaN: the 64-bit tier.
-    if (!(ma <= 3.0e38) || !(mb <= 3.0e38)) {
+    let wa = vec3<u32>(table[ta + 21u], table[ta + 22u], table[ta + 23u]);
+    let wb = vec3<u32>(table[tb + 21u], table[tb + 22u], table[tb + 23u]);
+    if (!(f32_below(wa.x, 40u) && f32_below(wa.y, 40u) && f32_below(wa.z, 40u)
+        && f32_below(wb.x, 40u) && f32_below(wb.y, 40u) && f32_below(wb.z, 40u)
+        && f64_below(F[a].err, 40u) && f64_below(F[b].err, 40u)
+        && (F[a].err.y >> 31u) == 0u && (F[b].err.y >> 31u) == 0u)) {
         return R_UNKNOWN;
     }
+    // The shares that can apply (`coplanar_tied`'s terms), read only where finite and bounded.
+    var sa = 0.0;
+    var sb = 0.0;
+    if (one_plane(a, b) || (record_of(a) != 0u && record_of(b) != 0u)) {
+        let ha = share_of(a, b);
+        let hb = share_of(b, a);
+        if (!(f64_below(ha, 20u) && f64_below(hb, 20u))) {
+            return R_UNKNOWN;
+        }
+        sa = mag_up(ha);
+        sb = mag_up(hb);
+    }
+    if (d_ge(F[a].own, D_ZERO) && d_ge(F[b].own, D_ZERO)) {
+        if (!(f64_below(F[a].own, 20u) && f64_below(F[b].own, 20u))) {
+            return R_UNKNOWN;
+        }
+        sa = max(sa, mag_up(F[a].own));
+        sb = max(sb, mag_up(F[b].own));
+    }
+    let x = f32(pxu * 32u + SAMPLE_X32[k]) * 0.03125;
+    let y = f32(pyu * 32u + SAMPLE_Y32[k]) * 0.03125;
+    let pa = bitcast<vec3<f32>>(wa);
+    let pb = bitcast<vec3<f32>>(wb);
+    let ma = abs(pa.x) + abs(pa.y * x) + abs(pa.z * y);
+    let mb = abs(pb.x) + abs(pb.y * x) + abs(pb.z * y);
     let va = pa.x + pa.y * x + pa.z * y;
     let vb = pb.x + pb.y * x + pb.z * y;
     let big_a = ma * 9.5367431640625e-7 + 7.888609052210118e-31;
     let big_b = mb * 9.5367431640625e-7 + 7.888609052210118e-31;
     let ea = d_to_f32_up(F[a].err);
     let eb = d_to_f32_up(F[b].err);
-    var sa = 0.0;
-    var sb = 0.0;
-    if (one_plane(a, b) || (record_of(a) != 0u && record_of(b) != 0u)) {
-        sa = mag_up(share_of(a, b));
-        sb = mag_up(share_of(b, a));
-    }
-    if (d_ge(F[a].own, D_ZERO) && d_ge(F[b].own, D_ZERO)) {
-        sa = max(sa, mag_up(F[a].own));
-        sb = max(sb, mag_up(F[b].own));
-    }
     let t = ea + eb + (abs(va) + big_a + ea) * sa + (abs(vb) + big_b + eb) * sb;
-    if (!(t <= 3.0e38) || !(ea >= 0.0) || !(eb >= 0.0)) {
-        return R_UNKNOWN;
-    }
     let gap = abs(va - vb) * (1.0 - 2.384185791015625e-7) - (big_a + big_b);
     if (gap > t * (1.0 + 3.814697265625e-6) + 7.52316384526264e-37) {
         if (va < vb) {
@@ -785,11 +809,16 @@ fn setup() {
         let b = td(t + 6u);
         let c = td(t + 8u);
         let e = td(t + 10u);
-        let inside = pool[F[i].rec * STRIDE + 4u] & 0xffffu;
-        if (is_path(i) && !(d_eq(b, D_ZERO) && d_eq(c, D_ZERO)) && inside != 0xffffu) {
-            // `path::fringe_depths`: at an order point outside its outline (the rasterizer's own
-            // point test, the record's mask), the plane at the outline's nearest point; the bound
-            // the plane's own and the most any read rounds.
+        var inside = 0xffffu;
+        if (is_path(i) && !(d_eq(b, D_ZERO) && d_eq(c, D_ZERO))) {
+            // `scanline::mask`, read from the layer's 64-bit edges as the core reads it (the list
+            // pass's 32-bit winding may round an edge onto an order point).
+            inside = mask64(lx_of(i), pxu, pyu);
+        }
+        if (inside != 0xffffu) {
+            // `path::fringe_depths`: at an order point outside its outline (the exact
+            // point-in-outline test), the plane at the outline's nearest point; the bound the
+            // plane's own and the most any read rounds.
             let lx = lx_of(i);
             var rounding = read_error(a, b, c, cx, cy);
             for (var k = 0u; k < 17u; k++) {
