@@ -20,7 +20,10 @@ use crate::depth::Planarity;
 use crate::diagnostics::Pixel;
 use crate::probes::{first_delta, mesh_record, sheet, view};
 use crate::stream::Stream;
-use crate::xf::{Camera, Paint, Record, RecordKind, Shape, ShapeData, Space, View};
+use crate::xf::{
+    Affine, Body, Camera, FEATURE_MEMBERS, Instances, Paint, PaintBlock, Part, Record, RecordKind,
+    Shape, ShapeData, Space, Stops, View,
+};
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 
@@ -38,8 +41,26 @@ const YELLOW: [f64; 4] = [0.9, 0.8, 0.2, 0.4];
 /// Each stroke's own share at each pixel: [`Stream::own_shares`].
 type Shares = BTreeMap<(u32, u32), Vec<((u32, u32), f64)>>;
 
-/// A fixture: its items under a view, its first slot given.
-type Fixture = fn(&View, u32) -> Vec<(Shape, Record)>;
+/// A fixture: what it draws under a view, its first slot given.
+type Fixture = fn(&View, u32) -> Scene;
+
+/// What a fixture draws: its records in order, and what an `instances` record among them names
+/// beyond its own shape: its paint tables and its parts' prototypes.
+#[derive(Default)]
+struct Scene {
+    items: Vec<(Shape, Record)>,
+    paints: Vec<Stops>,
+    parts: Vec<Shape>,
+}
+
+impl From<Vec<(Shape, Record)>> for Scene {
+    fn from(items: Vec<(Shape, Record)>) -> Scene {
+        Scene {
+            items,
+            ..Scene::default()
+        }
+    }
+}
 
 /// A view from `phi` and `theta` (degrees) on geometry snapped to [`GRID`].
 fn snapped_view(phi: f64, theta: f64) -> View {
@@ -97,10 +118,21 @@ fn line(slot: u32, points: Vec<[f64; 3]>, rgba: [f64; 4], width: f64) -> (Shape,
 
 /// A stream of `items`, drawn in their order.
 fn stream(view: &View, items: &[(Shape, Record)]) -> Stream {
-    let order: Vec<u32> = items.iter().map(|(_, r)| r.slot).collect();
+    stream_of(view, &Scene::from(items.to_vec()))
+}
+
+/// A stream of what `scene` draws.
+fn stream_of(view: &View, scene: &Scene) -> Stream {
+    let order: Vec<u32> = scene.items.iter().map(|(_, r)| r.slot).collect();
+    let mut d = first_delta(view.clone(), &scene.items, &order);
+    for shape in &scene.parts {
+        if !d.upload.iter().any(|s| s.key() == shape.key()) {
+            d.upload.push(shape.clone());
+        }
+    }
+    d.upload_paints = scene.paints.clone();
     let mut s = Stream::new();
-    s.apply(&first_delta(view.clone(), items, &order))
-        .expect("the delta applies");
+    s.apply(&d).expect("the delta applies");
     s
 }
 
@@ -331,23 +363,82 @@ fn lines_on_identities(_: &View, first: u32) -> Vec<(Shape, Record)> {
     items
 }
 
-/// Arrows from about the origin in many directions, each a shaft on no plane of its own and a
-/// tip, a flat triangle filled and stroked; shafts and tips crossing.
-fn arrows(_: &View, first: u32) -> Vec<(Shape, Record)> {
-    let colours = [RED, BLUE, GREEN, YELLOW];
-    let mut items = Vec::new();
-    for i in 0..24u32 {
+/// The members' objects of [`arrow_batch`]: member `i` is object `ARROW_OBJECTS + i`.
+const ARROW_OBJECTS: u32 = 1000;
+
+/// `v` snapped to the writer's grid for a placement's linear part, 2^-24.
+fn ratio_snapped(v: f64) -> f64 {
+    let step = 1.0 / 16_777_216.0;
+    (v / step).round() * step + 0.0
+}
+
+/// The placement taking the unit arrow (along x from the origin, its tip in the plane z = 0) to
+/// one `length` long along the unit direction `along`, its tip in the plane `along` and the unit
+/// `side` span, from `from`: snapped as the writer snaps it.
+fn arrow_placement(along: [f64; 3], side: [f64; 3], length: f64, from: [f64; 3]) -> Affine {
+    let normal = [
+        along[1] * side[2] - along[2] * side[1],
+        along[2] * side[0] - along[0] * side[2],
+        along[0] * side[1] - along[1] * side[0],
+    ];
+    std::array::from_fn(|r| {
+        [
+            ratio_snapped(length * along[r]),
+            ratio_snapped(length * side[r]),
+            ratio_snapped(length * normal[r]),
+            snapped(from)[r],
+        ]
+    })
+}
+
+/// A batch of arrows as one `instances` record, the run of groups of a shaft and a tip that
+/// production's arrows are drawn as: member `2g` arrow `g`'s shaft (the prototype, a unit line
+/// stroked, on no plane of its own once placed), member `2g + 1` its tip (a part, a flat triangle
+/// filled and stroked). Arrows 0 and 1 lie on parallel lines 20 degrees off the sight axis of
+/// `view`, 3 long, overlapping on screen, 1 `apart` behind 0 along that axis and drawn after it (a
+/// near-tie, as [`parallel_pair`]); the other 16 point every way about the origin, their shafts
+/// crossing those two and each other.
+fn arrow_batch(view: &View, first: u32, apart: f64) -> Scene {
+    let [across, down, sight] = axes(view);
+    let shaft = Shape::new(ShapeData::Path {
+        points: segment([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+    });
+    let tip = Shape::new(ShapeData::Path {
+        points: through(&[
+            [1.0, -0.06, 0.0],
+            [1.15, 0.0, 0.0],
+            [1.0, 0.06, 0.0],
+            [1.0, -0.06, 0.0],
+        ]),
+    });
+    let shaft_paint = PaintBlock {
+        stroke: Paint::One([1.0; 4]),
+        stroke_width: 6.0,
+        ..PaintBlock::default()
+    };
+    let tip_paint = PaintBlock {
+        fill: Paint::One([1.0; 4]),
+        stroke: Paint::One([1.0; 4]),
+        stroke_width: 2.0,
+        ..PaintBlock::default()
+    };
+    let angle = 20f64.to_radians();
+    let (c, s) = (libm::cos(angle), libm::sin(angle));
+    let along: [f64; 3] = std::array::from_fn(|k| c * sight[k] + s * across[k]);
+    let start =
+        |behind: f64| -> [f64; 3] { std::array::from_fn(|k| -1.5 * along[k] - behind * sight[k]) };
+    let mut placements = vec![
+        arrow_placement(along, down, 3.0, start(0.0)),
+        arrow_placement(along, down, 3.0, start(apart)),
+    ];
+    for g in 0..16u32 {
         // Directions spread over the sphere (a golden-angle spiral).
         let (turn, z) = (
-            f64::from(i) * 2.399_963,
-            2.0 * (f64::from(i) + 0.5) / 24.0 - 1.0,
+            f64::from(g) * 2.399_963,
+            2.0 * (f64::from(g) + 0.5) / 16.0 - 1.0,
         );
         let ring = (1.0 - z * z).sqrt();
         let dir = [ring * libm::cos(turn), ring * libm::sin(turn), z];
-        let length = 1.5 + 0.5 * f64::from(i % 3);
-        let from = [0.1 * dir[1], -0.1 * dir[0], 0.05 * f64::from(i % 5)];
-        let tip: [f64; 3] = std::array::from_fn(|k| from[k] + length * dir[k]);
-        let base: [f64; 3] = std::array::from_fn(|k| tip[k] - 0.3 * dir[k]);
         // Across the shaft: its direction crossed with z, or with x where it nearly runs along z.
         let other = if z.abs() < 0.9 {
             [0.0, 0.0, 1.0]
@@ -360,23 +451,58 @@ fn arrows(_: &View, first: u32) -> Vec<(Shape, Record)> {
             dir[0] * other[1] - dir[1] * other[0],
         ];
         let norm = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
-        let side = |sign: f64| -> [f64; 3] {
-            std::array::from_fn(|k| base[k] + sign * 0.12 * cross[k] / norm)
-        };
-        let colour = colours[i as usize % 4];
-        let slot = first + 2 * i;
-        items.push(line(slot, segment(from, base), colour, 4.0));
-        let (head, mut r) = path(
-            slot + 1,
-            through(&[tip, side(1.0), side(-1.0), tip]),
-            Planarity::Newell,
-        );
-        r.paint.fill = Paint::One(colour);
-        r.paint.stroke = Paint::One(colour);
-        r.paint.stroke_width = 4.0;
-        items.push((head, r));
+        let side = cross.map(|v| v / norm);
+        let from = [0.1 * dir[1], -0.1 * dir[0], 0.05 * f64::from(g % 5)];
+        let length = 1.5 + 0.5 * f64::from(g % 3);
+        let place = arrow_placement(dir, side, length, from);
+        // The shaft and the tip of one arrow share its placement.
+        placements.extend([place, place]);
     }
-    items
+    let colours = [RED, BLUE, GREEN, YELLOW];
+    let rows = Stops::new(
+        (0..placements.len())
+            .map(|i| colours[(i / 2) % 4])
+            .collect(),
+    );
+    let mut r = Record::new(RecordKind::Instances, first, 100 + first);
+    r.geometry.shape_a = Some(shaft.key());
+    r.paint = shaft_paint;
+    r.depth.space = Space::World;
+    r.features |= FEATURE_MEMBERS;
+    r.planes = Some(
+        (0..placements.len())
+            .map(|i| {
+                if i % 2 == 0 {
+                    Planarity::Curve.code()
+                } else {
+                    Planarity::Newell.code()
+                }
+            })
+            .collect(),
+    );
+    r.body = Body::Instances(Instances {
+        objects: (0..placements.len() as u32)
+            .map(|i| ARROW_OBJECTS + i)
+            .collect(),
+        placements,
+        fill: rows.key(),
+        stroke: rows.key(),
+        parts: vec![Part {
+            shape: tip.key(),
+            paint: tip_paint,
+        }],
+        widths: Vec::new(),
+    });
+    Scene {
+        items: vec![(shaft, r)],
+        paints: vec![rows],
+        parts: vec![tip],
+    }
+}
+
+/// A batch of arrows ([`arrow_batch`]) whose two parallel arrows are a grid step apart.
+fn arrows(view: &View, first: u32) -> Scene {
+    arrow_batch(view, first, GRID)
 }
 
 /// Whether, in a traced frame, two lines other than `object`'s are read against each other on a
@@ -417,17 +543,22 @@ fn parallel_pair(view: &View, apart: f64) -> Stream {
     )
 }
 
-/// The pair of [`parallel_pair`] the fewest grid steps apart (to 64) whose frame with its layers'
+/// The stream `apart` makes the fewest grid steps apart (to 64) whose frame with its layers'
 /// shares, the fill missed before the resolve, differs from its frame with its pixels': a near-tie
 /// whose winner turns on the difference. With its steps apart.
-fn near_tie(view: &View) -> (u32, Stream) {
+fn first_tie(apart: impl Fn(f64) -> Stream) -> (u32, Stream) {
     (1..=64u32)
         .find_map(|steps| {
-            let s = parallel_pair(view, f64::from(steps) * GRID);
+            let s = apart(f64::from(steps) * GRID);
             let missed = frame(&s, OwnFill::Missed(Boundary::Resolve));
             (missed != frame(&s, OwnFill::Raster)).then_some((steps, s))
         })
-        .expect("a pair up to 64 grid steps apart whose winner turns on the pixels' shares")
+        .expect("a stream up to 64 grid steps apart whose winner turns on the pixels' shares")
+}
+
+/// The pair of [`parallel_pair`] whose winner turns on the pixels' shares ([`first_tie`]).
+fn near_tie(view: &View) -> (u32, Stream) {
+    first_tie(|apart| parallel_pair(view, apart))
 }
 
 /// On every fixture, under two cameras, the code's fill gives every reader of a stroke's share
@@ -436,23 +567,27 @@ fn near_tie(view: &View) -> (u32, Stream) {
 #[test]
 fn every_reader_of_a_stroke_s_share_reads_what_the_fill_at_the_raster_gave() {
     let fixtures: [(&str, Fixture); 5] = [
-        ("crossing lines", crossing_lines),
+        ("crossing lines", |v: &View, f: u32| -> Scene {
+            crossing_lines(v, f).into()
+        }),
         (
             "lines over translucent sheets",
-            lines_over_translucent_sheets,
+            |v: &View, f: u32| -> Scene { lines_over_translucent_sheets(v, f).into() },
         ),
         (
             "strokes over their background strokes",
-            strokes_with_background_strokes,
+            |v: &View, f: u32| -> Scene { strokes_with_background_strokes(v, f).into() },
         ),
-        ("lines on identities", lines_on_identities),
+        ("lines on identities", |v: &View, f: u32| -> Scene {
+            lines_on_identities(v, f).into()
+        }),
         ("a batch of arrows", arrows),
     ];
     for (phi, theta) in [(70.0, -110.0), (35.0, 20.0)] {
         let view = snapped_view(phi, theta);
         for (name, fixture) in fixtures {
             let case = format!("{name}, phi {phi} theta {theta}");
-            let s = stream(&view, &fixture(&view, 1));
+            let s = stream_of(&view, &fixture(&view, 1));
             let want = drawn(&s, OwnFill::Raster);
             assert!(!want.shares.is_empty(), "{case}: no stroke carries a share");
             if name == "lines on identities" {
@@ -527,6 +662,41 @@ fn a_fill_missed_at_a_boundary_changes_what_the_lone_line_and_the_near_tie_read(
     assert!(
         traced(&pair, OwnFill::Missed(Boundary::Trace)) != traced(&pair, OwnFill::Raster),
         "{steps} grid steps apart: a fill missed before the traced resolve leaves its trace"
+    );
+}
+
+/// A batch of arrows as one `instances` record, its two parallel arrows a near-tie whose winner
+/// turns on the pixels' shares ([`first_tie`]): every reader reads what the fill at the raster
+/// gave it, the own shares reported by member; and a fill missed at each boundary changes what
+/// that boundary's reader reads, the frame, the trace and the members' shares.
+#[test]
+fn a_batch_of_arrows_reads_its_members_shares_as_the_fill_at_the_raster_gave() {
+    let view = snapped_view(70.0, -110.0);
+    let (steps, s) = first_tie(|apart| stream_of(&view, &arrow_batch(&view, 1, apart)));
+    let case = format!("a batch of arrows, its two parallel {steps} grid steps apart");
+    let want = drawn(&s, OwnFill::Raster);
+    let members: std::collections::BTreeSet<u32> = want
+        .shares
+        .values()
+        .flatten()
+        .map(|((object, _), _)| *object)
+        .collect();
+    assert!(
+        members.len() > 2 && members.iter().all(|o| *o >= ARROW_OBJECTS),
+        "{case}: shares reported for {members:?}"
+    );
+    assert_same(&case, &drawn(&s, OwnFill::Lazy), &want);
+    assert!(
+        frame(&s, OwnFill::Missed(Boundary::Resolve)) != want.frame,
+        "{case}: a fill missed before the resolve leaves the frame"
+    );
+    assert!(
+        traced(&s, OwnFill::Missed(Boundary::Trace)) != want.traced,
+        "{case}: a fill missed before the traced resolve leaves its trace"
+    );
+    assert!(
+        shares(&s, OwnFill::Missed(Boundary::Visit)) != want.shares,
+        "{case}: a fill missed before the report visitor's callback leaves the members' shares"
     );
 }
 
