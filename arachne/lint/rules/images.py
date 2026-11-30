@@ -5,7 +5,13 @@ retrieved image never shown outside a frame (:mod:`arachne.lint.framed`).
 Everything is measured where the picture shows it, in home-frame units
 (:mod:`arachne.lint.parts`), so a moving camera's view is the frame and its
 zoom is in every size; pixel sizes are of a picture :data:`THRESHOLD_HEIGHT`
-rows tall on its shorter side.
+rows tall, whatever its shape (the reference checks count a portrait
+frame's rows the same way). A framed image is read off its own members
+(:class:`~arachne.lint.framed.Framed`): its panel is the box of its plate
+while that shows, else of its image while that shows, and the same box
+decides whether it is in the frame, fixed in it under a ThreeDCamera, or
+leaving with the current play; its credit is read where the framed image
+holds it and held to where its image is laid out, shown or not.
 
 - ``clip.frame_edge``, a framed image's panel (its plate, else its image)
   running more than :data:`PANEL_EDGE_TOL` past an edge: a picture cut by
@@ -29,7 +35,7 @@ rows tall on its shorter side.
   else its own). A bare exemption excuses it.
 
 Under a ThreeDCamera only the fixed-in-frame layer is asked: a framed image
-whose panel is fixed in the frame, a retrieved image that is. A picture the
+whose panel's source is fixed in the frame, a retrieved image that is. A picture the
 camera projects is not in screen space, and none of this asks it.
 """
 
@@ -92,14 +98,15 @@ def panel_edges(
     if view.frame_width < view.home_width * (1 - _HOME):
         return []
     home = _at_home(parts)
-    left, bottom, right, top = parts.frame
+    left, bottom, right, top = frame = parts.frame
     found = []
     for panel in measured_units(parts) if among is None else among:
-        if panel.unit.framed is None or not _asked(parts, panel.leaves):
+        framed = panel.unit.framed
+        if framed is None or framed.box is None or not _fixed(parts, framed):
             continue
-        if muted(terms.exempt, panel) or (not home and not panel.on(parts.frame)):
+        if muted(terms.exempt, panel) or (not home and not _meets(framed.box, frame)):
             continue
-        x0, y0, x1, y1 = panel.outer
+        x0, y0, x1, y1 = framed.box
         over = {
             "left": left - x0,
             "right": x1 - right,
@@ -110,16 +117,15 @@ def panel_edges(
         past = over[edge]
         if past <= PANEL_EDGE_TOL:
             continue
-        name = panel.unit.framed.name
         found.append(
             _finding(
                 parts,
                 "clip.frame_edge",
                 panel.object,
-                f"{name} is cut off by the frame's {edge} edge: its panel runs"
-                f" {past:.3f} units ({round(past * _pixels(parts))} px) past it, so"
-                " the viewer sees part of a picture. Move it inside or size it"
-                " down; one parked off the frame on purpose is exempted.",
+                f"{framed.name} is cut off by the frame's {edge} edge: its panel"
+                f" runs {past:.3f} units ({round(past * _pixels(parts))} px) past"
+                " it, so the viewer sees part of a picture. Move it inside or size"
+                " it down; one parked off the frame on purpose is exempted.",
                 {"edge": edge, "past": round(past, 4)},
             )
         )
@@ -133,21 +139,18 @@ def image_findings(
     each with its key, under ``terms``' exemptions; ``going`` holds the stable
     ids of what the current play takes away, which are not asked.
     """
-    units = measured_units(parts)
-    by_id = {unit.id: unit for unit in units}
     found: list[tuple[Key, Finding]] = []
-    for panel in units:
+    for panel in measured_units(parts):
         framed = panel.unit.framed
-        if framed is None or not _asked(parts, panel.leaves):
+        if framed is None or framed.box is None or not _fixed(parts, framed):
             continue
-        if panel.id in going or any(leaf.id in going for leaf in panel.leaves):
+        if panel.id in going or framed.source in going:
             continue
-        if not panel.on(parts.frame):
+        if not _meets(framed.box, parts.frame):
             continue
-        image = next((leaf for leaf in panel.leaves if leaf.id == framed.image), None)
-        for aspect, finding in _credit(parts, panel, image, by_id, going):
+        for aspect, finding in _credit(parts, panel, framed, going):
             found.append((("image.credit", panel.id, aspect), finding))
-        upscaled = _upscaled(parts, panel, image)
+        upscaled = _upscaled(parts, panel, framed)
         if upscaled is not None and not muted(terms.exempt, panel):
             found.append((("image.upscaled", panel.id, "upscaled"), upscaled))
     for part in parts.parts:
@@ -179,15 +182,9 @@ def image_findings(
 
 
 def _credit(
-    parts: Parts,
-    panel: Measured,
-    image: Leaf | None,
-    by_id: dict[str, Measured],
-    going: Collection[str],
+    parts: Parts, panel: Measured, framed: Framed, going: Collection[str]
 ) -> list[tuple[str, Finding]]:
     """``(aspect, finding)`` for a framed image's credit."""
-    framed = panel.unit.framed
-    assert framed is not None
     name = framed.name
 
     def finding(aspect: str, message: str, **detail: Any) -> tuple[str, Finding]:
@@ -207,8 +204,7 @@ def _credit(
                 " its credit alone.",
             )
         ]
-    credit = by_id.get(framed.credit) if framed.credit is not None else None
-    if credit is None:
+    if not framed.credit_inks or framed.credit_box is None:
         return [
             finding(
                 "invisible",
@@ -220,7 +216,7 @@ def _credit(
         ]
     found = []
     left, bottom, right, top = parts.frame
-    cx0, cy0, cx1, cy1 = credit.glyph_box
+    cx0, cy0, cx1, cy1 = framed.credit_box
     if not (
         left - PANEL_EDGE_TOL <= cx0
         and cx1 <= right + PANEL_EDGE_TOL
@@ -240,12 +236,13 @@ def _credit(
                 " does not excuse a credit.",
             )
         )
-    ix0, iy0, ix1, iy1 = image.screen_box if image is not None else panel.outer
+    image = framed.image_box or framed.box
+    assert image is not None
+    ix0, iy0, ix1, iy1 = image
     margin = _margin(framed, image)
     bottom_edge = iy0
-    caption = by_id.get(framed.caption) if framed.caption is not None else None
-    if caption is not None:
-        px0, py0, px1, py1 = caption.glyph_box
+    if framed.caption_box is not None:
+        px0, py0, px1, py1 = framed.caption_box
         if iy0 - margin - NOISE <= py1 <= iy0 + NOISE and px0 < ix1 and px1 > ix0:
             bottom_edge = py0  # the caption sits between them, as built
     gap = bottom_edge - cy1
@@ -271,10 +268,7 @@ def _credit(
                 " alone.",
             )
         )
-    tallest = max(
-        (leaf.screen_box[3] - leaf.screen_box[1] for leaf in credit.glyphs), default=0.0
-    )
-    height_px = tallest * _pixels(parts)
+    height_px = framed.credit_tallest * _pixels(parts)
     if height_px < CREDIT_MIN_PX:
         found.append(
             finding(
@@ -291,13 +285,11 @@ def _credit(
     return found
 
 
-def _upscaled(parts: Parts, panel: Measured, image: Leaf | None) -> Finding | None:
-    framed = panel.unit.framed
-    assert framed is not None
+def _upscaled(parts: Parts, panel: Measured, framed: Framed) -> Finding | None:
     size = framed.pixel_size
-    if image is None or size is None:
+    if framed.image_box is None or not framed.image_shows or size is None:
         return None
-    x0, y0, x1, y1 = image.screen_box
+    x0, y0, x1, y1 = framed.image_box
     rows = _pixels(parts)
     ratio = max((x1 - x0) * rows / size[0], (y1 - y0) * rows / size[1])
     if ratio <= UPSCALE_MAX + 1e-9:
@@ -314,17 +306,20 @@ def _upscaled(parts: Parts, panel: Measured, image: Leaf | None) -> Finding | No
     )
 
 
-def _margin(framed: Framed, image: Leaf | None) -> float:
-    """The framed image's margin where the picture shows it: as built, scaled
-    as its image has been since.
+def _margin(framed: Framed, image: Box) -> float:
+    """The framed image's margin where the picture is laid out: as built,
+    scaled as its image has been since.
     """
-    if image is None:
+    if framed.built_height is None:
         return framed.margin
-    shown = image.screen_box[3] - image.screen_box[1]
-    if framed.built_height is not None:
-        return framed.margin * shown / framed.built_height
-    scene = image.scene_box[3] - image.scene_box[1]
-    return framed.margin * (shown / scene if scene > 0 else 1.0)
+    return framed.margin * (image[3] - image[1]) / framed.built_height
+
+
+def _fixed(parts: Parts, framed: Framed) -> bool:
+    """Whether a framed image is asked: anywhere but under a ThreeDCamera,
+    where only one whose panel's source is fixed in the frame is.
+    """
+    return parts.view.camera != "three_d" or framed.source in parts.fixed
 
 
 def _asked(parts: Parts, leaves: Iterable[Leaf]) -> bool:
@@ -347,9 +342,11 @@ def _at_home(parts: Parts) -> bool:
 
 
 def _pixels(parts: Parts) -> float:
-    """Reference pixels per home-frame unit."""
-    view = parts.view
-    return THRESHOLD_HEIGHT / min(view.home_width, view.home_height)
+    """Reference pixels per home-frame unit: :data:`THRESHOLD_HEIGHT` rows
+    over the frame's height, portrait or landscape, as the reference checks
+    count them, so a size reads the same on both engines.
+    """
+    return THRESHOLD_HEIGHT / parts.view.home_height
 
 
 def _meets(box: Box, frame: Box) -> bool:

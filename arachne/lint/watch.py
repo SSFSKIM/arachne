@@ -399,11 +399,18 @@ class _Watch:
         for f in panel_edges(parts, terms, among=live):
             found.setdefault(("exit", f.objects[0].id), f)
         found.update(image_findings(parts, terms, going=leaving))
+        # What a finding names, among every unit on the frame: the image
+        # checks read what a play carries too (a retrieved image shown bare
+        # is no unit at all).
+        every_id = {u.id: u for u in measured_units(parts)}
         for key, finding in found.items():
             held = self.open.get(key)
             if held is None:
-                # A retrieved image shown bare is no unit a sweep measures.
-                units = tuple(by_id[o.id] for o in finding.objects if o.id in by_id)
+                units = tuple(
+                    by_id.get(o.id) or every_id[o.id]
+                    for o in finding.objects
+                    if o.id in by_id or o.id in every_id
+                )
                 self.open[key] = _Open(at, at, finding, units)
                 continue
             held.last = at
