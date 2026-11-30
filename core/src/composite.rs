@@ -995,7 +995,10 @@ impl<'a> OpaquePass<'a> {
     /// standing for the other, only the later in paint order is kept.
     pub fn add(&mut self, x: u32, y: u32, mut fragment: Fragment<'a>) {
         fragment.source = self.source;
-        count!(OWN_SHARES_MADE, usize::from(fragment.own >= 0.0));
+        #[cfg(feature = "counters")]
+        if fragment.own >= 0.0 {
+            count!(OWN_SHARES_MADE);
+        }
         let i = self.rect.index(x, y);
         if plain(&fragment) {
             if self.last.is_empty() {
@@ -1113,7 +1116,10 @@ impl<'a> TransparentPass<'a> {
     /// transparent pass.
     pub fn add(&mut self, x: u32, y: u32, mut fragment: Fragment<'a>) {
         fragment.source = self.source;
-        count!(OWN_SHARES_MADE, usize::from(fragment.own >= 0.0));
+        #[cfg(feature = "counters")]
+        if fragment.own >= 0.0 {
+            count!(OWN_SHARES_MADE);
+        }
         let i = self.rect.index(x, y) as u32;
         self.fragments.push((i, fragment));
     }
@@ -1205,7 +1211,13 @@ impl<'a> TransparentPass<'a> {
             scratch.fragments.extend_from_slice(self.opaque.at(i));
             scratch.fragments.extend_from_slice(transparent.at(i));
             if fills(Boundary::Resolve) {
-                fill_paired_shares(self.producers, &mut scratch.fragments, x, y);
+                fill_paired_shares(
+                    self.producers,
+                    &mut scratch.fragments,
+                    &mut scratch.lines,
+                    x,
+                    y,
+                );
             }
             let bg: [u8; 4] = background[i * 4..i * 4 + 4].try_into().unwrap();
             let (class, mut pixel) = if scratch.fragments.is_empty() {
@@ -1264,7 +1276,13 @@ impl<'a> TransparentPass<'a> {
             scratch.fragments.extend_from_slice(self.opaque.at(i));
             scratch.fragments.extend_from_slice(transparent.at(i));
             if fills(Boundary::Trace) {
-                fill_paired_shares(self.producers, &mut scratch.fragments, x, y);
+                fill_paired_shares(
+                    self.producers,
+                    &mut scratch.fragments,
+                    &mut scratch.lines,
+                    x,
+                    y,
+                );
             }
             let bg: [u8; 4] = background[i * 4..i * 4 + 4].try_into().unwrap();
             if reads {
@@ -1382,6 +1400,8 @@ impl<'a> TransparentPass<'a> {
 #[derive(Default)]
 pub(crate) struct Scratch<'f> {
     pub(crate) fragments: Vec<Fragment<'f>>,
+    /// The fragments' indices of strokes carrying an own share ([`fill_paired_shares`]).
+    lines: Vec<usize>,
     /// Each fragment's depths, its strokes on its own fills ([`strokes_on_own_fills`]).
     rows: Vec<Depths>,
     order: Vec<usize>,
@@ -1740,13 +1760,24 @@ fn fill_every_share(producers: &[&dyn Producer], frags: &mut [Fragment], x: u32,
 /// Makes the own share the pixel's, at pixel `(x, y)`, of each stroke among `frags` that another
 /// there meets on no plane in common ([`crate::order::lines`]): the pairs whose tie reads both
 /// shares. A stroke alone on the pixel, or on one plane with every other, keeps its layer's, which
-/// nothing there reads but by its sign.
-// `a` indexes the stroke read against every other, then the one filled.
-#[allow(clippy::needless_range_loop)]
-fn fill_paired_shares(producers: &[&dyn Producer], frags: &mut [Fragment], x: u32, y: u32) {
-    for a in 0..frags.len() {
-        let paired = frags[a].own >= 0.0
-            && (0..frags.len()).any(|b| b != a && crate::order::lines(&frags[a], &frags[b]));
+/// nothing there reads but by its sign. `lines` is scratch: the strokes' indices, gathered once,
+/// so the pairs are sought among the strokes alone.
+fn fill_paired_shares(
+    producers: &[&dyn Producer],
+    frags: &mut [Fragment],
+    lines: &mut Vec<usize>,
+    x: u32,
+    y: u32,
+) {
+    lines.clear();
+    lines.extend((0..frags.len()).filter(|&i| frags[i].own >= 0.0));
+    if lines.len() < 2 {
+        return;
+    }
+    for &a in lines.iter() {
+        let paired = lines
+            .iter()
+            .any(|&b| b != a && crate::order::lines(&frags[a], &frags[b]));
         if paired {
             fill_share(producers, &mut frags[a], x, y);
         }
