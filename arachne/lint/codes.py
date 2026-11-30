@@ -210,6 +210,17 @@ _TABLE = (
         "Scale the text up, or give it a larger font size.",
         ("height_px",),
     ),
+    Code(
+        "render.numeric_policy",
+        "warning",
+        "NumericPolicy",
+        "NumPy was imported before Arachne, so the numeric policy (NumPy's CPU"
+        " features, one OpenBLAS kernel, one BLAS thread) could not be set; the"
+        " finding names the arithmetic in force, whose last bits can differ"
+        " from one CPU family to another",
+        "Import arachne before NumPy and anything that imports it, or set the"
+        " policy's variables in the environment the process starts with.",
+    ),
 )
 
 #: The image checks' codes: a framed image (a group whose ``framed_image``

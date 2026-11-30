@@ -26,6 +26,13 @@ CODES: dict[str, tuple[str, str]] = {
         " anything the core refuses); the finding names the cause and its"
         " source line",
     ),
+    "render.numeric_policy": (
+        "warning",
+        "NumPy was imported before Arachne, so the numeric policy (NumPy's CPU"
+        " features, one OpenBLAS kernel, one BLAS thread) could not be set; the"
+        " finding names the arithmetic in force, whose last bits can differ"
+        " from one CPU family to another",
+    ),
 }
 
 
