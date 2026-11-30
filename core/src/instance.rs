@@ -8,7 +8,8 @@
 //! - A `points` record draws its points as CE's blocks (`points.rs`), in the same instance path:
 //!   point `i` takes colour row `i`.
 //!
-//! Members are drawn one by one: correct, not yet fast.
+//! - With parts (XF 1.7), member `i` draws prototype `i % period`: a run of leaves repeating a
+//!   group of leaves (an arrow's shaft and tip) keeps CE's order, member by member.
 
 use std::borrow::Cow;
 
@@ -41,11 +42,12 @@ pub fn points<'a>(
     }
 }
 
-/// The colour a paint resolves to, when it is one colour (other paints are refused before
-/// drawing).
-pub fn one(paint: &Paint) -> Option<[f64; 4]> {
-    match paint {
-        Paint::One(c) => Some(*c),
+/// The colour a mesh's fill resolves to, its table found by `table`, when it is one colour: given
+/// inline or as a table of one stop. None for no fill or a table of none; a gradient is refused
+/// before drawing.
+pub fn one<'t>(paint: &Paint, table: impl Fn(&Key) -> &'t Stops) -> Option<[f64; 4]> {
+    match rows(paint, table)?.as_slice() {
+        [c] => Some(*c),
         _ => None,
     }
 }
@@ -75,6 +77,8 @@ pub fn path_record<'a>(
         pivot: None,
         stroke_width: paint.stroke_width,
         background_stroke_width: paint.background_stroke_width,
+        joint: record.paint.joint,
+        cap: record.paint.cap,
         order,
         sub: 0,
         which: 0,
@@ -107,43 +111,101 @@ pub fn produced_path<'a, 't>(
         pivot: produced_pivot(record, own, placed),
         stroke_width: p.stroke_width,
         background_stroke_width: p.background_stroke_width,
+        joint: record.paint.joint,
+        cap: record.paint.cap,
         order,
         sub: 0,
         which: 0,
     }
 }
 
-/// An `instances` record's members whose prototype is a path.
-pub fn path_members<'a>(
+/// An `instances` record's members whose prototypes are paths: member `i` is prototype
+/// `i % prototypes.len()` (`prototypes[0]` the record's shape, then each part's, `parts` order),
+/// painted by that prototype's paint block (the record's, then each part's), its fill and stroke
+/// row `i` of the record's tables where its prototype fills or strokes, its stroke at width `i` of
+/// the record's widths where it carries them.
+#[allow(clippy::too_many_arguments)]
+pub fn path_members<'a, 't>(
     record: &'a Record,
-    points: &'a [[f64; 3]],
+    prototypes: &[&'a [[f64; 3]]],
     body: &'a Instances,
     fill: &'a Stops,
     stroke: &'a Stops,
+    table: impl Fn(&Key) -> &'t Stops + Copy,
     order: u32,
     out: &mut Vec<PathDraw<'a>>,
 ) {
-    let p = &record.paint;
+    let period = body.period();
+    debug_assert_eq!(prototypes.len(), period, "one prototype's points per part");
+    // Each prototype's paint block, its paints read through `table` as a path record's are: a
+    // table of one stop is that stop, one of none paints nothing (drawing refused a prototype's
+    // gradient).
+    type Rows = Option<Vec<[f64; 4]>>;
+    let blocks: Vec<(&PaintBlock, [Rows; 3])> = (0..period)
+        .map(|j| {
+            let p = if j == 0 {
+                &record.paint
+            } else {
+                &body.parts[j - 1].paint
+            };
+            let read = |paint: &Paint| rows(paint, table);
+            (
+                p,
+                [read(&p.fill), read(&p.stroke), read(&p.background_stroke)],
+            )
+        })
+        .collect();
+    // A member's own row where its prototype paints, none where its prototype's paint has none.
+    let own = |paint: &Rows, table: &Stops, i: usize| {
+        paint.as_ref().map(|r| {
+            if r.is_empty() {
+                Vec::new()
+            } else {
+                vec![table.rows()[i]]
+            }
+        })
+    };
+    out.reserve(body.placements.len());
     for (i, placement) in body.placements.iter().enumerate() {
+        let j = i % period;
+        let (p, [fills, strokes, background]) = &blocks[j];
         out.push(PathDraw {
             record,
-            points: Cow::Borrowed(points),
+            points: Cow::Borrowed(prototypes[j]),
             place: compose(placement, &record.geometry.place_a),
             places: [*placement, record.geometry.place_a],
-            fill: one(&p.fill).map(|_| vec![fill.rows()[i]]),
-            stroke: one(&p.stroke).map(|_| vec![stroke.rows()[i]]),
-            background_stroke: one(&p.background_stroke).map(|c| vec![c]),
+            fill: own(fills, fill, i),
+            stroke: own(strokes, stroke, i),
+            background_stroke: background.clone(),
             ends: None,
             surface: false,
             pre_projected: false,
             pivot: None,
-            stroke_width: p.stroke_width,
+            stroke_width: body.widths.get(i).copied().unwrap_or(p.stroke_width),
             background_stroke_width: p.background_stroke_width,
+            joint: p.joint,
+            cap: p.cap,
             order,
             sub: 3 * i as u32,
             which: i,
         });
     }
+}
+
+/// The points of each prototype an `instances` record of path prototypes draws: its shape's,
+/// then each part's (`None` where one is not a path shape `shape` finds).
+pub fn prototypes<'a>(
+    record: &Record,
+    body: &Instances,
+    shape: impl Fn(&Key) -> Option<&'a ShapeData>,
+) -> Option<Vec<&'a [[f64; 3]]>> {
+    std::iter::once(record.geometry.shape_a.as_ref()?)
+        .chain(body.parts.iter().map(|p| &p.shape))
+        .map(|key| match shape(key)? {
+            ShapeData::Path { points } => Some(points.as_slice()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Face `part` of a `face_group` record, as CE draws each face of a surface: the record's points
@@ -175,6 +237,8 @@ pub fn face<'a, 't>(
         pivot: None,
         stroke_width: faces.width(p.stroke_width, i),
         background_stroke_width: p.background_stroke_width,
+        joint: record.paint.joint,
+        cap: record.paint.cap,
         order,
         sub: 0,
         which: i,
@@ -183,17 +247,19 @@ pub fn face<'a, 't>(
 
 /// An `instances` record's members whose prototype is a mesh.
 #[allow(clippy::too_many_arguments)]
-pub fn mesh_members<'a>(
+pub fn mesh_members<'a, 't>(
     record: &'a Record,
     positions: &'a [[f64; 3]],
     triangles: &'a [[u32; 3]],
     normals: Option<&'a [[f64; 3]]>,
     body: &'a Instances,
     fill: &'a Stops,
+    table: impl Fn(&Key) -> &'t Stops,
     order: u32,
     out: &mut Vec<MeshDraw<'a>>,
 ) {
-    if one(&record.paint.fill).is_none() {
+    // Filled where the prototype fills, its paint read as a mesh record's is ([`one`]).
+    if one(&record.paint.fill, table).is_none() {
         return;
     }
     let per = triangles.len() as u32;

@@ -256,6 +256,11 @@ pub fn encode_record(r: &Record) -> Vec<u8> {
             r.pre_projected.is_some(),
             "pre_projected feature bit and tail field disagree"
         );
+        assert_eq!(
+            r.features & FEATURE_MEMBERS != 0,
+            matches!(&r.body, Body::Instances(i) if i.carries_member_styles()),
+            "members feature bit and an instances record's member styles disagree"
+        );
 
         let g = &r.geometry;
         w.u8(g.shape_a.is_some() as u8
@@ -275,28 +280,7 @@ pub fn encode_record(r: &Record) -> Vec<u8> {
             w.f64(hi);
         }
 
-        let p = &r.paint;
-        write_paint(w, &p.fill);
-        write_paint(w, &p.stroke);
-        write_paint(w, &p.background_stroke);
-        w.f64(p.stroke_width);
-        w.f64(p.background_stroke_width);
-        w.bool(p.gradient.is_some());
-        if let Some([a, b]) = &p.gradient {
-            w.f64s(a);
-            w.f64s(b);
-        }
-        w.u8(p.joint as u8);
-        w.u8(p.cap as u8);
-        w.bool(p.paint_b.is_some());
-        if let Some(b) = &p.paint_b {
-            write_paint(w, &b.fill);
-            write_paint(w, &b.stroke);
-            write_paint(w, &b.background_stroke);
-            w.f64(b.stroke_width);
-            w.f64(b.background_stroke_width);
-        }
-        w.f64(p.mix);
+        write_paint_block(w, &r.paint);
 
         w.bool(r.dash.is_some());
         if let Some(d) = &r.dash {
@@ -410,6 +394,8 @@ pub fn encode_record(r: &Record) -> Vec<u8> {
             Body::FaceGroup(f) if f.carries_face_lists() || r.joins.is_some() => Some(f),
             _ => None,
         };
+        // An instances record's parts and widths (XF 1.7) are not in its bytes but in the delta's
+        // members section, after XF 1.6's, where an XF 1.6 reader skips them.
         if r.planes.is_some() || r.normals.is_some() || faces.is_some() || r.joins.is_some() {
             let planes = r.planes.as_deref().unwrap_or_default();
             w.count(planes.len());
@@ -454,7 +440,11 @@ pub fn encoded_version(d: &Delta) -> (u16, u16) {
         .set
         .iter()
         .any(|r| matches!(&r.body, Body::FaceGroup(f) if f.carries_face_lists()));
-    let minor = if carries_source(d) {
+    let minor = if !member_rows(d).is_empty() {
+        7
+    } else if carries_corner_normals(d) {
+        6
+    } else if carries_source(d) {
         5
     } else if d.set.iter().any(|r| r.joins.is_some()) {
         4
@@ -502,17 +492,105 @@ pub fn encode_delta(d: &Delta) -> Vec<u8> {
         w.count(d.release.len());
         d.release.iter().for_each(|k| w.key(k));
         w.count(d.set.len());
-        d.set.iter().for_each(|r| w.item(&encode_record(r)));
+        let last: HashMap<u32, usize> =
+            d.set.iter().enumerate().map(|(i, r)| (r.slot, i)).collect();
+        for (k, r) in d.set.iter().enumerate() {
+            match &r.body {
+                // A slot set twice is its last record's: an earlier one's parts and widths are
+                // not written ([`member_rows`]), nor the bit that says it carries them.
+                Body::Instances(i) if last[&r.slot] != k && i.carries_member_styles() => {
+                    let mut plain = r.clone();
+                    plain.features &= !FEATURE_MEMBERS;
+                    if let Body::Instances(i) = &mut plain.body {
+                        i.parts.clear();
+                        i.widths.clear();
+                    }
+                    w.item(&encode_record(&plain));
+                }
+                _ => w.item(&encode_record(r)),
+            }
+        }
         w.count(d.remove.len());
         d.remove.iter().for_each(|s| w.u32(*s));
         w.bool(d.order.is_some());
         if let Some(order) = &d.order {
             write_order(w, order);
         }
-        if carries_source(d) {
+        // XF 1.6's section follows XF 1.5's, and XF 1.7's members section XF 1.6's: each earlier
+        // section is written, empty, where only a later one is carried.
+        let corner_normals = carries_corner_normals(d);
+        let members = member_rows(d);
+        if carries_source(d) || corner_normals || !members.is_empty() {
             write_source(w, d);
         }
+        if corner_normals || !members.is_empty() {
+            write_corner_normals(w, d);
+        }
+        if !members.is_empty() {
+            w.count(members.len());
+            for (slot, i) in members {
+                w.u32(slot);
+                w.count(i.parts.len());
+                for part in &i.parts {
+                    w.key(&part.shape);
+                    write_paint_block(w, &part.paint);
+                }
+                w.count(i.widths.len());
+                w.f64s(&i.widths);
+            }
+        }
     })
+}
+
+/// Whether a record the delta sets carries XF 1.6's corner normals.
+fn carries_corner_normals(d: &Delta) -> bool {
+    // Most deltas carry none: they are answered without building the rows.
+    d.set
+        .iter()
+        .any(|r| r.corner_normals.as_ref().is_some_and(|n| !n.is_empty()))
+        && !corner_normal_rows(d).is_empty()
+}
+
+/// The rows XF 1.6's section holds, in the order the delta sets them: each slot's last record, where
+/// it carries corner normals (an empty list is none). What the writer's version and its section
+/// both read, so normals on a record the delta sets again carry nothing.
+fn corner_normal_rows(d: &Delta) -> Vec<(u32, &[[f64; 3]])> {
+    let last: HashMap<u32, usize> = d.set.iter().enumerate().map(|(i, r)| (r.slot, i)).collect();
+    d.set
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| last[&r.slot] == *i)
+        .filter_map(|(_, r)| Some((r.slot, r.corner_normals.as_deref()?)))
+        .filter(|(_, normals)| !normals.is_empty())
+        .collect()
+}
+
+/// XF 1.6's section, after XF 1.5's: a row for each record the delta sets carrying corner normals,
+/// in the order it sets them (of a slot set more than once, its last record's alone), each its
+/// slot and its normals.
+fn write_corner_normals(w: &mut W, d: &Delta) {
+    let rows = corner_normal_rows(d);
+    w.count(rows.len());
+    for (slot, normals) in rows {
+        w.u32(slot);
+        w.count(normals.len());
+        normals.iter().for_each(|n| w.f64s(n));
+    }
+}
+
+/// XF 1.7's rows: each instances record the delta sets carrying parts or widths (the last record
+/// of its slot), by slot, in the order it sets them.
+fn member_rows(d: &Delta) -> Vec<(u32, &Instances)> {
+    let last: HashMap<u32, usize> = d.set.iter().enumerate().map(|(i, r)| (r.slot, i)).collect();
+    d.set
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| last[&r.slot] == *i)
+        .filter_map(|(_, r)| match &r.body {
+            Body::Instances(i) if i.carries_member_styles() => Some((r.slot, i)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Whether the delta holds a row ([`source_rows`]).
@@ -851,6 +929,70 @@ fn decode_stops(r: &mut R) -> Result<Stops> {
     Ok(Stops::read(stated, rows))
 }
 
+/// A paint block: a record's, or an instances record's part's (XF 1.7).
+fn write_paint_block(w: &mut W, p: &PaintBlock) {
+    write_paint(w, &p.fill);
+    write_paint(w, &p.stroke);
+    write_paint(w, &p.background_stroke);
+    w.f64(p.stroke_width);
+    w.f64(p.background_stroke_width);
+    w.bool(p.gradient.is_some());
+    if let Some([a, b]) = &p.gradient {
+        w.f64s(a);
+        w.f64s(b);
+    }
+    w.u8(p.joint as u8);
+    w.u8(p.cap as u8);
+    w.bool(p.paint_b.is_some());
+    if let Some(b) = &p.paint_b {
+        write_paint(w, &b.fill);
+        write_paint(w, &b.stroke);
+        write_paint(w, &b.background_stroke);
+        w.f64(b.stroke_width);
+        w.f64(b.background_stroke_width);
+    }
+    w.f64(p.mix);
+}
+
+fn read_paint_block(r: &mut R) -> Result<PaintBlock> {
+    let mut p = PaintBlock {
+        fill: read_paint(r)?,
+        stroke: read_paint(r)?,
+        background_stroke: read_paint(r)?,
+        stroke_width: r.f64()?,
+        background_stroke_width: r.f64()?,
+        ..PaintBlock::default()
+    };
+    if r.bool()? {
+        p.gradient = Some([r.f64s()?, r.f64s()?]);
+    }
+    p.joint = match r.u8()? {
+        0 => Joint::Auto,
+        1 => Joint::Round,
+        2 => Joint::Bevel,
+        3 => Joint::Miter,
+        v => return Err(r.invalid("joint", v)),
+    };
+    p.cap = match r.u8()? {
+        0 => Cap::Auto,
+        1 => Cap::Round,
+        2 => Cap::Butt,
+        3 => Cap::Square,
+        v => return Err(r.invalid("cap", v)),
+    };
+    if r.bool()? {
+        p.paint_b = Some(PaintB {
+            fill: read_paint(r)?,
+            stroke: read_paint(r)?,
+            background_stroke: read_paint(r)?,
+            stroke_width: r.f64()?,
+            background_stroke_width: r.f64()?,
+        });
+    }
+    p.mix = r.f64()?;
+    Ok(p)
+}
+
 fn decode_record(r: &mut R) -> Result<Record> {
     let kind = RecordKind::from_code(r.u8()?);
     let mut rec = Record::new(kind, 0, 0);
@@ -880,39 +1022,7 @@ fn decode_record(r: &mut R) -> Result<Record> {
         g.reveal = Some((r.f64()?, r.f64()?));
     }
 
-    let p = &mut rec.paint;
-    p.fill = read_paint(r)?;
-    p.stroke = read_paint(r)?;
-    p.background_stroke = read_paint(r)?;
-    p.stroke_width = r.f64()?;
-    p.background_stroke_width = r.f64()?;
-    if r.bool()? {
-        p.gradient = Some([r.f64s()?, r.f64s()?]);
-    }
-    p.joint = match r.u8()? {
-        0 => Joint::Auto,
-        1 => Joint::Round,
-        2 => Joint::Bevel,
-        3 => Joint::Miter,
-        v => return Err(r.invalid("joint", v)),
-    };
-    p.cap = match r.u8()? {
-        0 => Cap::Auto,
-        1 => Cap::Round,
-        2 => Cap::Butt,
-        3 => Cap::Square,
-        v => return Err(r.invalid("cap", v)),
-    };
-    if r.bool()? {
-        p.paint_b = Some(PaintB {
-            fill: read_paint(r)?,
-            stroke: read_paint(r)?,
-            background_stroke: read_paint(r)?,
-            stroke_width: r.f64()?,
-            background_stroke_width: r.f64()?,
-        });
-    }
-    p.mix = r.f64()?;
+    rec.paint = read_paint_block(r)?;
 
     if r.bool()? {
         let [period, duty, phase] = r.f64s()?;
@@ -999,6 +1109,8 @@ fn decode_record(r: &mut R) -> Result<Record> {
                 fill,
                 stroke,
                 objects,
+                parts: Vec::new(),
+                widths: Vec::new(),
             })
         }
         RecordKind::Volume | RecordKind::Field | RecordKind::Emission => {
@@ -1061,6 +1173,18 @@ fn decode_record(r: &mut R) -> Result<Record> {
 /// Reads one delta. A major version other than this build's is refused; a newer minor is read,
 /// with what it appended skipped.
 pub fn decode_delta(bytes: &[u8]) -> Result<Delta> {
+    decode_delta_as(bytes, XF_VERSION.1)
+}
+
+/// Reads one delta as a reader of XF 1.`minor` (at most this build's) reads it: what a later
+/// minor appended to the delta is skipped, and nothing it added is checked. Every record reads as
+/// this build reads it (no minor since XF 1.5 appends to a record's bytes), so at 5 this is XF
+/// 1.5's reader: what the compatibility of later minors is tested against.
+pub fn decode_delta_as(bytes: &[u8], minor: u16) -> Result<Delta> {
+    assert!(
+        minor <= XF_VERSION.1,
+        "a reader of a minor this build knows"
+    );
     let mut r = R::new(bytes, "a delta");
     let version = (r.u16()?, r.u16()?);
     if version.0 != XF_VERSION.0 {
@@ -1115,11 +1239,109 @@ pub fn decode_delta(bytes: &[u8]) -> Result<Delta> {
         d.order = Some(read_order(&mut r)?);
     }
     // XF 1.5: the records' sources, when the delta carries them.
-    if r.at < r.b.len() {
+    if minor >= 5 && r.at < r.b.len() {
         read_source(&mut r, &mut d)?;
+    }
+    // XF 1.6: the records' corner normals, when the delta carries them.
+    if minor >= 6 && r.at < r.b.len() {
+        read_corner_normals(&mut r, &mut d)?;
+    }
+    // XF 1.7: the instances records' parts and widths, when the delta carries them.
+    if minor >= 7 {
+        if r.at < r.b.len() {
+            read_members(&mut r, &mut d)?;
+        }
+        // The bit is an instances record's, carrying parts or widths; a kind this reader does
+        // not know is kept as it came.
+        if let Some(rec) = d.set.iter().find(|rec| {
+            !matches!(rec.kind, RecordKind::Unknown(_))
+                && (rec.features & FEATURE_MEMBERS != 0)
+                    != matches!(&rec.body, Body::Instances(i) if i.carries_member_styles())
+        }) {
+            return Err(XfError::Invalid(format!(
+                "slot {}: members feature bit and an instances record's member styles disagree",
+                rec.slot
+            )));
+        }
     }
     // Whatever follows belongs to a newer minor version: skipped.
     Ok(d)
+}
+
+/// XF 1.6's section: each row's corner normals set on the last record of its slot the delta sets;
+/// the whole section read and checked before the delta is returned. A row names a slot once, a
+/// slot the delta sets, and at least one normal.
+fn read_corner_normals(r: &mut R, d: &mut Delta) -> Result<()> {
+    let refuse = |code: &str, why: String| {
+        XfError::Invalid(format!("a delta's corner normals: {code}: {why}"))
+    };
+    let set: HashMap<u32, usize> = d
+        .set
+        .iter()
+        .enumerate()
+        .map(|(i, rec)| (rec.slot, i))
+        .collect();
+    let mut rowed = HashSet::new();
+    let rows = r.count(8)?;
+    for _ in 0..rows {
+        let slot = r.u32()?;
+        let n = r.count(24)?;
+        let normals = (0..n).map(|_| r.f64s()).collect::<Result<Vec<_>>>()?;
+        if !rowed.insert(slot) {
+            let why = format!("slot {slot} is named by an earlier row");
+            return Err(refuse("slot_named_twice", why));
+        }
+        let Some(&i) = set.get(&slot) else {
+            let why = format!("slot {slot} is not set by the delta");
+            return Err(refuse("slot_not_set", why));
+        };
+        if normals.is_empty() {
+            let why = format!("the row of slot {slot} carries nothing");
+            return Err(refuse("row_empty", why));
+        }
+        d.set[i].corner_normals = Some(normals);
+    }
+    Ok(())
+}
+
+/// XF 1.7's section: each row's parts and widths, set on the last record of its slot the delta
+/// sets, which is an instances record.
+fn read_members(r: &mut R, d: &mut Delta) -> Result<()> {
+    let last: HashMap<u32, usize> = d
+        .set
+        .iter()
+        .enumerate()
+        .map(|(i, rec)| (rec.slot, i))
+        .collect();
+    let mut rowed = HashSet::new();
+    let rows = r.count(12)?;
+    for _ in 0..rows {
+        let slot = r.u32()?;
+        let n = r.count(16)?;
+        let parts = (0..n)
+            .map(|_| {
+                Ok(Part {
+                    shape: r.key()?,
+                    paint: read_paint_block(r)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let n = r.count(8)?;
+        let widths = (0..n).map(|_| r.f64()).collect::<Result<Vec<_>>>()?;
+        let refuse = |why: String| XfError::Invalid(format!("a delta's members: {why}"));
+        if !rowed.insert(slot) {
+            return Err(refuse(format!("slot {slot} is named by an earlier row")));
+        }
+        let Some(Body::Instances(i)) = last.get(&slot).map(|&k| &mut d.set[k].body) else {
+            return Err(refuse(format!("slot {slot} sets no instances record")));
+        };
+        if parts.is_empty() && widths.is_empty() {
+            return Err(refuse(format!("the row of slot {slot} carries nothing")));
+        }
+        i.parts = parts;
+        i.widths = widths;
+    }
+    Ok(())
 }
 
 /// XF 1.5's section: each row's source and facing group set on the last record of its slot the

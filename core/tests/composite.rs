@@ -617,10 +617,35 @@ fn the_transparent_pass_takes_fragments_from_any_producer_in_depth_order() {
     }
 }
 
+/// A translucent rectangle at one depth, through the transparent pass.
+struct Paint {
+    rect: [u32; 4],
+    depth: f64,
+    colour: [u8; 4],
+}
+
+impl Producer for Paint {
+    fn transparent(&self, pass: &mut TransparentPass<'_>) {
+        let [x0, y0, x1, y1] = self.rect;
+        for (x, y) in rect_pixels(pass.rect(), x0, y0, x1, y1) {
+            let f = Fragment::new(
+                Plane::constant(self.depth),
+                self.colour,
+                Coverage::Mask(FULL),
+                1,
+                0,
+            );
+            pass.add(x, y, f);
+        }
+    }
+}
+
 #[test]
 fn emitted_light_is_kept_linear_and_tone_mapped_once() {
     let (w, h) = (24, 8);
-    let e = [0.8, 0.35, 0.1];
+    // Blue's 0.07 on grey is 142 tone-mapped once and 141 tone-mapped twice by halves, rounded to
+    // bytes between: the frame tells one map from two.
+    let e = [0.8, 0.35, 0.07];
     let half = e.map(|v| v / 2.0);
     let one = Emitter {
         rect: [0, 0, 12, h],
@@ -639,39 +664,54 @@ fn emitted_light_is_kept_linear_and_tone_mapped_once() {
             depth: 0.5,
         },
     );
-    let single = render(w, h, &[&one], 1);
-    let split = render(w, h, &[&a, &b], 1);
-    let plain = render(w, h, &[], 1);
-    // In linear light: each channel moves toward white by 1 - exp(-E), from the pixel's own value.
-    let lit = |c: u8, e: f64| {
-        let l = srgb_decode(c as f64 / 255.0);
-        let out = l + (1.0 - l) * (1.0 - libm::exp(-e));
-        (srgb_encode(out) * 255.0 + 0.5) as u8
+    // Translucent paint over part of the emitting rectangle and past it, behind the emitters.
+    let veil_colour = premultiply([0.1, 0.2, 0.9, 0.5]);
+    let veil = Paint {
+        rect: [6, 0, 18, h],
+        depth: 1.0,
+        colour: veil_colour,
     };
-    let want = [lit(128, e[0]), lit(128, e[1]), lit(128, e[2]), 255];
-    assert_eq!(add_emission(GREY, e), want);
-    for y in 0..h {
-        for x in 0..w {
-            if x < 12 {
-                assert_eq!(at(&single, w, x, y), want, "pixel {x},{y}");
-            } else {
-                // Where nothing emits, the frame is the frame drawn without emitters.
-                assert_eq!(at(&single, w, x, y), at(&plain, w, x, y));
+    let single = render(w, h, &[&one, &veil], 1);
+    let split = render(w, h, &[&a, &veil, &b], 1);
+    // In linear light: each channel moves toward white by 1 - exp(-E), from the pixel's own value.
+    let lit = |px: [u8; 4], e: [f64; 3]| -> [u8; 4] {
+        let channel = |c: u8, e: f64| {
+            let l = srgb_decode(c as f64 / 255.0);
+            let out = l + (1.0 - l) * (1.0 - libm::exp(-e));
+            (srgb_encode(out) * 255.0 + 0.5) as u8
+        };
+        [
+            channel(px[0], e[0]),
+            channel(px[1], e[1]),
+            channel(px[2], e[2]),
+            px[3],
+        ]
+    };
+    let veiled = blend(veil_colour, 255, GREY);
+    // Emission over grey alone, and over the paint: the paint resolved first, then the one map.
+    let bare = lit(GREY, e);
+    let painted = lit(veiled, e);
+    assert_eq!(bare[2], 142);
+    assert_eq!(add_emission(GREY, e), bare);
+    assert_eq!(add_emission(veiled, e), painted);
+    // The fixture tells the contract from its failures, at the pixels it renders: two maps by
+    // halves over grey, and over the paint the map applied before the paint is laid over.
+    assert_eq!(lit(lit(GREY, half), half)[2], 141);
+    assert_ne!(lit(lit(GREY, half), half), bare);
+    assert_ne!(blend(veil_colour, 255, bare), painted);
+    for frame in [&single, &split] {
+        for y in 0..h {
+            for x in 0..w {
+                let want = match x {
+                    0..6 => bare,
+                    6..12 => painted,
+                    12..18 => veiled,
+                    _ => GREY,
+                };
+                assert_eq!(at(frame, w, x, y), want, "pixel {x},{y}");
             }
         }
     }
-    // Emission accumulates before the one tone map: two halves are one whole, byte for byte,
-    // although tone-mapping each half onto the frame in turn would round differently.
-    assert_eq!(split.rgba, single.rgba);
-    let mut differs = false;
-    for c in (0..=255u8).step_by(5) {
-        let px = [c, c, c, 255];
-        for v in [0.05, 0.3, 0.7, 1.9] {
-            let twice = add_emission(add_emission(px, [v / 2.0; 3]), [v / 2.0; 3]);
-            differs |= twice != add_emission(px, [v; 3]);
-        }
-    }
-    assert!(differs, "the check above must be able to fail");
 }
 
 #[test]

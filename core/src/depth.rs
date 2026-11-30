@@ -564,6 +564,223 @@ struct Identity {
     /// them: what bounds how far another plane holding the members may stand from its plane
     /// elsewhere ([`Registry::surely_apart`]).
     corners: [(usize, usize); 3],
+    /// What its corners bound ([`Registry::corners`]), found again whenever its plane or its
+    /// corners change; `None` for an identity the partition did not make.
+    bounds: Option<Corners>,
+}
+
+/// The partition's identities by bucket ([`Registry::bucket`]), and within a bucket by plane:
+/// what [`Registry::candidates`] reads in place of every identity in reach ([`Registry::near`]).
+///
+/// In a bucket, the identities whose corners decide [`Registry::surely_apart`] (their tilt at
+/// most a sixteenth) are grouped by their plane's unrounded normal, to a cell of
+/// [`NORMAL_CELL`] (instances of one mesh give a triangle normals that differ in their last bits),
+/// and ordered by its unrounded offset; the others are read whatever offer is tried. An offer is refused by an
+/// identity it neither lies on (the identity's plane does not hold its first point within its
+/// tolerance) nor may share a plane with (its first point stands off that plane farther than the
+/// corners' reach there): so of a group, only the identities whose offset lies within that room of
+/// the first point's offset along the group's normal are read, a range of the order. The room is
+/// a bound on the corners' reach, taken at its largest over the group ([`Group::room`]): the
+/// identities left out are a subset of those [`Registry::joins`] refuses, and the first identity
+/// that takes an offer is the same.
+///
+/// A group's offsets are read along its first identity's normal: another's normal parts from it
+/// by at most the group's `turn`, which moves a point's distance from that identity's plane by at
+/// most `turn` times the point's distance from the origin, and the offer's tolerance by `turn`
+/// times its bound along every normal (the snap's departure is a seminorm of the normal).
+/// A map keyed by the index's integer cells (or a normal's bits), hashed by [`CellHasher`]:
+/// a lookup decides only whether a cell is held, never an order, so the hash is free to be
+/// cheap. Every flat offer reads every bucket within its reach, most of them empty, and the
+/// standard hasher's rounds were a fifth of a frame of many small shapes.
+type Cells<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<CellHasher>>;
+
+/// A multiply-rotate hash of eight bytes at a time.
+#[derive(Default)]
+struct CellHasher(u64);
+
+impl std::hash::Hasher for CellHasher {
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0 ^ x).wrapping_mul(0xf135_7aea_2e62_a9c5);
+    }
+}
+
+#[derive(Debug, Default)]
+struct Partition {
+    buckets: Cells<[i64; 4], Bucket>,
+    /// Where each identity is held.
+    at: Vec<Option<Held>>,
+}
+
+/// Where a partition holds an identity: its bucket, and its normal's cell and offset there where
+/// it is in a group.
+type Held = ([i64; 4], Option<([i64; 3], i64)>);
+
+#[derive(Debug, Default)]
+struct Bucket {
+    /// Identities read whatever offer is tried: their corners decide nothing, or their plane has
+    /// a part that is no finite number.
+    always: Vec<usize>,
+    /// The others, by the cell of their plane's unrounded normal.
+    groups: Cells<[i64; 3], Group>,
+}
+
+/// Identities of one bucket whose planes' unrounded normals share a cell, ordered by their
+/// unrounded offset, with the largest over them of what bounds their corners' reach
+/// ([`Group::reach`]).
+#[derive(Debug, Default)]
+struct Group {
+    by_offset: std::collections::BTreeSet<(i64, usize)>,
+    /// The normal its offsets are read along: its first identity's.
+    normal: [f64; 3],
+    /// How far, at most, another identity's unrounded normal stands from `normal`.
+    turn: f64,
+    /// The largest over its identities of the reach at the corners' centroid, of its growth per
+    /// unit from there, of the centroid's distance from the origin, of the offset's bound and of
+    /// the offset's size.
+    reach: f64,
+    growth: f64,
+    centre: f64,
+    offset_err: f64,
+    offset: f64,
+}
+
+impl Group {
+    /// What an identity's corners give its group, where they decide [`Registry::surely_apart`]:
+    /// the corners' reach at a point `p` (the absolute barycentric weights times each corner's
+    /// gap and tilt's room) is affine in each weight, a weight's gradient the opposite side over
+    /// the doubled area, so at most its value at the centroid `m` and the sides' sum, so weighed,
+    /// times `|p - m|`.
+    fn bounds(corners: &Corners) -> Option<(f64, f64, f64)> {
+        let Corners {
+            at: [a, b, c],
+            tolerance,
+            gap,
+            area,
+            tilt,
+            ..
+        } = *corners;
+        // A NaN tilt or area decides nothing either.
+        let decides = tilt <= 1.0 / 16.0 && area.abs() > 0.0 && area.is_finite();
+        if !decides {
+            return None;
+        }
+        let g: [f64; 3] = std::array::from_fn(|v| gap[v] + 2.0 * tilt * tolerance[v]);
+        let m = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0];
+        let side = |p: [f64; 2], q: [f64; 2]| libm::hypot(p[0] - q[0], p[1] - q[1]);
+        let at = [twice(m, b, c), twice(a, m, c), twice(a, b, m)];
+        let sides = [side(b, c), side(a, c), side(a, b)];
+        let reach = (0..3).map(|v| at[v].abs() * g[v]).sum::<f64>() / area.abs();
+        let growth = (0..3).map(|v| sides[v] * g[v]).sum::<f64>() / area.abs();
+        let centre = libm::hypot(m[0], m[1]);
+        [reach, growth, centre]
+            .iter()
+            .all(|x| x.is_finite())
+            .then_some((reach, growth, centre))
+    }
+
+    /// How far, along the group's normal, an offer's first point at `radius` from the origin may
+    /// stand from an identity's offset and still not be refused by it, `tolerance` the offer's
+    /// along the normal and `widest` its bound along every normal: the larger of its tolerance
+    /// (past which the plane does not hold it) and its bound with the corners' reach over the
+    /// tilt's least room, `1 - 2 / 16` (past which they are surely apart), widened for the
+    /// arithmetic of both tests.
+    ///
+    /// `tolerance` is the offer's along the group's `normal`; along an identity's own normal it is
+    /// at most that and `turn` times `widest`, and its first point's distance from the identity's
+    /// plane is read along `normal` within `turn` times `radius`.
+    fn room(&self, tolerance: f64, widest: f64, radius: f64) -> f64 {
+        let reach = (widest + self.reach + self.growth * (radius + self.centre)) * (8.0 / 7.0);
+        (tolerance + self.turn * widest).max(reach) * (1.0 + 1e-9)
+            + self.turn * radius * (1.0 + 1e-9)
+            + 8.0 * U * (3f64.sqrt() * radius + self.offset)
+            + self.offset_err
+            + f64::MIN_POSITIVE
+    }
+}
+
+/// The side of the cells a partition's bucket groups its identities' normals by ([`Partition`]).
+const NORMAL_CELL: f64 = 1.0 / 1048576.0;
+
+/// `x` as an integer whose order is `x`'s ([`f64::total_cmp`]).
+fn ordered(x: f64) -> i64 {
+    let bits = x.to_bits() as i64;
+    bits ^ (((bits >> 63) as u64) >> 1) as i64
+}
+
+impl Partition {
+    /// Holds identity `i` in its plane's bucket.
+    fn insert(&mut self, i: usize, id: &Identity) {
+        let key = Registry::bucket(&id.plane);
+        let bucket = self.buckets.entry(key).or_default();
+        let u = id.plane.unrounded;
+        // A plane with a part that is no finite number is ordered and bounded by nothing.
+        let finite = u.normal.iter().all(|c| c.is_finite())
+            && u.offset.is_finite()
+            && u.offset_err.is_finite();
+        let bounds = id.bounds.as_ref().and_then(Group::bounds);
+        let place = match bounds.filter(|_| finite) {
+            Some((reach, growth, centre)) => {
+                let bits = u.normal.map(|c| (c / NORMAL_CELL).floor() as i64);
+                let group = bucket.groups.entry(bits).or_insert_with(|| Group {
+                    normal: u.normal,
+                    ..Group::default()
+                });
+                let at = ordered(u.offset);
+                group.by_offset.insert((at, i));
+                group.turn = group.turn.max(length(sub(u.normal, group.normal)));
+                group.reach = group.reach.max(reach);
+                group.growth = group.growth.max(growth);
+                group.centre = group.centre.max(centre);
+                group.offset_err = group.offset_err.max(u.offset_err);
+                group.offset = group.offset.max(u.offset.abs());
+                Some((bits, at))
+            }
+            None => {
+                bucket.always.push(i);
+                None
+            }
+        };
+        if self.at.len() <= i {
+            self.at.resize(i + 1, None);
+        }
+        self.at[i] = Some((key, place));
+    }
+
+    /// Lets identity `i` go from where it is held.
+    fn remove(&mut self, i: usize) {
+        let Some((key, place)) = self.at.get_mut(i).and_then(Option::take) else {
+            return;
+        };
+        let bucket = self
+            .buckets
+            .get_mut(&key)
+            .expect("a held identity's bucket");
+        match place {
+            Some((bits, at)) => {
+                let group = bucket
+                    .groups
+                    .get_mut(&bits)
+                    .expect("a held identity's group");
+                group.by_offset.remove(&(at, i));
+                if group.by_offset.is_empty() {
+                    bucket.groups.remove(&bits);
+                }
+            }
+            None => bucket.always.retain(|&k| k != i),
+        }
+    }
 }
 
 /// How far past 1 a fit's largest share ([`Registry::minimax`]), each point's tolerance taken along
@@ -763,6 +980,9 @@ pub struct Registry {
     /// Records that lay on more than [`MOST_IDENTITIES`] identities.
     capped: usize,
     settled: bool,
+    /// Whether the partition reads every identity in reach ([`Registry::near`]) rather than the
+    /// index's candidates ([`Registry::candidates`]): what the index is checked against.
+    plain: bool,
 }
 
 impl Registry {
@@ -977,40 +1197,48 @@ impl Registry {
         let mut flat: Vec<usize> = (0..offers).filter(|&o| self.offers[o].flat).collect();
         flat.sort_by(|&a, &b| canonical(&self.offers[a], &self.offers[b]));
         let mut ids: Vec<Identity> = Vec::new();
-        let mut index: std::collections::HashMap<[i64; 4], Vec<usize>> = Default::default();
+        let mut index = Partition::default();
         self.sets = vec![[0; 4]; offers];
         self.attached = vec![false; offers];
+        // `o`'s tolerance along each normal it is tried on, found once a normal.
+        let mut tolerances: Cells<[u64; 3], f64> = Default::default();
         for o in flat {
-            let joined = self
-                .near(&index, o)
-                .into_iter()
-                .find_map(|i| self.joins(&ids[i], o).map(|plane| (i, plane)));
+            tolerances.clear();
+            let candidates = if self.plain {
+                self.near(&ids, o)
+            } else {
+                self.candidates(&index, o, &mut tolerances)
+            };
+            let joined = candidates.into_iter().find_map(|i| {
+                let n = ids[i].plane.unrounded.normal;
+                let tolerance = *tolerances
+                    .entry(n.map(f64::to_bits))
+                    .or_insert_with(|| self.tolerance(&self.offers[o], n));
+                self.joins(&ids[i], o, tolerance).map(|plane| (i, plane))
+            });
             let i = match joined {
                 Some((i, plane)) => {
+                    index.remove(i);
                     if let Some(plane) = plane {
-                        let (was, now) =
-                            (Registry::bucket(&ids[i].plane), Registry::bucket(&plane));
-                        if was != now {
-                            index.entry(was).or_default().retain(|&k| k != i);
-                            index.entry(now).or_default().push(i);
-                        }
                         ids[i].plane = plane;
                     }
                     ids[i].members.push(o);
                     ids[i].corners = self.widened(ids[i].corners, o);
+                    ids[i].bounds = Some(self.corners(&ids[i]));
+                    index.insert(i, &ids[i]);
                     i
                 }
                 None => {
                     let plane = self.offers[o].own.expect("a flat record has its own plane");
-                    index
-                        .entry(Registry::bucket(&plane))
-                        .or_default()
-                        .push(ids.len());
-                    ids.push(Identity {
+                    let mut id = Identity {
                         members: vec![o],
                         plane,
                         corners: widest_triangle(&self.offers[o].points).map(|k| (o, k)),
-                    });
+                        bounds: None,
+                    };
+                    id.bounds = Some(self.corners(&id));
+                    index.insert(ids.len(), &id);
+                    ids.push(id);
                     ids.len() - 1
                 }
             };
@@ -1099,6 +1327,7 @@ impl Registry {
                             members: Vec::new(),
                             plane,
                             corners: [(o, 0); 3],
+                            bounds: None,
                         });
                         ids.len() - 1
                     })
@@ -1123,11 +1352,20 @@ impl Registry {
     /// founds identities from records with the least spread first, so twice its spread reaches
     /// across both, and the offset as far as that tilts the plane at its farthest point, with its
     /// tolerance, both ways.
-    fn near(
-        &self,
-        index: &std::collections::HashMap<[i64; 4], Vec<usize>>,
-        o: usize,
-    ) -> Vec<usize> {
+    ///
+    /// The plain scan ([`Registry::plain`]), which the tests pin the index against: it reads every
+    /// identity's bucket from its plane as it stands, never the partition's storage, so an
+    /// identity the partition lost or held in a stale bucket shows.
+    fn near(&self, ids: &[Identity], o: usize) -> Vec<usize> {
+        let keys: std::collections::HashSet<[i64; 4]> = self.near_buckets(o).into_iter().collect();
+        (0..ids.len())
+            .filter(|&i| keys.contains(&Registry::bucket(&ids[i].plane)))
+            .collect()
+    }
+
+    /// The buckets [`Registry::near`] reads for flat offer `o`, its own plane's and its turned
+    /// plane's neighbours.
+    fn near_buckets(&self, o: usize) -> Vec<[i64; 4]> {
         let offer = &self.offers[o];
         let own = offer.own.expect("a flat record has its own plane");
         let reach = |span: f64, side: f64| {
@@ -1141,17 +1379,59 @@ impl Registry {
         let far = offer.points.iter().fold(0.0f64, |m, p| m.max(length(*p)));
         let normal = reach(2.0 * offer.spread, NORMAL_BUCKET);
         let offset = reach(2.0 * offer.spread * far + 2.0 * offer.widest, OFFSET_BUCKET);
-        let mut found = Vec::new();
+        let mut keys = Vec::new();
         for plane in [own, own.turned()] {
             let key = Registry::bucket(&plane);
             for a in -normal..=normal {
                 for b in -normal..=normal {
                     for c in -normal..=normal {
                         for d in -offset..=offset {
-                            let at = [key[0] + a, key[1] + b, key[2] + c, key[3] + d];
-                            found.extend(index.get(&at).into_iter().flatten());
+                            keys.push([key[0] + a, key[1] + b, key[2] + c, key[3] + d]);
                         }
                     }
+                }
+            }
+        }
+        keys
+    }
+
+    /// The identities of [`Registry::near`] for flat offer `o` that [`Registry::joins`] may take
+    /// it into, ascending: every one but some it would surely refuse, found without trying each
+    /// ([`Partition`]). `tolerances` gathers `o`'s tolerance along each normal it reads.
+    fn candidates(
+        &self,
+        index: &Partition,
+        o: usize,
+        tolerances: &mut Cells<[u64; 3], f64>,
+    ) -> Vec<usize> {
+        let offer = &self.offers[o];
+        let first = offer.points[0];
+        let radius = length(first);
+        let mut found = Vec::new();
+        for key in self.near_buckets(o) {
+            let Some(bucket) = index.buckets.get(&key) else {
+                continue;
+            };
+            found.extend_from_slice(&bucket.always);
+            for group in bucket.groups.values() {
+                let n = group.normal;
+                let tolerance = *tolerances
+                    .entry(n.map(f64::to_bits))
+                    .or_insert_with(|| self.tolerance(offer, n));
+                let at = dot(n, first);
+                let room = group.room(tolerance, offer.widest, radius);
+                let (low, high) = (at - room, at + room);
+                if low.is_finite() && high.is_finite() {
+                    found.extend(
+                        group
+                            .by_offset
+                            .range((ordered(low), 0)..=(ordered(high), usize::MAX))
+                            .map(|&(_, i)| i),
+                    );
+                } else {
+                    // No range is decided (an infinite or NaN end, as nothing times an overflowed
+                    // distance gives): the whole group, as the scan reads it.
+                    found.extend(group.by_offset.iter().map(|&(_, i)| i));
                 }
             }
         }
@@ -1163,11 +1443,19 @@ impl Registry {
     /// Whether flat offer `o` joins identity `id`, and the identity's plane then: its own
     /// (`Some(None)`) where that holds `o`'s points within its tolerance, else the plane holding
     /// every member's with the most room ([`Registry::fit`]), if one holds them all.
-    fn joins(&self, id: &Identity, o: usize) -> Option<Option<WorldPlane>> {
-        if self.holds(&id.plane, o) {
+    ///
+    /// `tolerance` is `o`'s along `id`'s plane's normal ([`Registry::tolerance`]).
+    fn joins(&self, id: &Identity, o: usize, tolerance: f64) -> Option<Option<WorldPlane>> {
+        let plane = &id.plane;
+        if self.offers[o]
+            .points
+            .iter()
+            .all(|p| off(plane, *p) <= tolerance)
+        {
             return Some(None);
         }
-        if self.surely_apart(&self.corners(id), o) {
+        let bounds = id.bounds.expect("a flat identity's corners' bounds");
+        if self.surely_apart(&bounds, o) {
             return None;
         }
         self.fit(id, o, Pass::Partition).map(Some)
@@ -1187,7 +1475,7 @@ impl Registry {
             members = members.max(2.0 * snap + offer.dep);
             widest = widest.max(offer.widest);
         }
-        let corners = self.corners(id);
+        let corners = id.bounds.unwrap_or_else(|| self.corners(id));
         let turn = 2.0 * corners.tilt.min(2.0);
         let [i, j] = corners.axes;
         let hull = convex_hull(
@@ -5071,5 +5359,206 @@ mod tests {
             tolerance / GRID
         );
         assert!(r.attached(on) && r.identities(on) == r.identities(face));
+    }
+
+    /// What a settled registry decided: each record's identities, whether it attached, each
+    /// identity's plane to the bit (its unrounded offset's bound too), and how many records were
+    /// capped.
+    type Decided = (Vec<[u32; 4]>, Vec<bool>, Vec<[u64; 9]>, usize);
+
+    fn decided(r: &Registry) -> Decided {
+        let planes = r
+            .planes
+            .iter()
+            .map(|p| {
+                let u = p.unrounded;
+                [
+                    p.normal[0].to_bits(),
+                    p.normal[1].to_bits(),
+                    p.normal[2].to_bits(),
+                    p.offset.to_bits(),
+                    u.normal[0].to_bits(),
+                    u.normal[1].to_bits(),
+                    u.normal[2].to_bits(),
+                    u.offset.to_bits(),
+                    u.offset_err.to_bits(),
+                ]
+            })
+            .collect();
+        (r.sets.clone(), r.attached.clone(), planes, r.capped)
+    }
+
+    /// The records `offer` offers, settled through the index and through the plain scan of every
+    /// identity in reach: the same identities, planes and attachments, to the bit; the registry
+    /// the index settled.
+    fn pinned(offer: impl Fn(&mut Registry)) -> Registry {
+        let mut plain = registry();
+        plain.plain = true;
+        offer(&mut plain);
+        plain.settle();
+        let mut indexed = registry();
+        offer(&mut indexed);
+        indexed.settle();
+        assert_eq!(decided(&indexed), decided(&plain));
+        assert!(linked(&indexed));
+        indexed
+    }
+
+    /// The triangle `t` turned by `angle` about the x axis and moved by `by`.
+    fn moved(t: &[[f64; 3]; 3], angle: f64, by: [f64; 3]) -> Vec<[f64; 3]> {
+        let (sin, cos) = (libm::sin(angle), libm::cos(angle));
+        t.iter()
+            .map(|p| {
+                let q = [p[0], cos * p[1] - sin * p[2], sin * p[1] + cos * p[2]];
+                std::array::from_fn(|k| q[k] + by[k])
+            })
+            .collect()
+    }
+
+    const TRIANGLE: [[f64; 3]; 3] = [[0.0, 0.0, 0.0], [0.08, 0.0, 0.0], [0.0, 0.06, 0.0]];
+
+    /// Hundreds of one triangle in one bucket, at offsets a fraction of its tolerance to a few
+    /// tolerances apart and across the plane: some join, some found their own, the index reading a
+    /// range of each group. Copies placed apart on one plane, and exact copies, tie; a few lines
+    /// lie on them.
+    #[test]
+    fn the_index_decides_as_the_plain_scan_on_one_crowded_bucket() {
+        let tolerance = snap_departure(GRID, [0.0, 0.0, 1.0], &NONE, &[[1.0, 1.0, 0.0]]);
+        let mut s = Seeded(0x51ce_d00d);
+        let mut records = Vec::new();
+        for _ in 0..600 {
+            let lift = s.below(400) as f64 * 0.37 * tolerance;
+            let at = [
+                s.below(40) as f64 * 0.1 - 2.0,
+                s.below(30) as f64 * 0.1 - 1.5,
+                0.1 + lift,
+            ];
+            records.push(moved(&TRIANGLE, 0.0, at));
+            if s.below(5) == 0 {
+                // An exact copy.
+                records.push(records.last().unwrap().clone());
+            }
+        }
+        let r = pinned(|r| {
+            for t in &records {
+                flat(r, t);
+            }
+            for k in 0..8 {
+                let x = k as f64 * 0.3 - 1.0;
+                let line = [[x, -1.0, 0.1], [x, 1.0, 0.1]];
+                r.offer_planeless(None, &line, &NONE, &line);
+            }
+        });
+        let identities = r.planes.len();
+        assert!(
+            identities > 20 && identities < records.len(),
+            "{identities} identities"
+        );
+    }
+
+    /// Triangles turned and lifted about a bucket's corner, a normal component and the offset
+    /// each straddling a bucket's side by less than the tolerance, so that a fit moves an identity
+    /// from bucket to bucket and back as records join: the index follows it as the scan does.
+    #[test]
+    fn the_index_decides_as_the_plain_scan_as_identities_move_between_buckets() {
+        let tolerance = snap_departure(GRID, [0.0, 0.0, 1.0], &NONE, &[[1.0, 1.0, 0.0]]);
+        let mut s = Seeded(0x00c0_ffee);
+        for round in 0..6 {
+            let mut records = Vec::new();
+            for _ in 0..250 {
+                let turn = (s.below(9) as f64 - 4.0) * 0.4 * tolerance;
+                let lift = (s.below(9) as f64 - 4.0) * 0.4 * tolerance;
+                let at = [
+                    s.below(20) as f64 * 0.05 - 0.5,
+                    s.below(20) as f64 * 0.05 - 0.5,
+                    OFFSET_BUCKET + lift,
+                ];
+                records.push(moved(&TRIANGLE, turn, at));
+            }
+            if round % 2 == 1 {
+                records.reverse();
+            }
+            pinned(|r| {
+                for t in &records {
+                    flat(r, t);
+                }
+            });
+        }
+    }
+
+    /// Random triangles of a few shapes, turned a little or much and placed at random, many of
+    /// them coplanar copies: the index decides as the scan does.
+    #[test]
+    fn the_index_decides_as_the_plain_scan_on_random_scenes() {
+        let shapes = [
+            TRIANGLE,
+            [[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.25, 0.0004, 0.0]],
+            [[0.0, 0.0, 0.0], [0.002, 0.0, 0.0], [0.0, 0.003, 0.0]],
+        ];
+        let mut s = Seeded(0x0dd_ba11);
+        for _ in 0..8 {
+            let mut records = Vec::new();
+            for _ in 0..300 {
+                let shape = s.pick(&shapes);
+                let angle = s.pick(&[0.0, 0.0, 1e-7, 0.3, 1.2]);
+                let at = [
+                    s.below(64) as f64 / 16.0 - 2.0,
+                    s.below(64) as f64 / 16.0 - 2.0,
+                    s.below(4) as f64 / 8.0,
+                ];
+                records.push(moved(&shape, angle, at));
+            }
+            pinned(|r| {
+                for t in &records {
+                    flat(r, t);
+                }
+            });
+        }
+    }
+
+    /// Wide triangles turned about the x axis by 2^-22 and by three times that, far from the
+    /// origin: every corner on the grid and on its own plane exactly, and the corners' reach
+    /// growing by less than the turn per unit. The two normals share a bucket and a cell; a
+    /// group's offsets, read along its first normal, stand from an offer's first point (each
+    /// record's lies far along y) by the turn times that point's distance, more than the
+    /// tolerance and the corners' reach, whichever plane founds the group, and the index widens
+    /// its range by that.
+    #[test]
+    fn the_index_decides_as_the_plain_scan_on_planes_turned_within_a_normal_cell() {
+        // Over 4,096 along y the planes fall by 2^-10 and three times that, sixteen and
+        // forty-eight steps of the grid.
+        let mut records = Vec::new();
+        for k in 0..6 {
+            for (j, fall) in [1.0 / 1024.0, 3.0 / 1024.0].into_iter().enumerate() {
+                let x = 1000.0 + 8.0 * k as f64 + 4.0 * j as f64;
+                records.push(vec![
+                    [x, 4096.0, 0.125 - fall],
+                    [x + 4096.0, 4096.0, 0.125 - fall],
+                    [x, 0.0, 0.125],
+                ]);
+            }
+        }
+        let r = pinned(|r| {
+            for t in &records {
+                flat(r, t);
+            }
+        });
+        assert_eq!(r.planes.len(), 2);
+    }
+
+    /// A triangle on z = 0, the plane of an identity at the origin, whose first point lies 2^520
+    /// out: its distance from the origin overflows, so the index's room for it is no number
+    /// (nothing turns, and nothing times infinity is NaN). It joins the identity, as the scan
+    /// finds. Its own plane is the identity's (a fit through its points overflows).
+    #[test]
+    fn the_index_decides_as_the_plain_scan_for_a_record_too_far_to_bound() {
+        let far = libm::ldexp(1.0, 520);
+        let points = [[far, 0.0, 0.0], [far, 1.0, 0.0], [0.0, 0.0, 0.0]];
+        let own = WorldPlane::fit(&TRIANGLE, Planarity::Newell).expect("a plane");
+        let r = pinned(|r| {
+            flat(r, &TRIANGLE);
+            r.offer_flat(own, &points, &NONE, &points);
+        });
+        assert_eq!(r.sets[1], r.sets[0]);
     }
 }
