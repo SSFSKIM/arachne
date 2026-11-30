@@ -19,7 +19,7 @@ use arachne_oracle::order::{Edges, admissible};
 use arachne_oracle::out::{
     AxisBandRow, BandRow, CoverRow, Decisions, FLAG_UNBOUNDED, FLAG_ZERO_ALPHA, Fragment,
     LABEL_UNABLE, LabelRow, NONE_U32, PairRow, PixelColour, ROLE_ALPHA_STRADDLE, ROLE_ANCHOR,
-    ROLE_KIND_UNKNOWN, ROLE_OPEN,
+    ROLE_FRONT, ROLE_KIND_UNKNOWN, ROLE_OPEN,
 };
 
 /// A fragment's identity as a report names it: `(object, part, layer, sub)`.
@@ -304,6 +304,13 @@ fn admits(ix: &Index, x: u32, y: u32, s: usize, order: &[u32], set: Set) -> Opti
 /// may read as an anchor with no anchor read behind it: each label's place is decided on its own,
 /// with no enumeration of the readings, however many they are.
 fn label_order_admitted(ix: &Index, x: u32, y: u32, s: usize, order: &[u32]) -> bool {
+    label_places(ix, x, y, s, order).is_ok()
+}
+
+/// [`label_order_admitted`], saying why not: `Err(Some(label))` for the first label whose place
+/// in the report no reading admits, `Err(None)` where each label's place is admitted and the
+/// order they make is not (labels at one place, or a label's own fragments, out of paint order).
+fn label_places(ix: &Index, x: u32, y: u32, s: usize, order: &[u32]) -> Result<(), Option<u32>> {
     let d = ix.d;
     let frag = |i: u32| &d.fragments[i as usize];
     let others: Vec<u32> = order
@@ -344,7 +351,7 @@ fn label_order_admitted(ix: &Index, x: u32, y: u32, s: usize, order: &[u32]) -> 
         let may = place == anchored
             || (place > anchored && role(l, others[place - 1]) == Some(ROLE_KIND_UNKNOWN));
         if !may {
-            return false;
+            return Err(Some(l));
         }
         for &f in order.iter().filter(|f| frag(**f).label == l) {
             placed.push((place, (frag(f).entry, frag(f).sub), f));
@@ -362,7 +369,26 @@ fn label_order_admitted(ix: &Index, x: u32, y: u32, s: usize, order: &[u32]) -> 
         full.push(*f);
     }
     full.extend(placed[k..].iter().map(|p| p.2));
-    full == order
+    if full == order { Ok(()) } else { Err(None) }
+}
+
+/// Whether the labels among `present` stand in front of every other fragment at sample `s` of
+/// the pixel by the label rule, determinately: no `LABL` row of theirs against a fragment present
+/// there says anything but [`ROLE_FRONT`], so no anchor puts one behind and no kind-unknown
+/// reading may, and among themselves they stand in paint order. False where `present` holds no
+/// label.
+pub fn labels_in_front(ix: &Index, x: u32, y: u32, s: usize, present: &[u32]) -> bool {
+    let d = ix.d;
+    let labels: Vec<u32> = present
+        .iter()
+        .map(|f| d.fragments[*f as usize].label)
+        .filter(|l| *l != NONE_U32)
+        .collect();
+    !labels.is_empty()
+        && ix
+            .labels(x, y, s)
+            .filter(|r| labels.contains(&r.label) && present.contains(&r.fragment))
+            .all(|r| r.role == ROLE_FRONT)
 }
 
 /// `BAND`'s name for a status that leaves its fragment `truth_unable` whatever is read with it:
@@ -557,11 +583,12 @@ pub enum About {
     Coverage(usize, u32),
     /// Two fragments the report orders as no admitted order may: the one reported in front first.
     Order(u32, u32),
-    /// A label the report places where the label rule (`LABL`) puts none of its orders: its first
+    /// A label the report places where no reading of the label rule (`LABL`) admits it: its first
     /// fragment in the report.
     Label(u32),
-    /// The order is not admitted and no pair alone says why: the report lists the sample's
-    /// fragments inconsistently, or a cycle's rank decides it.
+    /// The order is not admitted and no pair or label alone says why: the report lists the
+    /// sample's fragments inconsistently, a cycle's rank decides it, or labels each in an
+    /// admitted place stand out of paint order.
     Unnamed,
 }
 
@@ -689,15 +716,19 @@ pub fn about(ix: &Index, rep: &Reported, s: usize) -> Vec<About> {
             }
         }
     }
-    // A label's place is the label rule's, read from `LABL` apart from `PAIR`.
-    if full.len() > order.len() && !label_order_admitted(ix, x, y, s, &full) {
-        let mut seen = Vec::new();
-        for &f in &full {
-            let l = d.fragments[f as usize].label;
-            if l != NONE_U32 && !seen.contains(&l) {
-                seen.push(l);
-                found.push(About::Label(f));
+    // A label's place is the label rule's, read from `LABL` apart from `PAIR`: the label whose
+    // place no reading admits, else unnamed.
+    if full.len() > order.len() {
+        match label_places(ix, x, y, s, &full) {
+            Ok(()) => {}
+            Err(Some(l)) => {
+                let f = full
+                    .iter()
+                    .copied()
+                    .find(|f| d.fragments[*f as usize].label == l);
+                found.extend(f.map(About::Label));
             }
+            Err(None) => found.push(About::Unnamed),
         }
     }
     out.extend(found);

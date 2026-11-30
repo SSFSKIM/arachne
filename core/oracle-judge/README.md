@@ -31,11 +31,13 @@ the comparator's thresholds a tie region is read at (defaults 0.0002 and 16).
 
 `frames` applies the stream's deltas in order, and at each asked seq:
 
-1. the core draws the frame without its overlay; its RGBA bytes, row by row, must have the SHA-256
+1. the oracle decides the frame, else it is `truth_unable` with the oracle's reasons (a stream of
+   a newer XF minor than the oracle knows: that frame and every later one). Any refusal of the
+   oracle's comes first, whatever the core does with the frame: the frame is uncovered, and the
+   core's digest is still recorded where it drew;
+2. the core draws the frame without its overlay; its RGBA bytes, row by row, must have the SHA-256
    every `frames.json` entry of that seq gives, else the frame is `unfaithful` (`digest`; or
    `core_apply`, `core_draw` where the core refuses the delta or the frame);
-2. the oracle decides the frame, else it is `truth_unable` with the oracle's reasons (a stream of
-   a newer XF minor than the oracle knows: that frame and every later one);
 3. the core's trace of that draw is read sample by sample.
 
 `probes` writes each of the core's probe fixtures (the eight class probes, the seam probe and the
@@ -106,8 +108,11 @@ holds there, or an unbounded fragment whose box holds the pixel.
   - `footprints`: per object, by the stable id of the stream's object table, `{"shown", "must",
     "may", "missing", "extra", "presence", "source"}`, each area `{"pixels", "box"}` or null:
     `shown` where the core shows it (in a visible stack at a sample at least); `must` where the
-    oracle says it must show (it covers a sample for certain, the sample's orders are decided pair
-    by pair, and nothing the edges may put in front of it may hide it there); `may` where the
+    oracle says it must show (it covers a sample for certain, its place there is decided, and
+    nothing that may stand in front of it may hide it). A place is decided where the sample's
+    orders are decided pair by pair, or where the label rule puts every label present in front
+    (no `LABL` row of theirs but `front`): the labels then stand in paint order among themselves,
+    and the others behind them where their orders are decided pair by pair; `may` where the
     oracle admits some coverage of it; `missing` = `must` not `shown`; `extra` = `shown` not
     `may`. `presence` reads the object whole: `"missing"` where it must show somewhere and is
     shown nowhere, `"extra"` where it is shown and every pixel it is shown at is outside `may`,

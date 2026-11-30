@@ -34,15 +34,20 @@
 //!   for a colour mismatch its excess; and 255 where a mismatch is one of presence or coverage,
 //!   orders a fragment whose colour the oracle does not compute (nothing says the swap is faint),
 //!   places a label, or the judge cannot name its fragments. The pixel takes the largest.
-//! - **Footprints** read `must` only where the admitted orders are decided pair by pair, so a
-//!   cycle's rank never makes a fragment required; an object's `presence` is `missing` where it
+//! - **Footprints** read `must` only where a fragment's place is decided: the admitted orders
+//!   decided pair by pair, or every label present put in front by the label rule (no row of
+//!   theirs but `ROLE_FRONT`), the labels then in paint order among themselves and the others
+//!   behind them decided pair by pair. A cycle's rank, an anchor or a kind-unknown reading never
+//!   makes a fragment required. An object's `presence` is `missing` where it
 //!   must show somewhere and shows nowhere, `extra` where it shows and every pixel it shows at is
 //!   outside where it may.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use arachne_core::xf::ObjectInfo;
-use arachne_oracle::out::{COLOUR_PER_PIXEL, COLOUR_SOLID, CoverRow, Decisions, Fragment};
+use arachne_oracle::out::{
+    COLOUR_PER_PIXEL, COLOUR_SOLID, CoverRow, Decisions, Fragment, NONE_U32,
+};
 
 use crate::judge::{self, About, Identity, Index, Reported, Verdict};
 use crate::report::{Report, ReportedPixel};
@@ -466,24 +471,44 @@ pub fn read_frame(
             for &e in stack {
                 shown.add(&entry_name(&rep.entries[e].identity), at);
             }
-            // Where the oracle says a fragment must show: where its orders are decided pair by
-            // pair, no fragment the edges may put in front of it may hide it.
+            // Where the oracle says a fragment must show: where its place is decided, no fragment
+            // that may stand in front of it may hide it. Places are decided where the orders are
+            // decided pair by pair; or where the label rule puts every label present in front,
+            // among themselves in paint order, for the labels, and for the others where their
+            // own orders are decided pair by pair behind them.
             let here: Vec<u32> = present.iter().map(|c| c.fragment).collect();
             let decided = judge::resolved(&ix, x, y, s, &here);
-            if unbounded.is_empty() && decided {
+            let label = |f: u32| d.fragments[f as usize].label != NONE_U32;
+            let paint = |f: u32| (d.fragments[f as usize].entry, d.fragments[f as usize].sub);
+            let fronted = !decided && judge::labels_in_front(&ix, x, y, s, &here);
+            let others_decided = fronted && {
+                let others: Vec<u32> = here.iter().copied().filter(|&f| !label(f)).collect();
+                judge::resolved(&ix, x, y, s, &others)
+            };
+            if unbounded.is_empty() && (decided || fronted) {
                 let may_hide = |g: &CoverRow| {
                     g.cell_hi[s] == 255
                         && admitted(&ix, x, y, g.fragment).is_none_or(|(_, hi)| hi[3] == 255)
                 };
                 for c in present.iter().filter(|c| c.cover[s] == 1) {
-                    let shows = present.iter().all(|g| {
-                        g.fragment == c.fragment
-                            || !(judge::admits_front(&ix, x, y, s, g.fragment, c.fragment)
-                                == Some(true)
-                                && may_hide(g))
-                    });
+                    let f = c.fragment;
+                    if !decided && !label(f) && !others_decided {
+                        continue;
+                    }
+                    let may_front = |g: u32| {
+                        if decided {
+                            judge::admits_front(&ix, x, y, s, g, f) == Some(true)
+                        } else if label(f) {
+                            label(g) && paint(g) > paint(f)
+                        } else {
+                            label(g) || judge::admits_front(&ix, x, y, s, g, f) == Some(true)
+                        }
+                    };
+                    let shows = present
+                        .iter()
+                        .all(|g| g.fragment == f || !(may_front(g.fragment) && may_hide(g)));
                     if shows {
-                        must.add(&names[c.fragment as usize], at);
+                        must.add(&names[f as usize], at);
                     }
                 }
             }

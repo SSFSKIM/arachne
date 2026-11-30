@@ -1,8 +1,9 @@
 //! The reading hides a difference, and requires a fragment, only on the oracle's affirmative
 //! facts: a label the report places outside the label rule's orders counts whatever else lies
-//! behind the front, and where a cycle's rank decides the order no fragment is read as one that
-//! must show. Each frame here is one pixel whose decisions are written out by hand, so the facts
-//! are exactly those named.
+//! behind the front, and is named alone among the labels at the sample; where a cycle's rank
+//! decides the order no fragment is read as one that must show; and a label the rule puts in
+//! front must show, so one the report drops is missing at any size. Each frame here is one pixel
+//! whose decisions are written out by hand, so the facts are exactly those named.
 
 use std::collections::BTreeMap;
 
@@ -107,29 +108,52 @@ fn frame(
     }
 }
 
-/// The pixel reported with every fragment of `d` whole, in `rgba`, ordered `order` (fragment
-/// ids, front first) at every sample.
+/// The pixel reported with the fragments `order` names (ids, front first) whole, in `rgba`
+/// (by id), in that order at every sample; the others not reported.
 fn read(d: &Decisions, rgba: &[[u8; 4]], order: &[usize]) -> Reading {
-    let entries = d
-        .fragments
+    let mut ids = order.to_vec();
+    ids.sort();
+    let entries = ids
         .iter()
-        .map(|f| Entry {
-            identity: (f.object, f.part, f.layer, f.sub),
-            cells: [255; 16],
+        .map(|&id| {
+            let f = &d.fragments[id];
+            Entry {
+                identity: (f.object, f.part, f.layer, f.sub),
+                cells: [255; 16],
+            }
         })
         .collect();
+    let at = |id: &usize| ids.iter().position(|i| i == id).unwrap();
     let pixel = ReportedPixel {
         rep: Reported {
             x: 0,
             y: 0,
             entries,
-            order: vec![order.to_vec(); 16],
+            order: vec![order.iter().map(at).collect(); 16],
         },
-        colours: rgba.to_vec(),
+        colours: ids.iter().map(|&id| rgba[id]).collect(),
         reads: None,
     };
     let report = Report::from([((0, 0), pixel)]);
     read_frame(d, &BTreeMap::new(), &report, &Thresholds::default())
+}
+
+/// Label `label`'s `LABL` rows against each fragment of `roles`, at every sample.
+fn label_rows(label: u32, roles: &[(u32, u8)]) -> Vec<LabelRow> {
+    (0..16)
+        .flat_map(|s| {
+            roles.iter().map(move |&(fragment, role)| LabelRow {
+                x: 0,
+                y: 0,
+                label,
+                fragment,
+                sample: s,
+                role,
+                pair_cause: 0,
+                class_cause: 0,
+            })
+        })
+        .collect()
 }
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -142,20 +166,7 @@ fn a_label_placed_in_front_of_its_anchor_counts_whatever_lies_behind_it() {
     // the label just behind red, so red shows. Reported with the label in front, then blue, then
     // red: the label shows where red should, and red and blue are swapped behind it.
     let rgba = [WHITE, RED, BLUE];
-    let labels = (0..16)
-        .flat_map(|s| {
-            [(1, ROLE_ANCHOR), (2, ROLE_FRONT)].map(|(f, role)| LabelRow {
-                x: 0,
-                y: 0,
-                label: 0,
-                fragment: f,
-                sample: s,
-                role,
-                pair_cause: 0,
-                class_cause: 0,
-            })
-        })
-        .collect();
+    let labels = label_rows(0, &[(1, ROLE_ANCHOR), (2, ROLE_FRONT)]);
     let d = frame(
         vec![
             fragment(0, 2, 0),
@@ -173,6 +184,8 @@ fn a_label_placed_in_front_of_its_anchor_counts_whatever_lies_behind_it() {
     );
     let truth = read(&d, &rgba, &[1, 0, 2]);
     assert_eq!(truth.counts.agree, 16, "{:?}", truth.counts);
+    // Behind its anchor, the label is not required to show.
+    assert!(truth.footprints["object:100"].must.is_none());
     let r = read(&d, &rgba, &[0, 2, 1]);
     let c = &r.counts;
     assert_eq!(c.hidden_differences, 0, "{c:?}");
@@ -213,4 +226,68 @@ fn where_a_cycle_s_rank_decides_the_order_no_fragment_must_show() {
     assert!(red.shown.is_none(), "{red:?}");
     assert!(red.must.is_none() && red.missing.is_none(), "{red:?}");
     assert_eq!(red.presence, None);
+}
+
+#[test]
+fn of_two_labels_only_the_one_placed_where_no_reading_admits_it_is_named() {
+    // White label 0 (fragment 1) is anchored behind red (0); white label 1 (fragment 2) has no
+    // anchor, so it stands in front. Reported with label 0 in front of red as well: label 0 is
+    // misplaced, label 1 is not.
+    let rgba = [RED, WHITE, WHITE];
+    let d = frame(
+        vec![
+            fragment(0, 0, NONE_U32),
+            fragment(1, 1, 0),
+            fragment(2, 2, 1),
+        ],
+        &rgba,
+        [
+            pair(0, 1, 1, 4, 0),
+            pair(0, 2, 1, 4, 0),
+            pair(1, 2, 1, 4, 0),
+        ]
+        .concat(),
+        [
+            label_rows(0, &[(0, ROLE_ANCHOR)]),
+            label_rows(1, &[(0, ROLE_FRONT)]),
+        ]
+        .concat(),
+    );
+    let truth = read(&d, &rgba, &[2, 0, 1]);
+    assert_eq!(truth.counts.agree, 16, "{:?}", truth.counts);
+    let r = read(&d, &rgba, &[2, 1, 0]);
+    assert_eq!(r.counts.mismatch_order, 16, "{:?}", r.counts);
+    assert_eq!(r.groups.len(), 1);
+    assert_eq!(r.groups[0].objects, ["object:101"]);
+}
+
+#[test]
+fn a_label_in_front_that_the_report_drops_is_missing_whatever_its_size() {
+    // A one-pixel white label (1) over a red surface (0) in a 100 x 100 frame, with no anchor: the
+    // label rule puts it in front, so it must show. Dropped from the report, it is missing as a
+    // whole, though its one pixel is under the cluster share.
+    let rgba = [RED, WHITE];
+    let mut d = frame(
+        vec![fragment(0, 0, NONE_U32), fragment(1, 1, 0)],
+        &rgba,
+        pair(0, 1, 1, 4, 1),
+        label_rows(0, &[(0, ROLE_FRONT)]),
+    );
+    (d.header.width, d.header.height) = (100, 100);
+    d.header.window = [0, 0, 100, 100];
+    let truth = read(&d, &rgba, &[1, 0]);
+    assert_eq!(truth.counts.agree, 16, "{:?}", truth.counts);
+    let label = &truth.footprints["object:101"];
+    assert!(
+        label.must.is_some() && label.presence.is_none(),
+        "{label:?}"
+    );
+    // The surface under it may be hidden there, so it is not required.
+    assert!(truth.footprints["object:100"].must.is_none());
+    let r = read(&d, &rgba, &[0]);
+    assert_eq!(r.counts.mismatch_presence, 16, "{:?}", r.counts);
+    let label = &r.footprints["object:101"];
+    assert_eq!(label.presence, Some("missing"), "{label:?}");
+    let pixels = r.members.iter().filter(|m| **m > 0).count() as f64;
+    assert!(pixels < Thresholds::default().cluster_share * 100.0 * 100.0);
 }
