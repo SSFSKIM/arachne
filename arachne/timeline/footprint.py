@@ -386,9 +386,16 @@ class _Filter:
                 found = pixel_box(camera, view, owner, ink=True)
             box = _pixel_box(found, camera.pixel_width, camera.pixel_height)
             seen.boxes[name] = _union(seen.boxes.get(name), box)
+            # What the drawable paints itself: the leaves it owns here (a
+            # surface's faces), none of what else its family holds, which is
+            # drawn as drawables of their own.
+            own = found if owner is painted[key][0] else None
+            if own is None:
+                for leaf in painted[key]:
+                    own = _span_union(own, member_box(camera, view, leaf, ink=True))
             seen.ink[name] = _span_union(
                 seen.ink.get(name),
-                _kept_to(found, camera.pixel_width, camera.pixel_height),
+                _kept_to(own, camera.pixel_width, camera.pixel_height),
             )
             identity = _content_identity(owner)
             if identity is not None:
@@ -543,7 +550,8 @@ def _pixel_box(
 
 def _kept_to(found: _Span | None, width: int, height: int) -> _Span | None:
     """A box of floats kept to the frame, ``None`` for none: a side outside
-    the frame stands on its edge.
+    the frame stands on its edge (:func:`_outside` tells a box kept to
+    nothing).
     """
     if found is None:
         return None
@@ -554,6 +562,13 @@ def _kept_to(found: _Span | None, width: int, height: int) -> _Span | None:
         min(max(x1, 0.0), width),
         min(max(y1, 0.0), height),
     )
+
+
+def _outside(span: _Span) -> bool:
+    """Whether a box kept to the frame holds none of it: the drawable lies
+    wholly outside the frame.
+    """
+    return not (span[0] < span[2] and span[1] < span[3])
 
 
 def _span_union(a: _Span | None, b: _Span | None) -> _Span | None:
@@ -838,7 +853,8 @@ def moved_between(
     A drawable's move is the largest shift of any side of the box of what
     it paints itself (a leaf's own draw, none of its children's; a surface's
     faces), in pixels of the frame at ``quality`` (the size the scene was
-    executed at when ``None``), each box kept to the frame. A media object
+    executed at when ``None``), each box kept to the frame: a drawable
+    outside the frame at both instants has not moved. A media object
     whose content identity differs between the instants (the digest of the
     frame on display's decoded pixels, as its asset's manifest lists it, not
     the frame's index) moved by ``math.inf``. A drawable that paints nothing
@@ -862,6 +878,11 @@ def _moved(a: _Seen, b: _Seen) -> dict[str, float]:
             continue
         if a.content.get(name) != b.content.get(name):
             moved[name] = math.inf
+            continue
+        if _outside(before) and _outside(after):
+            # Outside the frame at both: nothing of it moved in the frame,
+            # wherever the sides kept to its edges went.
+            moved[name] = 0.0
             continue
         moved[name] = max(abs(x - y) for x, y in zip(before, after, strict=True))
     return moved
@@ -1027,7 +1048,9 @@ class ReplayMaps:
     drawable paints, unclipped, lies inside the frame and meets the box of
     no other drawable the frame lists (:func:`drawables`): nothing else can
     hide any of it or be drawn over it, so the pixels its removal changes
-    are its whole picture. Otherwise ``whole`` is ``None``: not known.
+    are its whole picture. Otherwise ``whole`` is ``None``: not known; so
+    it is for every footprint of a frame on the ``gpu`` route, or under a
+    camera that paints a picture behind (:func:`_removal_shows_whole`).
     """
 
     def __init__(
@@ -1061,7 +1084,10 @@ class ReplayMaps:
         if ids is None:
             ids = list(drawables(session, t, self.quality))
         seen = _draw(session, t, self.quality, ids, watch=True)
-        return _alone_whole(_map(session, t, self.quality, seen, ids), seen)
+        found = _map(session, t, self.quality, seen, ids)
+        if not _removal_shows_whole(session, seen):
+            return found
+        return _alone_whole(found, seen)
 
     def changed(self, i: int, j: int) -> ChangedSet:
         frames = self.frames["candidate"]
@@ -1076,6 +1102,29 @@ class ReplayMaps:
             self._watches.seen(exact(frames.instant(i))),
             self._watches.seen(exact(frames.instant(j))),
         )
+
+
+def _removal_shows_whole(session: Session, seen: _Seen) -> bool:
+    """Whether the pixels a drawable's removal changes in the frame ``seen``
+    noted can be all of its picture: on the ``cpu`` route, under a camera
+    that paints one colour behind everything. A stack on the ``gpu`` route
+    composes layers (masks, blurs, windows) over leaves after the capture
+    filter noted them, and a picture painted behind (a background image or
+    array) can hold a drawable's own colours where it stands; neither is
+    read here, so no footprint is known whole there.
+    """
+    from arachne.compose.session import route_of
+
+    if route_of(session).name != "cpu":
+        return False
+    view = seen.camera
+    inputs = view.inputs if view is not None else None
+    if inputs is None:
+        return False
+    return (
+        inputs.background is None
+        and dict(inputs.values).get("background_image") is None
+    )
 
 
 def _alone_whole(found: ObjectMap, seen: _Seen) -> ObjectMap:
