@@ -38,7 +38,7 @@ from arachne import __version__
 from .. import logger
 from .._config.output_plan import OutputPlan
 from .._config.video_encoder import VideoEncoderSpec
-from ..utils.caching import prune_segment_cache
+from ..utils.caching import UNCACHED_PREFIX, prune_segment_cache
 from ..utils.file_ops import modify_atime
 from ..utils.sounds import get_full_sound_file_path
 from .section import DefaultSectionType, Section
@@ -82,7 +82,7 @@ def _webm_audio_codec() -> str:
 
 
 #: How the key of a play drawn with caching off begins.
-_UNCACHED = "uncached_"
+_UNCACHED = UNCACHED_PREFIX
 
 
 def uncached_key(index: int) -> str:
