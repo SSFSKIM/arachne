@@ -41,6 +41,7 @@ from ..findings import Finding
 from ..parts import Box, Leaf, Part, Parts
 from ._excuse import muted
 from ._pairs import haloed
+from ._picture import grid, pixel_at
 from ._rule import Terms
 from ._units import Measured, measured_units
 from .images import _asked, _pixels
@@ -49,8 +50,6 @@ from .images import _asked, _pixels
 FLOOR = 3.0
 #: A glyph shorter than this many reference pixels is not asked.
 MIN_HEIGHT_PX = 8.0
-#: Points read across a glyph's ink box, per side.
-SAMPLES = 12
 
 Key = tuple[str, str, str]
 
@@ -142,8 +141,8 @@ def _contrast(picture: Leaf, glyph: Leaf, fills: list[Leaf]) -> float | None:
     pixels = shown.pixels()
     if pixels is None or len(picture.points) < 3:
         return None
-    points = _grid(glyph.ink_box)
-    at = _pixel_at(picture.points, pixels.shape, points)
+    points = grid(glyph.ink_box)
+    at = pixel_at(picture.points, pixels.shape, points)
     if at is None:
         return None
     rows, cols, keep = at
@@ -170,36 +169,6 @@ def _contrast(picture: Leaf, glyph: Leaf, fills: list[Leaf]) -> float | None:
         1 - glyph.fill_opacity
     )
     return float(np.median(_ratio(_luminance(ink), _luminance(behind))))
-
-
-def _grid(box: Box) -> np.ndarray:
-    """``SAMPLES`` by ``SAMPLES`` points at the centres of a grid over ``box``."""
-    x0, y0, x1, y1 = box
-    u = (np.arange(SAMPLES) + 0.5) / SAMPLES
-    xs, ys = np.meshgrid(x0 + u * (x1 - x0), y0 + u * (y1 - y0))
-    return np.stack([xs.ravel(), ys.ravel()], axis=1)
-
-
-def _pixel_at(
-    corners: np.ndarray, shape: tuple[int, ...], points: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """The row and column of the pixel a picture with ``corners`` (its
-    top-left, top-right and bottom-left first, on the screen) shows at each
-    of ``points``, and which of them it covers; ``None`` for a picture
-    drawn flat to a line.
-    """
-    origin = corners[0, :2]
-    across = corners[1, :2] - origin
-    down = corners[2, :2] - origin
-    basis = np.column_stack([across, down])
-    if abs(np.linalg.det(basis)) < 1e-12:
-        return None
-    s, t = np.linalg.solve(basis, (points - origin).T)
-    keep = (s >= 0) & (s <= 1) & (t >= 0) & (t <= 1)
-    height, width = shape[0], shape[1]
-    cols = np.clip((s * width).astype(int), 0, width - 1)
-    rows = np.clip((t * height).astype(int), 0, height - 1)
-    return rows, cols, keep
 
 
 def _holds(leaf: Leaf, points: np.ndarray) -> np.ndarray:
