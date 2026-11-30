@@ -47,6 +47,7 @@ from arachne.camera.projection import (
     held_still,
     hold_rotation,
     member_place,
+    pixel_points,
     point_thickness,
     record_view,
     view_of,
@@ -62,6 +63,7 @@ from .framed import (
     framed_of,
     holds_framed,
     in_panel,
+    is_display,
     is_framed,
     picture_of,
 )
@@ -467,6 +469,43 @@ def _read(
     return Parts(t, index, answer, view, tuple(parts), target, fixed)
 
 
+class _Members:
+    """A framed image's members measured where the camera lays them out, on
+    the screen in home-frame units, painted or not (:class:`~.framed.Measure`).
+    """
+
+    def __init__(self, camera: Any, view: View) -> None:
+        self.camera = camera
+        self.view = view
+
+    def _boxes(self, mob: Mobject) -> list[Box]:
+        boxes = []
+        for member in mob.get_family():
+            if not len(member.points) or draw_kind(member) is None:
+                continue
+            points = np.asarray(member.points, dtype=float)
+            pixels = pixel_points(self.camera, self.view, member, points)
+            boxes.append(_box(_screen(self.view, pixels)))
+        return boxes
+
+    def box(self, mob: Mobject) -> Box | None:
+        boxes = self._boxes(mob)
+        return _union(boxes) if boxes else None
+
+    def tallest(self, mob: Mobject) -> float:
+        return max((box[3] - box[1] for box in self._boxes(mob)), default=0.0)
+
+    def inks(self, mob: Mobject) -> bool:
+        for member in mob.get_family():
+            kind = draw_kind(member)
+            if not len(member.points) or kind is None:
+                continue
+            fill, stroke, width = _paint(member, kind)
+            if fill > 0 or (stroke > 0 and width > 0):
+                return True
+        return False
+
+
 def _fixed_now(camera: Any) -> tuple[Mobject, ...]:
     """What ``camera`` keeps fixed in the frame now (a ThreeDCamera's layer;
     nothing for any other camera).
@@ -722,7 +761,11 @@ class _Reader:
             first_fill_opacity=lays.first_fill,
             plate=unit is not None and id(mob) in self._plates.get(unit.id, ()),
             depth=placed.depth,
-            picture=picture_of(mob, chain) if kind == "image" else None,
+            picture=(
+                picture_of(mob, chain)
+                if kind == "image" and not is_display(mob)
+                else None
+            ),
         )
 
     def _place(self, mob: Mobject) -> Placed | None:
@@ -803,7 +846,10 @@ class _Reader:
                 within=tuple(self._holder(m) for m in above),
                 family=tuple({id(m): self._holder(m) for m in members}.values()),
                 framed=framed_of(
-                    framed, lambda m: self.record.origin(m).id, self._chains
+                    framed,
+                    lambda m: self.record.origin(m).id,
+                    self._chains,
+                    _Members(self.camera, self.view),
                 ),
             )
             self._panels[id(framed)] = found

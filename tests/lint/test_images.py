@@ -29,6 +29,7 @@ from arachne.lint.rules._units import measured_units
 
 from . import image_scenes
 from .conftest import line_of
+from .image_scenes import photo as photo_array
 
 SCENES = Path(image_scenes.__file__)
 IMAGE = ("image.credit", "image.upscaled")
@@ -290,7 +291,13 @@ def test_hold_a_shrunk_credit_then_restored_is_caught(run):
 
 def test_hold_a_credit_faded_out_while_the_image_stays_is_caught(run):
     result = run("HoldCreditFaded")
-    assert [f.code for f in _images(result, held=True)] == ["image.credit"]
+    [held] = _images(result, held=True)
+    assert held.code == "image.credit"
+    # Faded out, the credit is taken from the scene, which leaves the
+    # framed image's other members on their own: its picture is shown bare,
+    # from the fade's end, whatever instant the clock reaches it at.
+    assert held.detail["aspect"] == "bare"
+    assert held.t_start >= 2
 
 
 def test_hold_a_credit_moved_away_and_back_is_caught(run):
@@ -350,3 +357,63 @@ def test_a_credit_cut_by_the_home_frame_is_caught_through_an_exemption(run):
 
 def test_a_framed_image_faded_out_whole_is_silent(run):
     assert run("FadedOutWholeIsSilent").findings == ()
+
+
+# -- where a framed image's panel is, and what reads it ------------------------------
+
+
+def test_the_panel_is_its_plate_while_the_plate_shows(run):
+    assert "clip.frame_edge" not in _codes(run("ImageOverhangsItsPlate"))
+
+
+def test_in_3d_the_panel_s_own_source_decides_whether_it_is_asked(run):
+    assert _images(run("OnlyTheImageFixedIn3D")) == []
+
+
+def test_an_unplated_panel_is_the_box_of_all_four_corners(run):
+    assert "clip.frame_edge" in _codes(run("UnplatedTurnedPastTheTop"))
+
+
+def test_the_credit_is_held_to_the_image_s_layout_even_transparent(run):
+    assert _images(run("ImageHiddenItsCreditUnder")) == []
+
+
+def test_the_credit_is_read_from_the_framed_image_s_own_member(run):
+    assert _images(run("ACopyOfTheCreditUnderneath")) == []
+
+
+def test_a_zoomed_display_is_no_picture(run):
+    assert _images(run("ZoomedDisplayWithProvenance")) == []
+    assert run("ZoomedDisplayAsAFramedImage").findings == ()
+
+
+def test_a_static_raster_alone_gives_its_pixel_size():
+    from arachne import ImageMobject
+    from arachne.lint.framed import raster_size
+
+    class Refuses:
+        @property
+        def pixel_array(self):
+            raise RuntimeError("no frame on display")
+
+    assert raster_size(Refuses()) is None
+    assert raster_size(ImageMobject(photo_array(30, 20))) == (30, 20)
+
+
+def test_hold_an_upscale_held_while_carried_in_is_excused_with_its_frame(run):
+    assert _images(run("HoldUpscaledArrivingExempted")) == []
+
+
+def test_pixels_are_counted_on_the_frame_s_1080_rows_in_portrait(session_of):
+    session = session_of(
+        "CreditSmallInPortrait",
+        SCENES,
+        frame_rate=15,
+        pixel_width=54,
+        pixel_height=96,
+        frame_width=4.5,
+        frame_height=8.0,
+    )
+    [found] = [f for f in lint(session, rules="armed").findings if f.code in IMAGE]
+    assert found.detail["aspect"] == "small"
+    assert found.detail["height_px"] == pytest.approx(12.15, abs=0.2)
