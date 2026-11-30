@@ -474,7 +474,11 @@ def test_every_mobject_read_in_extraction_is_declared():
 def test_the_drawing_lint_codes_are_declared():
     from arachne.frame_ir.lint import CODES
 
-    assert set(CODES) == {"render.unsupported", "render.fallback"}
+    assert set(CODES) == {
+        "render.unsupported",
+        "render.fallback",
+        "render.numeric_policy",
+    }
 
 
 def test_a_camera_that_is_no_engine_camera_is_unable():
