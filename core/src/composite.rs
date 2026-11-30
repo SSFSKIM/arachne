@@ -1195,21 +1195,20 @@ impl<'a> TransparentPass<'a> {
 
     /// Hands `visit` each pixel of the rectangle inside `keep` that holds a fragment, with its
     /// fragments (the opaque pass's, then the transparent pass's, as [`Self::resolve`] takes them)
-    /// and their depths, each made on its first read and kept for the pixel ([`LabelDepths`]):
-    /// the label plan's read of the passes (`label_plan.rs`), which reads depths only of some
-    /// fragments inside a label's box. No coverage row is built, and each stroke's own share is
+    /// and their depths, made when read ([`LabelDepths`]): the label plan's read of the passes
+    /// (`label_plan.rs`), which reads depths only of some fragments inside a label's box, each at
+    /// most once a pixel. No coverage row is built, and each stroke's own share is
     /// left as its producer added it ([`Fragment::own`]): the plan reads neither. Nothing is
     /// resolved.
     pub(crate) fn visit_labels(
         mut self,
         keep: Rect,
-        mut visit: impl FnMut(u32, u32, &[Fragment], &mut LabelDepths<'_, '_>),
+        mut visit: impl FnMut(u32, u32, &[Fragment], &LabelDepths<'_, '_>),
     ) {
         let pixels = self.rect.pixels();
         let transparent = ByPixel::new(std::mem::take(&mut self.fragments), pixels);
         let w = self.rect.width();
         let mut fragments = Vec::new();
-        let mut rows: Vec<Option<Depths>> = Vec::new();
         for i in 0..pixels {
             let (x, y) = (self.rect.x0 + i as u32 % w, self.rect.y0 + i as u32 / w);
             if x < keep.x0 || x >= keep.x1 || y < keep.y0 || y >= keep.y1 {
@@ -1222,16 +1221,13 @@ impl<'a> TransparentPass<'a> {
                 continue;
             }
             count!(LABEL_VISIT_FRAGMENTS, fragments.len());
-            rows.clear();
-            rows.resize(fragments.len(), None);
-            let mut depths = LabelDepths {
+            let depths = LabelDepths {
                 producers: self.producers,
                 frags: &fragments,
                 x,
                 y,
-                rows: &mut rows,
             };
-            visit(x, y, &fragments, &mut depths);
+            visit(x, y, &fragments, &depths);
         }
     }
 
@@ -1441,26 +1437,28 @@ impl<'a> TransparentPass<'a> {
 }
 
 /// A pixel's fragments' depths as the label plan's visit hands them
-/// ([`TransparentPass::visit_labels`]): each made on its first read, as [`Depths::of`] makes it,
-/// and kept for the pixel.
+/// ([`TransparentPass::visit_labels`]): made when read, as [`Depths::of`] makes them. Nothing
+/// is kept: the plan reads a fragment's at most once a pixel.
 pub(crate) struct LabelDepths<'p, 'f> {
     producers: &'p [&'p dyn Producer],
     frags: &'p [Fragment<'f>],
     x: u32,
     y: u32,
-    rows: &'p mut Vec<Option<Depths>>,
 }
 
 impl LabelDepths<'_, '_> {
     /// Fragment `i`'s depths.
-    pub(crate) fn of(&mut self, i: usize) -> &Depths {
-        let (producers, f, x, y) = (self.producers, &self.frags[i], self.x, self.y);
-        self.rows[i].get_or_insert_with(|| {
-            count!(LABEL_VISIT_DEPTHS);
-            #[cfg(test)]
-            VISIT_DEPTH_ROWS.set(VISIT_DEPTH_ROWS.get() + 1);
-            Depths::of(producers, f, x, y)
-        })
+    pub(crate) fn of(&self, i: usize) -> Depths {
+        count!(LABEL_VISIT_DEPTHS);
+        #[cfg(test)]
+        VISIT_DEPTH_ROWS.set(VISIT_DEPTH_ROWS.get() + 1);
+        #[cfg(test)]
+        let i = if LABEL_DEPTHS_ASKEW.get() {
+            (i + 1) % self.frags.len()
+        } else {
+            i
+        };
+        Depths::of(self.producers, &self.frags[i], self.x, self.y)
     }
 }
 
@@ -1773,6 +1771,9 @@ thread_local! {
     pub(crate) static OWN_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The fragments' depth rows the visits on this thread made ([`Depths::of`]).
     pub(crate) static VISIT_DEPTH_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A wrong read injected: [`LabelDepths::of`] gives the next fragment's depths.
+    pub(crate) static LABEL_DEPTHS_ASKEW: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 /// Where a pass makes a stroke's own share the pixel's ([`Fragment::own`]): each place it is read.

@@ -33,7 +33,7 @@
 //! never a sheet: a label meeting it is open ([`Open::Label`]). An open pair never moves the
 //! label: only sheets that qualify do.
 
-use crate::composite::{Fragment, Plane, Producer, SAMPLES};
+use crate::composite::{Depths, Fragment, Plane, Producer, SAMPLES};
 use crate::label_class::{self, LabelClass};
 use crate::order::Decided;
 use crate::path::{LayerView, Paths};
@@ -525,88 +525,111 @@ pub fn plan(
         .collect();
     // The order points a fragment holds: a mask's, or a path's point-in-outline test.
     let points = |f: &Fragment, x: u32, y: u32| crate::composite::points_of(producers, f, x, y);
-    // One pixel of a tile: its fragments, and fragment `i`'s depths at the sub-samples and their
-    // bound, read only of a sheet's fill holding a label's order points.
-    let mut read = |x: u32,
-                    y: u32,
-                    frags: &[Fragment<'_>],
-                    depth: &mut dyn FnMut(usize) -> ([f64; SAMPLES], f64)| {
+    // One pixel of a tile: its fragments, and fragment `i`'s depths, read at most once, only of
+    // a sheet's fill holding a label's order points.
+    let mut read = |x: u32, y: u32, frags: &[Fragment<'_>], depth: &dyn Fn(usize) -> Depths| {
+        // The labels read here, each with the order points its records hold, and per sheet met
+        // here, how many of its fills hold each order point.
+        let mut reading: Vec<(u32, u16, BTreeMap<u32, [u32; SAMPLES]>)> = Vec::new();
         for (g, b) in &boxes {
             if x < b[0] || x >= b[2] || y < b[1] || y >= b[3] {
                 continue;
             }
-            let label = &labels[*g as usize];
-            // The order points the label's records hold.
             let mut mask = 0u16;
             for f in frags {
                 if label_of.get(f.order as usize) == Some(&(g + 1)) {
                     mask |= points(f, x, y);
                 }
             }
-            if mask == 0 {
+            if mask != 0 {
+                reading.push((*g, mask, BTreeMap::new()));
+            }
+        }
+        if reading.is_empty() {
+            return;
+        }
+        for (i, f) in frags.iter().enumerate() {
+            let s = if let Some(&(s, _, _)) = open_sheet.get(&f.order) {
+                s
+            } else if is_fill(f)
+                && let Some(&face) = face_at.get(&(f.order, f.sub))
+            {
+                sheet[face as usize]
+            } else {
+                continue;
+            };
+            if f.colour[3] == 0 {
                 continue;
             }
-            // Per sheet met here, how many of its fills hold each order point.
-            let mut held: BTreeMap<u32, [u32; SAMPLES]> = BTreeMap::new();
-            for (i, f) in frags.iter().enumerate() {
-                let s = if let Some(&(s, _, _)) = open_sheet.get(&f.order) {
-                    s
-                } else if is_fill(f)
-                    && let Some(&face) = face_at.get(&(f.order, f.sub))
-                {
-                    sheet[face as usize]
-                } else {
-                    continue;
-                };
-                if f.colour[3] == 0 {
-                    continue;
-                }
+            let at = points(f, x, y);
+            let mut row: Option<Depths> = None;
+            for (g, mask, held) in &mut reading {
+                let label = &labels[*g as usize];
                 let entry = seen.entry((*g, s)).or_default();
                 let count = held.entry(s).or_insert([0; SAMPLES]);
-                let both = points(f, x, y) & mask;
-                let mut keys = None;
+                let both = at & *mask;
                 for k in 0..SAMPLES {
                     if both & (1 << k) == 0 {
                         continue;
                     }
                     entry.overlap = true;
                     count[k] += 1;
-                    let (samples, err) = *keys.get_or_insert_with(|| depth(i));
-                    match compare(samples[k], err, label) {
+                    let d = row.get_or_insert_with(|| depth(i));
+                    match compare(d.samples[k], d.err, label) {
                         Cmp::Nearer => {}
                         Cmp::NotNearer => entry.not_nearer = true,
                         Cmp::Undecided => entry.undecided = true,
                     }
                 }
             }
+        }
+        for (g, _, held) in reading {
             for (s, count) in held {
                 if count.iter().any(|c| *c > 1) {
-                    seen.get_mut(&(*g, s)).expect("seen above").folded = true;
+                    seen.get_mut(&(g, s)).expect("seen above").folded = true;
                 }
             }
         }
     };
     for rect in crate::tiles::tile_rects(width, height) {
-        let meets =
-            |b: &[u32; 4]| b[0] < rect.x1 && rect.x0 < b[2] && b[1] < rect.y1 && rect.y0 < b[3];
-        if !boxes.iter().any(|(_, b)| meets(b)) {
+        // The boxes' part of the tile: no pixel outside every box is visited.
+        let mut keep = crate::composite::Rect {
+            x0: rect.x1,
+            y0: rect.y1,
+            x1: rect.x0,
+            y1: rect.y0,
+        };
+        for (_, b) in &boxes {
+            let (x0, y0, x1, y1) = (
+                b[0].max(rect.x0),
+                b[1].max(rect.y0),
+                b[2].min(rect.x1),
+                b[3].min(rect.y1),
+            );
+            if x0 < x1 && y0 < y1 {
+                keep = crate::composite::Rect {
+                    x0: keep.x0.min(x0),
+                    y0: keep.y0.min(y0),
+                    x1: keep.x1.max(x1),
+                    y1: keep.y1.max(y1),
+                };
+            }
+        }
+        if keep.x0 >= keep.x1 || keep.y0 >= keep.y1 {
             continue;
         }
         let pass = crate::tiles::passes(rect, producers);
         #[cfg(test)]
         if BY_VISIT_PIXELS.get() {
             pass.visit_pixels(rect, |x, y, frags, _, depths| {
-                read(x, y, frags, &mut |i| (depths[i].samples, depths[i].err));
+                read(x, y, frags, &|i| depths[i].clone());
             });
             continue;
         }
         // The label-only visit: no coverage rows, no stroke's share, a fragment's depths only
         // where `read` asks for them.
-        pass.visit_labels(rect, |x, y, frags, depths| {
-            read(x, y, frags, &mut |i| {
-                let d = depths.of(i);
-                (d.samples, d.err)
-            });
+        pass.visit_labels(keep, |x, y, frags, depths| {
+            read(x, y, frags, &|i| depths.of(i));
         });
     }
     // Where a sheet's fill holds the label's projected centre, its colour at the pixel holding the
