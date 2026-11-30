@@ -23,7 +23,8 @@ against a stroke, or another marker; a stroke touching only at its own
 ends (unless the other is text or axis furniture); two strokes drawn along
 each other, or a stroke along a filled shape's own outline; a text drawn
 over a framed image's panel, a label on the picture; and anything with a
-bare image, which is asked only whether it is painted over a text.
+bare image, which is asked only whether it is painted over a text: where
+its pixels lay paint over the text's glyphs.
 
 A contact that overlaps (a stroke whose centre line enters a glyph's ink,
 or anything else past touching) between a text and something drawn after
@@ -81,6 +82,7 @@ from ._geometry import (
     signed_to_outline,
     within,
 )
+from ._picture import paints_over
 from ._rule import Terms
 from ._units import Measured, measured_units
 
@@ -164,6 +166,8 @@ def _pair(
         depth = stroke.reach - measured
         overlaps = measured < 0
     covered = _covering(a, b) if overlaps else None
+    if covered is not None and covered[1].bare and not _painted_over(*covered):
+        covered = None
     if covered is not None:
         text, over = covered
         return _finding(
@@ -393,6 +397,14 @@ def _over_a_panel(a: Measured, b: Measured) -> bool:
         if text.text and panel.unit.framed is not None:
             return text.glyph_top > panel.top
     return False
+
+
+def _painted_over(text: Measured, image: Measured) -> bool:
+    """Whether a bare image lays paint over any of the text's glyphs: its
+    transparent pixels cover nothing (:func:`._picture.paints_over`).
+    """
+    boxes = [glyph.ink_box for glyph in text.glyphs]
+    return any(paints_over(leaf, boxes) for leaf in image.leaves)
 
 
 def _covering(a: Measured, b: Measured) -> tuple[Measured, Measured] | None:

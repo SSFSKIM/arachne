@@ -939,6 +939,33 @@ class BareImageOverText(Scene):
         sweep()
 
 
+def clear_on_top(width: int = 160, height: int = 90) -> np.ndarray:
+    """Opaque grey below, wholly transparent above the middle row."""
+    pixels = np.zeros((height, width, 4), dtype=np.uint8)
+    pixels[height // 2 :] = (120, 120, 120, 255)
+    return pixels
+
+
+class BareImageClearOverText(Scene):
+    """A picture drawn over a text where the picture is transparent: it
+    paints nothing over the glyphs.
+    """
+
+    def construct(self):
+        image = picture(clear_on_top(), height=3.0)
+        self.add(words("underneath", 36).shift(UP * 0.75), image)
+        self.wait(0.25)
+        sweep()
+
+
+class BareImageOpaqueOverText(Scene):
+    def construct(self):
+        image = picture(clear_on_top(), height=3.0)
+        self.add(words("underneath", 36).shift(DOWN * 0.75), image)
+        self.wait(0.25)
+        sweep()
+
+
 class BareImageTouchingASquare(Scene):
     def construct(self):
         image = picture(field(120), height=2.0)
