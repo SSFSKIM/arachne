@@ -20,12 +20,16 @@ from arachne import (
     FieldVectors,
     Formula,
     PlaneWave,
+    StandingWave,
     T,
     X,
     Y,
     cos,
+    exp,
     sin,
+    sqrt,
     vec,
+    where,
 )
 from arachne.fields import ArraySource, CacheSource, Grid
 from arachne.mobject.fields import contours, displaced, lines, picture, vectors
@@ -67,6 +71,47 @@ def test_whether_a_source_s_channel_changes_with_time():
     assert _held(1).time_independent("level")
     assert not _held(3).time_independent("level")
     assert not CacheSource("fixture:moving-bump").time_independent("density")
+
+
+@pytest.mark.parametrize(
+    ("expression", "still"),
+    [
+        (X * X + Y * Y, True),
+        (sqrt(X * X + Y * Y) * cos(X) + 3, True),
+        (where(X > 0, X, -X) * (1 + Y), True),
+        # T anywhere, however deep in a sum or a product.
+        (X + Y * (1 + sin(X * (2 + T))), False),
+        ((X * Y) * cos(1 + (X - 3) * (Y + exp(-T))), False),
+        (T + 0 * X, False),
+        # A wave anywhere, however deep.
+        (X + 2 * (Y * PlaneWave(wavelength=2, speed=1)), False),
+        (1 + 0 * X * StandingWave(wavelength=3, frequency=1), False),
+    ],
+    ids=[
+        "bowl",
+        "functions",
+        "where",
+        "T-deep-in-sum",
+        "T-deep-in-product",
+        "T-alone",
+        "wave-in-product",
+        "wave-times-0",
+    ],
+)
+def test_a_formula_s_channel_is_still_only_where_it_reads_no_time(expression, still):
+    assert Formula(dimension=2, h=expression).time_independent("h") is still
+    # A vector channel is still only where every component is.
+    moving = vec(X, Y * T) if still else vec(X, Y)
+    found = Formula(dimension=2, v=vec(expression, X), w=moving)
+    assert found.time_independent("v") is still
+    assert found.time_independent("w") is not still
+
+
+@pytest.mark.parametrize(
+    ("steps", "still"), [(None, True), (1, True), (2, False), (5, False)]
+)
+def test_an_array_grid_is_still_only_with_one_step_or_none(steps, still):
+    assert _held(steps).time_independent("level") is still
 
 
 def _run(drawing, read) -> int:
