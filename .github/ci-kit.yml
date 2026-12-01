@@ -265,3 +265,13 @@ gates:
       bash gpu/ci/drawer_measure.sh kit none --kit --kit-sizes own,480x270 --stress
       --arms exact,approximate --reps 3 --control none
     timeout: 360
+  # The price of the resolve's per-fragment state on a frame that already passes: the official
+  # arrows at 1080p, three instants, the exact arm timed three times each, run unchanged at the
+  # branch's base and once the state is in storage, on the same runner class.
+  - name: drawer-measure-arrows
+    setup: false
+    on: [dispatch]
+    run: >-
+      bash gpu/ci/drawer_measure.sh arrows arrows --frames 0,50,100 --sizes 1920x1080
+      --arms exact --reps 3 --control none
+    timeout: 240
