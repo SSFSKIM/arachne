@@ -633,6 +633,7 @@ fn _sim(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::fluid::python::PyFluid>()?;
     m.add("CELL_LIMIT", crate::fluid::CELL_LIMIT)?;
     m.add("DIV_TOL", crate::fluid::DIV_TOL)?;
+    m.add("START_RAMP", crate::fluid::START_RAMP)?;
     m.add("FLOW_NON_FINITE", crate::fluid::finding::FLOW_NON_FINITE)?;
     m.add("FLOW_SPEED", crate::fluid::finding::FLOW_SPEED)?;
     m.add("FLOW_DIVERGENCE", crate::fluid::finding::FLOW_DIVERGENCE)?;

@@ -33,7 +33,7 @@ pub const CELL_LIMIT: usize = 65_536;
 /// The most steps a tick may take.
 pub const MAX_SUBSTEPS: u32 = 32;
 /// The version of a fluid's declaration bytes, its own, apart from a world's.
-pub const DECLARATION_LAYOUT: u32 = 1;
+pub const DECLARATION_LAYOUT: u32 = 2;
 /// The fraction of a cell the speed limit may cross in a step (the substep rule's first term).
 pub const CFL: f32 = 0.5;
 /// The largest `viscosity * step / cell^2` (its second term), under the time scheme's 1/8.
@@ -42,6 +42,9 @@ pub const DIFF: f32 = 0.1;
 pub const CYCLES: u32 = 2;
 /// The largest divergence a tick may leave, as `max |div| * cell / speed`, before it is found.
 pub const DIV_TOL: f32 = 2e-4;
+/// The ticks a start from rest takes to bring its sides' motions up to their declared speeds
+/// (a half-cosine over the lead's first ticks, never past it).
+pub const START_RAMP: u32 = 15;
 /// The units of the rows: the velocity's and the dye's.
 pub const UNITS: (&str, &str) = ("u/s", "1");
 /// The toolchain, target and target features this crate was compiled with (build.rs).
@@ -111,6 +114,8 @@ pub struct Settings {
     pub cycles: u32,
     /// The largest divergence a tick may leave, as `max |div| * cell / speed`.
     pub tolerance: f32,
+    /// The ticks of a start from rest's ramp; 0 for none.
+    pub ramp: u32,
 }
 
 impl Default for Settings {
@@ -120,6 +125,7 @@ impl Default for Settings {
             diff: DIFF,
             cycles: CYCLES,
             tolerance: DIV_TOL,
+            ramp: START_RAMP,
         }
     }
 }
@@ -681,6 +687,7 @@ fn declare(spec: &Spec, substeps: u32) -> Vec<u8> {
     w.f32(s.diff);
     w.u32(s.cycles);
     w.f32(s.tolerance);
+    w.u32(s.ramp);
     for side in &spec.sides {
         match side {
             Side::Wall { speed } => {
@@ -766,6 +773,12 @@ pub struct Fluid {
     settings: Settings,
     sides: [Side; 4],
     lead: u32,
+    /// The ticks the sides' motions take to reach their declared speeds: the settings' ramp
+    /// cut to the lead for a start from rest, 0 for a start in motion or with no lead.
+    ramp: u32,
+    /// The fraction of the declared side speeds at the end of the last step, which the next
+    /// step's momentum starts from.
+    scale: f32,
 
     u: Vec<f32>,
     v: Vec<f32>,
@@ -1244,6 +1257,11 @@ impl Fluid {
         }
 
         let dt = (1.0 / 60.0 / substeps as f64) as f32;
+        let ramp = if spec.velocity.is_none() {
+            spec.settings.ramp.min(spec.lead)
+        } else {
+            0
+        };
         let mut f = Fluid {
             nx,
             ny,
@@ -1259,6 +1277,9 @@ impl Fluid {
             settings: spec.settings,
             sides: spec.sides,
             lead: spec.lead,
+            ramp,
+            // The projected start of a ramped flow sees its sides at rest.
+            scale: if ramp > 0 { 0.0 } else { 1.0 },
             u,
             v,
             dye,
@@ -1448,6 +1469,12 @@ impl Fluid {
         self.divergence
     }
 
+    /// The fraction of the declared side speeds the last step ended at: 0 at a ramped start, 1
+    /// once its ramp is over and throughout a flow that is not ramped.
+    pub fn ramp_fraction(&self) -> f32 {
+        self.scale
+    }
+
     /// The largest speed of a cell at the last tick; NaN once the state is not finite.
     pub fn max_speed(&self) -> f32 {
         self.max_speed
@@ -1476,14 +1503,31 @@ impl Fluid {
         &self.finding_values
     }
 
+    /// The fraction of the declared side speeds at the end of step `m` of the tick from
+    /// `self.tick`: `(1 - cos(pi t / ramp)) / 2` at `t` ticks into the lead, 1 from `ramp` on.
+    /// Evaluated per step, so that no step's sides jump by more than a step's share of the
+    /// ramp; `libm`'s `cos`, the crate's own pure-Rust one, gives every system the same bits.
+    fn ramp_at(&self, m: u32) -> f32 {
+        let steps = self.ramp as u64 * self.substeps as u64;
+        let at = self.tick * self.substeps as u64 + m as u64 + 1;
+        if at >= steps {
+            return 1.0;
+        }
+        let x = std::f64::consts::PI * at as f64 / steps as f64;
+        ((1.0 - libm::cos(x)) / 2.0) as f32
+    }
+
     /// One tick: `substeps` steps, then the checks. A fluid whose state is not finite computes
     /// nothing more.
     pub fn step(&mut self) {
         if !self.broken {
-            for _ in 0..self.substeps {
+            for m in 0..self.substeps {
+                // The momentum at the step's start, its sides at the start's speeds; the new
+                // faces set and projected at its end's.
                 self.fill_ghosts();
                 self.tendencies();
                 self.predict();
+                self.scale = self.ramp_at(m);
                 self.set_sides();
                 self.project(self.settings.cycles);
                 self.carry_dye();
@@ -1617,8 +1661,8 @@ impl Fluid {
     /// The declaration bytes: everything the fluid was given, in a fixed order (layout
     /// [`DECLARATION_LAYOUT`]): the layout; the cell counts, the cell, the origin; the viscosity,
     /// the reference speed and length, the speed limit; the settings (the substeps, `cfl`,
-    /// `diff`, the cycles, the tolerance); the four sides; each obstacle; each dye region and
-    /// its value; the start in motion, if any; the lead.
+    /// `diff`, the cycles, the tolerance, the start ramp); the four sides; each obstacle; each dye
+    /// region and its value; the start in motion, if any; the lead.
     pub fn declaration_bytes(&self) -> &[u8] {
         &self.declaration
     }
@@ -1627,14 +1671,15 @@ impl Fluid {
     /// build, and the stored type.
     pub fn identity(&self) -> Identity {
         let version = env!("CARGO_PKG_VERSION");
-        let (substeps, cycles) = (self.substeps, self.settings.cycles);
+        let (substeps, cycles, ramp) = (self.substeps, self.settings.cycles, self.settings.ramp);
         Identity {
             producer: "arachne-sim".into(),
             producer_version: version.into(),
             solver: "arachne-sim".into(),
             solver_version: version.into(),
             integrator: format!(
-                "fluid: upwind3, tvd dye, ab2, {substeps} substeps, multigrid {cycles} cycles"
+                "fluid: upwind3, tvd dye, ab2, {substeps} substeps, multigrid {cycles} cycles, \
+                 start ramp {ramp} ticks"
             ),
             build: BUILD.into(),
             features: vec!["f32".into()],
@@ -1736,11 +1781,12 @@ impl Fluid {
     /// The ghost values outside each side, from the side's kind.
     fn fill_ghosts(&mut self) {
         let (nx, ny, w) = (self.nx, self.ny, self.w);
+        let scale = self.scale;
         let u = &mut self.u;
         let v = &mut self.v;
         // Left and right: the x velocity is normal, the y velocity tangential.
         for (s, side) in self.sides.iter().enumerate().take(BOTTOM) {
-            let (normal, tangent) = rules(side);
+            let (normal, tangent) = rules(side, scale);
             for j in 0..ny {
                 let b = (j + G) * w + G + if s == LEFT { 0 } else { nx };
                 if s == LEFT {
@@ -1761,7 +1807,7 @@ impl Fluid {
         }
         // Bottom and top, across every column ghosts included: the y velocity is normal.
         for (s, side) in self.sides.iter().enumerate().skip(BOTTOM) {
-            let (normal, tangent) = rules(side);
+            let (normal, tangent) = rules(side, scale);
             for c in 0..w {
                 if s == BOTTOM {
                     let b = G * w + c;
@@ -1872,10 +1918,12 @@ impl Fluid {
         self.started = true;
     }
 
-    /// The velocity normal to each side: zero through a wall, the inflow's speed, and on an
-    /// outflow the face inside it, then one velocity added per set to balance its inflow.
+    /// The velocity normal to each side: zero through a wall, the inflow's speed (at the start
+    /// ramp's fraction), and on an outflow the face inside it, then one velocity added per set
+    /// to balance its inflow.
     fn set_sides(&mut self) {
         let (nx, ny, w) = (self.nx, self.ny, self.w);
+        let scale = self.scale;
         for (s, side) in self.sides.iter().enumerate() {
             let along = if s < BOTTOM { ny } else { nx };
             for n in 0..along {
@@ -1888,7 +1936,7 @@ impl Fluid {
                 let a = if s < BOTTOM { &mut self.u } else { &mut self.v };
                 a[index] = match side {
                     Side::Wall { .. } | Side::Slip => 0.0,
-                    Side::Inflow { speed, .. } => inward * speed,
+                    Side::Inflow { speed, .. } => inward * speed * scale,
                     Side::Outflow => a[inner],
                 };
             }
@@ -1902,15 +1950,17 @@ impl Fluid {
                 let a = if f.vertical { &self.u } else { &self.v };
                 out += (f.outward * a[f.index]) as f64;
             }
-            let add = ((set.inflow - out) / set.outflow.len() as f64) as f32;
+            let inflow = set.inflow * scale as f64;
+            let add = ((inflow - out) / set.outflow.len() as f64) as f32;
             let mut after = 0.0f64;
             for f in &set.outflow {
                 let a = if f.vertical { &mut self.u } else { &mut self.v };
                 a[f.index] += f.outward * add;
                 after += (f.outward * a[f.index]) as f64;
             }
-            let off = (after - set.inflow).abs() / set.inflow;
-            self.balance = self.balance.max(off);
+            if inflow > 0.0 {
+                self.balance = self.balance.max((after - inflow).abs() / inflow);
+            }
         }
     }
 
@@ -2220,9 +2270,10 @@ enum Tangent {
     Flat,
 }
 
-fn rules(side: &Side) -> (Normal, Tangent) {
+/// A side's ghost rules, its wall's speed at `scale` of the declared one.
+fn rules(side: &Side, scale: f32) -> (Normal, Tangent) {
     match side {
-        Side::Wall { speed } => (Normal::Odd, Tangent::Moving(*speed)),
+        Side::Wall { speed } => (Normal::Odd, Tangent::Moving(*speed * scale)),
         Side::Slip => (Normal::Odd, Tangent::Even),
         Side::Inflow { .. } => (Normal::Flat, Tangent::Odd),
         Side::Outflow => (Normal::Flat, Tangent::Flat),

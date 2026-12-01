@@ -1,12 +1,15 @@
 //! The probe's fluid: a small flow from literal numbers that uses every part a fluid is given (a
 //! banded inflow, an outflow, a moving wall and a slip side; obstacles of each shape kind, turned;
 //! painted dye; a start in motion; a lead), whose flow bytes (the rows, without the build's
-//! identity) it prints the digest of.
+//! identity) it prints the digest of; and the same flow started from rest, its lead longer than
+//! the start ramp, so that the ramp's numbers are compared too.
 
 use arachne_sim::ShapeKind;
-use arachne_sim::fluid::{Fluid, Region, Settings, Side, Spec};
+use arachne_sim::fluid::{Fluid, Region, START_RAMP, Settings, Side, Spec};
 
 pub const ROWS: usize = 120;
+/// The rows of the flow started from rest.
+pub const RAMPED_ROWS: usize = 40;
 
 pub fn spec() -> Spec {
     let (nx, ny) = (32usize, 16usize);
@@ -73,4 +76,21 @@ pub fn spec() -> Spec {
 pub fn flow() -> Vec<u8> {
     let mut fluid = Fluid::new(spec()).expect("the probe's fluid");
     fluid.flow_bytes(ROWS).expect("the probe's bake")
+}
+
+/// The probe's fluid started from rest, with a lead four ticks longer than the start ramp: its
+/// inflow and its moving wall are brought up by the ramp.
+pub fn ramped_spec() -> Spec {
+    Spec {
+        velocity: None,
+        lead: START_RAMP + 4,
+        ..spec()
+    }
+}
+
+pub fn ramped() -> Vec<u8> {
+    let mut fluid = Fluid::new(ramped_spec()).expect("the probe's ramped fluid");
+    fluid
+        .flow_bytes(RAMPED_ROWS)
+        .expect("the probe's ramped bake")
 }

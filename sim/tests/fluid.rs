@@ -14,8 +14,8 @@ use std::f64::consts::PI;
 
 use arachne_sim::ShapeKind;
 use arachne_sim::fluid::{
-    CELL_LIMIT, CFL, DECLARATION_LAYOUT, DIFF, DIV_TOL, Fluid, MAX_SUBSTEPS, Region, Settings,
-    Side, Spec, finding,
+    CELL_LIMIT, CFL, DECLARATION_LAYOUT, DIFF, DIV_TOL, Fluid, MAX_SUBSTEPS, Region, START_RAMP,
+    Settings, Side, Spec, finding,
 };
 use common::{TICK, f, report};
 
@@ -547,7 +547,7 @@ fn the_declaration_bytes_hold_every_number_given() {
         "the layout leads"
     );
     type Change = fn(&mut Spec);
-    let changes: [(&str, Change); 20] = [
+    let changes: [(&str, Change); 21] = [
         ("cells", |s| {
             s.cells = [40, 16];
             s.velocity = Some((vec![1.0; 41 * 16], vec![0.0; 40 * 17]));
@@ -562,6 +562,7 @@ fn the_declaration_bytes_hold_every_number_given() {
         ("diff", |s| s.settings.diff = 0.09),
         ("cycles", |s| s.settings.cycles = 3),
         ("tolerance", |s| s.settings.tolerance = 1e-3),
+        ("the start ramp", |s| s.settings.ramp = START_RAMP + 1),
         ("a wall's speed", |s| s.sides[2] = Side::Wall { speed: 0.5 }),
         ("a side's kind", |s| s.sides[3] = Side::Wall { speed: 0.0 }),
         ("a band", |s| {
@@ -772,7 +773,10 @@ fn the_content_bytes_are_the_record_s_canonical_layout() {
     let steps = fl.substeps();
     assert_eq!(
         id.integrator,
-        format!("fluid: upwind3, tvd dye, ab2, {steps} substeps, multigrid 2 cycles")
+        format!(
+            "fluid: upwind3, tvd dye, ab2, {steps} substeps, multigrid 2 cycles, start ramp \
+             {START_RAMP} ticks"
+        )
     );
 
     let at = &mut 0;
@@ -953,9 +957,10 @@ fn lid(limit: f32, tolerance: f32, lead: u32) -> Spec {
     }
 }
 
-/// The lid's speed and divergence at each tick, from the declaration, read as it steps.
-fn readings(ticks: usize, limit: f32, tolerance: f32) -> Vec<(f32, f32)> {
-    let mut fl = fluid(lid(limit, tolerance, 0));
+/// The lid's speed and divergence at each tick, from the declaration, read as it steps; with
+/// `lead`, the lead's start ramp.
+fn readings(ticks: usize, limit: f32, tolerance: f32, lead: u32) -> Vec<(f32, f32)> {
+    let mut fl = fluid(lid(limit, tolerance, lead));
     let mut out = vec![(fl.max_speed(), fl.divergence())];
     for _ in 0..ticks {
         fl.step();
@@ -967,7 +972,7 @@ fn readings(ticks: usize, limit: f32, tolerance: f32) -> Vec<(f32, f32)> {
 #[test]
 fn a_speed_over_the_limit_is_found_at_each_tick_it_rises_above_it() {
     let (limit, rows) = (0.4, 120);
-    let seen = readings(rows - 1, limit, 1.0);
+    let seen = readings(rows - 1, limit, 1.0, 0);
     let mut expected = Vec::new();
     for t in 0..rows {
         let above = seen[t].0 > limit;
@@ -996,7 +1001,7 @@ fn a_speed_over_the_limit_is_found_at_each_tick_it_rises_above_it() {
 #[test]
 fn a_speed_over_the_limit_in_the_lead_is_found_at_row_0_once_at_its_worst() {
     let (limit, lead) = (0.4, 120u32);
-    let seen = readings(lead as usize + 10, limit, 1.0);
+    let seen = readings(lead as usize + 10, limit, 1.0, lead);
     let lead_ticks = &seen[..lead as usize];
     let worst = (0..lead as usize)
         .filter(|&t| lead_ticks[t].0 > limit)
@@ -1030,7 +1035,7 @@ fn a_speed_over_the_limit_in_the_lead_is_found_at_row_0_once_at_its_worst() {
 #[test]
 fn a_divergence_over_the_tolerance_is_found_at_the_tick_it_rises_above_it() {
     let tolerance = 1e-12;
-    let seen = readings(30, 10.0, tolerance);
+    let seen = readings(30, 10.0, tolerance, 0);
     let first = seen
         .iter()
         .position(|r| r.1 > tolerance)
@@ -1252,4 +1257,211 @@ fn the_flow_past_a_round_obstacle_sheds_eddies_at_a_reynolds_number_of_150() {
         "found {:?}",
         w.fluid.findings()
     );
+}
+
+#[test]
+fn a_start_from_rest_brings_its_sides_up_by_a_half_cosine_over_the_lead() {
+    let ramped = |lead: u32| {
+        fluid(Spec {
+            lead,
+            ..channel(region(cuboid(0.125, 0.125), 1.0, 0.5))
+        })
+    };
+    let r = START_RAMP;
+    let mut fl = ramped(2 * r);
+    assert_eq!((fl.ramp_fraction(), fl.max_speed()), (0.0, 0.0));
+    let mut seen = vec![fl.ramp_fraction()];
+    for k in 1..=2 * r {
+        fl.step();
+        let s = fl.ramp_fraction();
+        seen.push(s);
+        if k >= r {
+            assert_eq!(s, 1.0, "tick {k} of a ramp of {r}");
+        } else {
+            let expected = (1.0 - libm::cos(PI * k as f64 / r as f64)) / 2.0;
+            assert!(
+                (s as f64 - expected).abs() <= 1e-6,
+                "tick {k}: {s} against {expected}"
+            );
+        }
+    }
+    println!(
+        "a start from rest, a ramp of {r} in a lead of {}: {seen:?}",
+        2 * r
+    );
+    assert!(seen.windows(2).all(|p| p[1] >= p[0]));
+
+    // A lead shorter than the ramp is ramped whole.
+    let mut short = ramped(3);
+    short.step();
+    assert!((short.ramp_fraction() - 0.25).abs() <= 1e-6);
+    short.step();
+    short.step();
+    assert_eq!(short.ramp_fraction(), 1.0);
+
+    // Not ramped: no lead, a start in motion, a ramp of 0.
+    let unramped = [
+        ("no lead", ramped(0)),
+        ("a start in motion", fluid(everything())),
+        (
+            "a ramp of 0",
+            fluid(Spec {
+                lead: 10,
+                settings: Settings {
+                    ramp: 0,
+                    ..Settings::default()
+                },
+                ..channel(region(cuboid(0.125, 0.125), 1.0, 0.5))
+            }),
+        ),
+    ];
+    for (what, fl) in unramped {
+        assert_eq!(fl.ramp_fraction(), 1.0, "{what}");
+    }
+
+    // The probe's ramped case starts from rest with a lead past the ramp, so every system
+    // compares the ramp's numbers.
+    let spec = probe::ramped_spec();
+    assert!(spec.velocity.is_none() && spec.lead > START_RAMP);
+    assert_eq!(fluid(spec).ramp_fraction(), 0.0);
+    let n = 32 * 16;
+    // "dye", its row's shape, "velocity", its row's shape, then the numbers.
+    let head = 3 + 2 * 4 + 8 + 3 * 4;
+    assert_eq!(probe::ramped().len(), head + 4 * probe::RAMPED_ROWS * n * 3);
+}
+
+/// A stream switched on from rest at 1 u/s past a box turned 0.25 rad, at a Reynolds number of
+/// 128, with banded dye, a lid moving at 0.25 along the top and a lead of 15 ticks; its start
+/// ramp `ramp` ticks.
+fn switched_on(ramp: u32) -> Spec {
+    Spec {
+        cells: [128, 64],
+        cell: 0.0625,
+        origin: [-4.0, -2.0],
+        viscosity: 0.003_906_25,
+        speed: 1.0,
+        length: 0.5,
+        speed_limit: 2.0,
+        sides: [
+            Side::Inflow {
+                speed: 1.0,
+                dye: vec![[-0.5, 0.0, 1.0], [0.0, 0.5, 0.5]],
+            },
+            Side::Outflow,
+            Side::Slip,
+            Side::Wall { speed: 0.25 },
+        ],
+        obstacles: vec![Region {
+            kind: cuboid(0.25, 0.375),
+            position: [-2.0, 0.125],
+            angle: 0.25,
+        }],
+        dye: vec![(
+            Region {
+                kind: ShapeKind::ConvexHull {
+                    points: vec![0.5, -1.5, 1.5, -1.5, 1.0, -0.75],
+                },
+                position: [0.0, 0.0],
+                angle: 0.0,
+            },
+            0.25,
+        )],
+        velocity: None,
+        lead: 15,
+        settings: Settings {
+            ramp,
+            ..Settings::default()
+        },
+    }
+}
+
+/// The largest (value, tick) of `xs`, ticks counted from `first`.
+fn peak(xs: &[f32], first: i64) -> (f32, i64) {
+    let mut best = (f32::NEG_INFINITY, first);
+    for (t, &x) in xs.iter().enumerate() {
+        if x > best.0 {
+            best = (x, first + t as i64);
+        }
+    }
+    best
+}
+
+#[test]
+fn a_stream_switched_on_from_rest_past_a_turned_box_finds_nothing_with_the_start_ramp() {
+    // Its lead and the 301 rows of 5 s of stay (ticks 0 to 300); a ramp of 0 is the impulsive
+    // start, the control.
+    let stay = 5 * 60 + 1;
+    let mut found_at = Vec::new();
+    for ramp in [0, 8, 15] {
+        let mut fl = fluid(switched_on(ramp));
+        let lead = fl.lead() as i64;
+        let (mut speeds, mut divergences) = (vec![fl.max_speed()], vec![fl.divergence()]);
+        for _ in 0..lead as usize + stay - 1 {
+            fl.step();
+            speeds.push(fl.max_speed());
+            divergences.push(fl.divergence());
+        }
+        let n = lead as usize;
+        let join = |xs: Vec<String>| xs.join(" ");
+        let speed_curve = join(speeds[..=n].iter().map(|x| format!("{x:.4}")).collect());
+        let divergence_curve = join(
+            divergences[..=n]
+                .iter()
+                .map(|x| format!("{x:.2e}"))
+                .collect(),
+        );
+        let (sl, tl) = peak(&speeds[..=n], -lead);
+        let (dl, ul) = peak(&divergences[..=n], -lead);
+        let (ss, ts) = peak(&speeds[n..], 0);
+        let (ds, us) = peak(&divergences[n..], 0);
+        println!(
+            "start ramp {ramp}: by tick from -{lead} to 0, largest speed [{speed_curve}]; \
+             divergence [{divergence_curve}]; \
+             largest in the lead and at row 0: speed {sl:.4} at tick {tl}, divergence {dl:.3e} \
+             at tick {ul}; in the stay: speed {ss:.4} at row {ts}, divergence {ds:.3e} at row \
+             {us}; found {:?} valued {:?}",
+            fl.findings(),
+            fl.finding_values()
+        );
+        found_at.push((ramp, fl.findings().to_vec()));
+    }
+    let of = |r: u32| {
+        &found_at
+            .iter()
+            .find(|(ramp, _)| *ramp == r)
+            .expect("measured")
+            .1
+    };
+    assert!(!of(0).is_empty(), "the impulsive start found nothing");
+    // The default is the shorter of the two candidates that finds nothing.
+    let clean = [8, 15].into_iter().find(|&r| of(r).is_empty());
+    assert_eq!(
+        clean,
+        Some(START_RAMP),
+        "the first clean ramp of 8 and 15 is {clean:?}; 8 found {:?}, 15 found {:?}",
+        of(8),
+        of(15)
+    );
+}
+
+#[test]
+fn a_ramped_start_s_first_step_moves_its_momentum_at_the_start_s_speeds() {
+    // A lid cavity from rest whose tick is one step: the step's momentum sees the lid at rest,
+    // the start's speed, so nothing moves until the next; a lid that already moved in it would
+    // drive the flow below it at once.
+    let mut spec = lid(0.5, 1.0, START_RAMP);
+    spec.viscosity = 0.001;
+    let mut fl = fluid(spec);
+    assert_eq!(fl.substeps(), 1, "a tick of one step");
+    fl.step();
+    let first = fl.max_speed();
+    fl.step();
+    let second = fl.max_speed();
+    println!(
+        "a ramped lid, one step a tick: largest speed {first} after the first, {second} after \
+         the second, the lid at {} of its speed",
+        fl.ramp_fraction()
+    );
+    assert_eq!(first, 0.0, "the first step moved the flow");
+    assert!(second > 0.0, "the lid never moved the flow");
 }
