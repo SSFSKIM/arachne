@@ -56,6 +56,14 @@ def test_a_finding_may_be_lowered_to_a_note_and_never_raised():
         Finding("motion.jump", None, None, severity="error")
 
 
+def test_a_finding_may_carry_a_severity_its_code_lowers_to_and_no_other():
+    assert Finding("occlusion.glyph", None, None, severity="warning").severity == (
+        "warning"
+    )
+    with pytest.raises(ValueError, match="overlap.text"):
+        Finding("overlap.text", None, None, severity="warning")
+
+
 def test_a_finding_carries_only_its_code_s_detail_fields():
     Finding("motion.jump", None, None, detail={"side": "after"})
     with pytest.raises(ValueError, match="colour"):

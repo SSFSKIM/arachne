@@ -154,6 +154,39 @@ def test_a_bare_image_painted_over_a_text_covers_it(run):
     assert [o.kind for o in found.objects] == ["Text", "ImageMobject"]
 
 
+def test_a_bare_image_s_cover_is_a_warning_and_says_all_it_says(run):
+    [found] = run("BareImageOverText").findings
+    assert (found.code, found.severity) == ("occlusion.glyph", "warning")
+    assert set(found.detail) == {"covered"}
+    assert found.detail["covered"] > 0
+    assert found.message.startswith("text 'underneath' is drawn under ImageMobject")
+
+
+def test_a_bare_image_held_over_a_text_is_a_held_warning(run):
+    found = [f for f in run("HoldBareImageParkedOverALabel").findings if f.held]
+    assert [(f.code, f.severity) for f in found] == [("occlusion.glyph", "warning")]
+    [held] = found
+    assert held.t_end - held.t_start >= 1
+    assert [o.kind for o in held.objects] == ["Text", "ImageMobject"]
+    assert "covered" in held.detail
+    assert held.message.startswith("on screen ")
+    assert "text 'underneath' is drawn under ImageMobject" in held.message
+
+
+def test_a_retrieved_image_s_cover_stays_an_error(run):
+    [found] = [
+        f
+        for f in run("RetrievedBareImageOverText").findings
+        if f.code == "occlusion.glyph"
+    ]
+    assert found.severity == "error"
+
+
+def test_a_shape_s_cover_stays_an_error(run):
+    [found] = run("FilledSquareOverText").findings
+    assert (found.code, found.severity) == ("occlusion.glyph", "error")
+
+
 def test_a_bare_image_covers_a_text_only_where_its_pixels_paint(run):
     assert run("BareImageClearOverText").findings == ()
     assert [f.code for f in run("BareImageOpaqueOverText").findings] == [
