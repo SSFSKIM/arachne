@@ -441,12 +441,22 @@ _TABLE = (
         " declared limit, which sits below the solver's own cap, so that motion"
         " the solver scaled down to its cap is always found (capped, with the"
         " cap; its value then a lower bound: it reached at least that); found at"
-        " the tick it happened, in the record's bake",
+        " the tick it happened, in the record's bake. Or a simulated flow left"
+        " what its solver computes: its state went non-finite (flow_non_finite,"
+        " refused as the fluid enters, so nothing of it is kept), its speed rose"
+        " above its declared speed_limit (flow_speed), or the divergence its"
+        " projection left rose above the solver's tolerance (flow_divergence),"
+        " each kept at the row of its tick, one found in the flow's lead at its"
+        " first row; a flow's tick is a scene tick, the lead's before its first",
         "Find what drives the body too hard (a force that grows without bound,"
         " two attracting bodies that meet, a joint or spring too stiff or too"
         " soft for the tick) and calm it; or, for motion that is meant to be"
         " that fast, raise the world's speed_limit or angular_speed_limit, to a"
-        " value strictly below the solver's cap.",
+        " value strictly below the solver's cap. For a flow: if it is meant to"
+        " be that fast, raise the fluid's speed_limit; otherwise slow what"
+        " drives it, raise its viscosity or make its cells finer; a flow the"
+        " solver does not hold is computed by another program and imported as a"
+        " simulation (a cache).",
         ("tick", "signal", "value", "limit", "capped", "cap"),
     ),
     Code(
@@ -568,6 +578,32 @@ _TABLE = (
         "Leave a cache's files as they are while a scene reads them; to change a"
         " cache, write it as a new version of the asset and admit it again.",
         ("asset", "file", "expected", "found"),
+    ),
+    Code(
+        "sim.grid_limit",
+        "error",
+        "GridLimit",
+        "a fluid is larger than the solver computes: more cells than its limit"
+        " (which cells), or a stay whose bake would take the record's fluid"
+        " contents, each distinct content once, past their bound (which bytes);"
+        " raised where the fluid is declared, or, for the record's bound, where"
+        " it enters the scene, before anything is computed",
+        "Make the cells larger or the region smaller, or shorten the fluid's"
+        " duration; a flow finer or longer than the solver holds is computed by"
+        " another program and imported as a simulation (a cache).",
+        ("which", "cells", "ticks", "bytes", "limit"),
+    ),
+    Code(
+        "sim.flow_unsupported",
+        "error",
+        "FlowUnsupported",
+        "a fluid declares what its solver does not compute: a third dimension,"
+        " a free surface or a second fluid; the solver computes one"
+        " incompressible fluid in the plane; raised where the fluid is declared",
+        "Declare the flow in the plane, of one fluid filling its region; a flow"
+        " in three dimensions, with a free surface or of two fluids is computed"
+        " by another program and imported as a simulation (a cache).",
+        ("feature",),
     ),
 )
 

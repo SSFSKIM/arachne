@@ -29,10 +29,11 @@ class RaisedFinding(Exception):
 
     ``what`` says what is wrong, in this case; it defaults to the code's
     meaning. ``detail`` holds fields the code declares, and only those.
+    ``fix`` says how to fix this case; it defaults to the code's fix.
     ``line`` is the scene file's line that asked for what is refused, when
     the raiser knows it; else the server finds it from the traceback.
 
-    ``str(error)`` is ``"<code>: <what is wrong>. <the code's fix>"``.
+    ``str(error)`` is ``"<code>: <what is wrong>. <its fix>"``.
     """
 
     def __init__(
@@ -42,6 +43,7 @@ class RaisedFinding(Exception):
         *,
         detail: Mapping[str, Any] | None = None,
         line: int | None = None,
+        fix: str | None = None,
     ) -> None:
         entry = _code(code)
         detail = dict(detail or {})
@@ -57,7 +59,7 @@ class RaisedFinding(Exception):
         self.line = line
         self.severity = entry.severity
         self.cls = entry.cls
-        self.fix = entry.fix
+        self.fix = entry.fix if fix is None else fix
         super().__init__(f"{code}: {self.what}. {self.fix}")
 
     def finding(self, line: int | None = None) -> dict[str, Any]:
