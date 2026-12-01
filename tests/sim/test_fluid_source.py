@@ -1,8 +1,9 @@
 """A fluid as a source: its bake read through a gridded source of the field
 drawings (:class:`~arachne.fields.BakeSource`), shown by a colour picture of
-its dye and by arrows of its velocity, and read by the point query; the two
-pairs of ranges a drawing takes; a drawing that outlasts the stay; the same
-frames at two frame rates and drawn by workers.
+its dye, by arrows, field lines and a displaced line of its velocity and by
+level curves of its dye, and read by the point query; the two pairs of
+ranges a drawing takes; a drawing that outlasts the stay; the same frames at
+two frame rates and drawn by workers.
 """
 
 from __future__ import annotations
@@ -149,8 +150,9 @@ def test_a_picture_over_inexact_edges_reads_each_cell_at_its_centre(opened):
 # The point query
 
 
-def test_a_query_reads_the_bake_at_a_centre_and_between_four(opened):
-    session = opened("Shown")
+@pytest.mark.parametrize("scene", ["Shown", "Traced"])
+def test_a_query_reads_the_bake_at_a_centre_and_between_four(opened, scene):
+    session = opened(scene)
     flow = session.module.MADE["stream"]
     grid = flow.source.grid
     row = _row(session, flow, 2)
@@ -207,10 +209,21 @@ def test_a_query_is_outside_past_the_grid_and_past_the_stay(opened):
         assert (late.result, late.why) == ("outside", "time")
 
 
-def test_a_drawing_that_outlasts_the_stay_is_refused_naming_its_range(opened):
-    # Shown past its stay, the picture's finding is recorded, the record kept
+@pytest.mark.parametrize(
+    ("scene", "name", "kind"),
+    [
+        ("Outlasting", "picture", "FieldPicture"),
+        ("OutlastingLines", "lines", "FieldLines"),
+        ("OutlastingContours", "contours", "FieldContours"),
+        ("OutlastingDisplaced", "displaced", "Displaced"),
+    ],
+)
+def test_a_drawing_that_outlasts_the_stay_is_refused_naming_its_range(
+    opened, scene, name, kind
+):
+    # Shown past its stay, the drawing's finding is recorded, the record kept
     # whole, and no frame of the scene drawn.
-    session = opened("Outlasting")
+    session = opened(scene)
     (finding,) = (
         found
         for call in session.record.bridge.calls
@@ -220,6 +233,8 @@ def test_a_drawing_that_outlasts_the_stay_is_refused_naming_its_range(opened):
         if found.code == "field.outside"
     )
     assert finding.severity == "error"
+    assert finding.detail["subject"] == _id(session, session.module.SHOWN[name])
+    assert f"a {kind} would show its source at source time" in finding.message
     assert finding.detail["why"] == "time"
     assert finding.detail["span"] == [0.0, 1.0]
     assert "outside the source's time, from 0 s to 1 s" in finding.message
@@ -292,6 +307,43 @@ def test_an_arrow_shows_the_velocity_at_its_foot(opened):
     feet = row["velocity"][::8, ::8]
     assert drawn == int(np.count_nonzero(np.linalg.norm(feet, axis=-1)))
     assert drawn > 100
+
+
+def test_lines_level_curves_and_a_displaced_line_of_a_fluid_take_the_inner_ranges(
+    opened,
+):
+    # Each is made of the fluid's source over the span between its outermost
+    # centres; made over the region's edges, it would read half a cell
+    # outside, and is refused where it is made.
+    session = opened("Traced")
+    flow = session.module.MADE["stream"]
+    (x0, x1), (y0, y1) = flow.inner_x_range, flow.inner_y_range
+    assert sorted(session.module.REFUSED) == sorted(fluid_scenes.TRACED_COLOURS)
+    for name in fluid_scenes.TRACED_COLOURS:
+        drawing = session.module.SHOWN[name]
+        assert drawing.source.key == flow.source.key, name
+        refused = session.module.REFUSED[name]
+        assert refused.code == "field.outside", name
+        assert refused.detail["why"] == "domain", name
+        assert refused.detail["domain"] == [[x0, y0], [x1, y1]], name
+
+
+def test_lines_level_curves_and_a_displaced_line_of_a_fluid_draw(opened):
+    # Each drawing's own colour is drawn within its box: red lines, green
+    # level curves, a blue line.
+    session = opened("Traced", size=LARGE)
+    t = F(2)
+    pixels = np.asarray(session.frame(t).convert("RGBA"))[..., :3].astype(int)
+    nodes = {node.id: node for node in session.state_at(t).nodes}
+    for name, colour in fluid_scenes.TRACED_COLOURS.items():
+        # The one channel of the colour at full intensity.
+        channel = [colour[1:3], colour[3:5], colour[5:7]].index("FF")
+        node = nodes[_id(session, session.module.SHOWN[name])]
+        left, top, right, bottom = (int(round(v)) for v in node.screen_box)
+        region = pixels[top : bottom + 1, left : right + 1].reshape(-1, 3)
+        others = np.delete(region, channel, axis=1)
+        own = (region[:, channel] > 200) & (others < 80).all(axis=1)
+        assert int(own.sum()) > 100, (name, int(own.sum()))
 
 
 def test_an_instant_two_frame_rates_share_draws_the_same_bytes(opened):

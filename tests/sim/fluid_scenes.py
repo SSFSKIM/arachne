@@ -14,7 +14,18 @@ import tracemalloc
 import numpy as np
 from PIL.Image import Resampling
 
-from arachne import FieldPicture, FieldVectors, ScaleColoring, Scene, Square
+from arachne import (
+    Displaced,
+    FieldContours,
+    FieldLines,
+    FieldPicture,
+    FieldVectors,
+    Line,
+    ScaleColoring,
+    Scene,
+    Square,
+)
+from arachne.lint.raised import RaisedFinding
 from arachne.simulation import BoxShape, HullShape
 from arachne.simulation.fluid import Fluid, Inflow, Outflow, Slip, Wall
 
@@ -27,6 +38,9 @@ READ: dict[str, object] = {}
 #: The peak of traced memory across the entry of :class:`Measured`'s fluid,
 #: and its content's bytes.
 PEAK: dict[str, int] = {}
+#: What refused each drawing :class:`Traced` first made over its fluid's
+#: edges, by the drawing's name.
+REFUSED: dict[str, RaisedFinding] = {}
 
 
 def stream(duration: float = 4, **changes) -> Fluid:
@@ -531,18 +545,103 @@ class Inexact(Scene):
         self.wait(0.25)
 
 
+#: The colour each of :func:`traced`'s drawings is stroked in.
+TRACED_COLOURS = {"lines": "#FF0000", "contours": "#00FF00", "displaced": "#0000FF"}
+
+
+def traced(flow: Fluid, name: str, *, edges: bool = False):
+    """The drawing ``name`` of ``flow``'s source that samples at the ends
+    of what it is given, over the span between its outermost cells'
+    centres (over its edges, half a cell further out, if ``edges``):
+
+    - ``"lines"``: field lines of its velocity from five seeds on its left
+      side;
+    - ``"contours"``: level curves of its dye at 0.25 and 0.75, one grid
+      point a fluid cell;
+    - ``"displaced"``: a line across it at mid-height, of a curve every two
+      cells, displaced by a quarter of its velocity.
+
+    Each is stroked in its colour of :data:`TRACED_COLOURS`.
+    """
+    xs, ys = (
+        (flow.x_range, flow.y_range)
+        if edges
+        else (flow.inner_x_range, flow.inner_y_range)
+    )
+    colour = TRACED_COLOURS[name]
+    if name == "lines":
+        seeds = [(xs[0], y) for y in np.linspace(*ys, 7)[1:-1]]
+        return FieldLines(
+            flow.source, "velocity", seeds, length=12, step=0.05, color=colour
+        )
+    if name == "contours":
+        return FieldContours(
+            flow.source,
+            "dye",
+            xs,
+            ys,
+            levels=[0.25, 0.75],
+            resolution=flow.cells,
+            color=colour,
+        )
+    middle = (ys[0] + ys[1]) / 2
+    base = Line((xs[0], middle, 0), (xs[1], middle, 0))
+    base.insert_n_curves(flow.cells[0] // 2 - 1).set_stroke(colour)
+    return Displaced(base, flow.source, "velocity", scale=0.25)
+
+
+class Traced(Scene):
+    """The stream shown as field lines of its velocity, as level curves of
+    its dye and as a line displaced by its velocity (:func:`traced`), each
+    over the span between its outermost cells' centres, for its duration;
+    each first made over the region's edges, and refused there.
+    """
+
+    def construct(self):
+        MADE["stream"] = flow = stream()
+        self.add(flow)
+        for name in TRACED_COLOURS:
+            try:
+                traced(flow, name, edges=True)
+            except RaisedFinding as refused:
+                REFUSED[name] = refused
+            SHOWN[name] = traced(flow, name)
+        self.add(*(SHOWN[name] for name in TRACED_COLOURS))
+        self.wait(4)
+
+
 class Outlasting(Scene):
-    """The channel (1 s) shown by a picture for 2 s: past its stay."""
+    """The channel (1 s) shown by a drawing for 2 s: past its stay. The
+    drawing is a picture of its dye over its edges, or one of
+    :func:`traced`'s, as a subclass names it.
+    """
+
+    shown = "picture"
 
     def construct(self):
         flow = channel(duration=1)
         self.add(flow)
-        self.add(
+        SHOWN[self.shown] = drawing = (
             FieldPicture(
                 flow.source, "dye", flow.x_range, flow.y_range, resolution=flow.cells
             )
+            if self.shown == "picture"
+            else traced(flow, self.shown)
         )
+        self.add(drawing)
         self.wait(2)
+
+
+class OutlastingLines(Outlasting):
+    shown = "lines"
+
+
+class OutlastingContours(Outlasting):
+    shown = "contours"
+
+
+class OutlastingDisplaced(Outlasting):
+    shown = "displaced"
 
 
 class TwoPlays(Scene):
