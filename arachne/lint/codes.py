@@ -623,9 +623,9 @@ _TABLE = (
         "field.outside",
         "error",
         "FieldOutside",
-        "a field drawing asks its source for a value where it has none: at a"
-        " position outside the source's domain, or at a source time outside its"
-        " range; raised where the drawing is made; for a drawing shown in a"
+        "a field drawing asks its source for a value where it has none (why): at a"
+        " position outside the source's domain (domain), or at a source time"
+        " outside its range (time); raised where the drawing is made; for a drawing shown in a"
         " scene, recorded at the instant it would show the source there, the"
         " drawing holding the nearest end of the source's time, and every frame"
         " of the scene refused, so nothing is drawn with a hole in it",
@@ -635,7 +635,7 @@ _TABLE = (
         " source ends, or stop it with running = False); for a path whose state"
         " stops being finite, change the law or the starting state so the path"
         " stays finite over the play.",
-        ("subject", "t", "source_time", "span", "domain", "positions"),
+        ("subject", "why", "t", "source_time", "span", "domain", "positions"),
     ),
     Code(
         "field.unshowable",

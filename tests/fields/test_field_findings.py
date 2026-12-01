@@ -77,6 +77,7 @@ def test_a_drawing_shown_past_its_source_s_time_is_recorded_and_its_frames_refus
         (finding,) = _found(session, "field.outside")
         assert finding.severity == "error"
         assert finding.line.line == _line("outside")
+        assert finding.detail["why"] == "time"
         assert finding.detail["t"] == float(first)
         assert finding.detail["source_time"] == float(first)
         assert finding.detail["span"] == [0.0, 1.0]

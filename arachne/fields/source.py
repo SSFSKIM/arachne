@@ -238,6 +238,7 @@ class Source:
             " later takes start=, the scene time at which its time is 0)",
             detail={
                 "subject": origin_of(subject).id,
+                "why": "time",
                 "t": None if t is None else float(t),
                 "source_time": float(time),
                 "span": [float(span[0]), float(span[1])],

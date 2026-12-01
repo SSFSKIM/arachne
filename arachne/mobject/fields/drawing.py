@@ -457,6 +457,7 @@ class FieldDrawing:
             f" ({list(domain.low)} to {list(domain.high)}): keep its region"
             " inside it",
             self,
+            why="domain",
             positions=int((~inside).sum()),
             domain=[list(map(float, domain.low)), list(map(float, domain.high))],
         )

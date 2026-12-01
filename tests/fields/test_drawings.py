@@ -309,6 +309,7 @@ def test_a_drawing_refuses_what_it_cannot_show_or_sample():
         lambda: FieldPicture(array_grid(), "level", (-2, 0), (0.5, 1)),
         "domain",
     )
+    assert found["why"] == "domain"
     assert found["positions"] > 0
     assert found["domain"] == [[-1.0, 0.5], [0.5, 1.0]]
     found = _refusal(
