@@ -42,8 +42,9 @@ struct Params {
     scratch_at: u32,
     rows_at: u32,
     member_at: u32,
-    pad4: u32,
-    pad5: u32,
+    // Where `work`'s fragment slots start, and how many it holds (the pool's records).
+    frag_at: u32,
+    slots: u32,
 }
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -53,13 +54,14 @@ struct Params {
 // where its pixels' batches start (from P.member_at).
 @group(0) @binding(1) var<storage, read_write> pix: array<u32>;
 @group(0) @binding(2) var<storage, read_write> control: array<atomic<u32>>;
-// Per pool record, in three regions: from word 0 the pool itself (STRIDE words a record, as the
+// Per pool record, in four regions: from word 0 the pool itself (STRIDE words a record, as the
 // list pass wrote them); from P.scratch_at, SCRATCH_WORDS: its fragment's rows of the pixel's
 // pairwise orders (in front, strong); for the first fragment of a leaf, the leaf's row of the
 // contributor report's `before`; its word for each other fragment of the pixel, what `relation`
 // read at each order point (REL_AT); its 16 depths (DEPTH_AT); from P.rows_at, ROWS_WORDS: at each
 // order point, the curve segment its depth is read on (a stroke's), or the outline segment its
-// fringe is read at (`outline.wgsl`; NONE: at the point itself).
+// fringe is read at (`outline.wgsl`; NONE: at the point itself); from P.frag_at, FRAG_WORDS: one
+// fragment slot (below).
 @group(0) @binding(3) var<storage, read_write> work: array<u32>;
 // The leaves (LEAF_WORDS each) or the window's traces (TRACE_WORDS a pixel).
 @group(0) @binding(4) var<storage, read_write> out: array<u32>;
@@ -67,23 +69,13 @@ struct Params {
 
 override STRIDE: u32 = 12u;
 
-// The most fragments one pixel's resolve holds. A shader's running time must be bounded, so a
-// pixel holding more is refused by name, with its count. The bound is what the resolve's private
-// and function memory allow together within WGSL's guaranteed 8,192 bytes, from this layout:
-// - per fragment, its `Frag` (48 bytes) and one byte in each of the seven index lanes (7):
-//   FRAGMENT_BYTES;
-// - fixed, at most FIXED_BYTES: the order points' offsets (136), the shown set (16), the private
-//   scalars, and the deepest chain of calls' own variables (the drawer's unit test measures it).
-// Nothing quadratic in the bound is private: the pairwise orders, the relations they are made
-// from and the contributor report's `before` live in `scratch`, a region per pool record, so
-// their size follows the pool. N is a
-// multiple of 4 (four lane bytes a word) and below 255 (a lane byte holds an index, a count, or
-// 255 for none). The drawer's unit test measures this layout as naga lays it out
-// (`drawer::tests`).
-const PRIVATE_BUDGET: u32 = 8192u;
-const FIXED_BYTES: u32 = 1600u;
-const FRAGMENT_BYTES: u32 = 55u;
-const N: u32 = ((PRIVATE_BUDGET - FIXED_BYTES) / FRAGMENT_BYTES) / 4u * 4u;
+// The most fragments one pixel's resolve holds, N, is the drawer's constant (`LOOP_BOUND`), set
+// at the top of this module when the drawer builds it. A shader's running time must be bounded,
+// so a pixel holding more is refused by name, with its count. N bounds no memory of the
+// invocation's own: every per-fragment value lives in storage, in regions sized per pool record
+// (the scratch, the rows, the fragment slots), and the resolve's private and function memory is
+// the same at any N (the drawer's unit test measures it as naga lays it out). N is even (a trace
+// word holds two ranks) and below 0xffff (a lane holds an index, a count, or 0xffff for none).
 const ROW_WORDS: u32 = (N + 31u) / 32u;
 const PAIR_STRIDE: u32 = 2u * ROW_WORDS;
 // Past the two tables and the leaves' `before` row: a word for each fragment `b` of the pixel,
@@ -93,20 +85,29 @@ const REL_AT: u32 = 3u * ROW_WORDS;
 const DEPTH_AT: u32 = REL_AT + N;
 const SCRATCH_WORDS: u32 = DEPTH_AT + 32u;
 const ROWS_WORDS: u32 = 16u;
+// A fragment slot: a `Frag` (12 words), then its place's seven index lanes and its shown bit, a
+// 16-bit half each (4 words). A pixel's resolve takes `count` consecutive slots (`fbase`), counted
+// out of `control[13]` for each batch; a batch's pixels hold at most its records together, so the
+// region holds one slot a pool record.
+const FRAG_WORDS: u32 = 16u;
+const LANE_AT: u32 = 12u;
+const SHOWN_LANE: u32 = 7u;
+const LANE_NONE: u32 = 0xffffu;
 const LEAF_WORDS: u32 = 4u;
 // A traced pixel: its count, resolve, flat, a word spare; per fragment its order, sub, colour and
 // the order points it covers, its depths' bound and its 16 depths (64-bit); each order point's
-// rank of every fragment covering it, front first, a byte each (255 past its end); each
+// rank of every fragment covering it, front first, 16 bits each (0xffff past its end); each
 // fragment's rows of the pairwise orders.
-const TRACE_WORDS: u32 = 4u + 38u * N + 4u * N + PAIR_STRIDE * N;
+const TRACE_WORDS: u32 = 4u + 38u * N + 8u * N + PAIR_STRIDE * N;
 const MODE_LEAVES: u32 = 1u;
 const MODE_TRACE: u32 = 2u;
 const SPLIT: u32 = 0x80000000u;
-// Frag.flags: the fill whose depth a stroke takes (`strokes_on_own_fills`), 0xff none; FRINGE its
-// depth read at its outline where an order point lies outside it; AREA, FULL as listed; OPAQUE;
-// CURVE its depth along a curve; PASS_TRANSPARENT; its producer << 24.
-const FILL_NONE: u32 = 0xffu;
-const FRINGE: u32 = 0x100u;
+// Frag.flags: the fill whose depth a stroke takes (`strokes_on_own_fills`), 0xffff none; AREA,
+// FULL as listed; OPAQUE; CURVE its depth along a curve; PASS_TRANSPARENT; FRINGE its depth read
+// at its outline where an order point lies outside it; NEED_DEPTHS, DEPTHS_READ (below); its
+// producer << 24.
+const FILL_NONE: u32 = 0xffffu;
+const FRINGE: u32 = 0x200000u;
 const AREA: u32 = 0x10000u;
 const FULL: u32 = 0x20000u;
 const OPAQUE: u32 = 0x40000u;
@@ -117,6 +118,7 @@ const KIND_LAYER: u32 = 1u;
 const KIND_BLOCK: u32 = 2u;
 const ERROR_BOUND: u32 = 1u;
 const ERROR_LEAVES: u32 = 4u;
+const ERROR_SLOTS: u32 = 8u;
 const PIXEL: u32 = 99u;
 
 struct Frag {
@@ -136,15 +138,16 @@ struct Frag {
     own: vec2<u32>,
 }
 
-var<private> F: array<Frag, N>;
+// The pixel's fragments, in its slots (`FRAG_WORDS`) from word `fbase` of `work`.
+var<private> fbase: u32;
 var<private> n: u32;
 var<private> pxu: u32;
 var<private> pyu: u32;
 var<private> flat: bool;
-// Seven lanes of N bytes: the pixel's order (`ORD`, `no` long); the fragments the sub-samples are
-// ranked among, once ranked (`RSET`, `nr` long); a rank's output, what is left to rank, and its
-// input; each unit's first and end place in the order (`nu` units). The leaves reuse them once
-// the colour is made.
+// Seven lanes, a 16-bit half of each fragment slot each: the pixel's order (`ORD`, `no` long);
+// the fragments the sub-samples are ranked among, once ranked (`RSET`, `nr` long); a rank's
+// output, what is left to rank, and its input; each unit's first and end place in the order (`nu`
+// units). The leaves reuse them once the colour is made. Element `i` of a lane lives in slot `i`.
 const ORD: u32 = 0u;
 const RSET: u32 = 1u;
 const RK_OUT: u32 = 2u;
@@ -152,22 +155,111 @@ const RK_LEFT: u32 = 3u;
 const RK_IN: u32 = 4u;
 const USTART: u32 = 5u;
 const UEND: u32 = 6u;
-var<private> lanes: array<u32, 7u * N / 4u>;
 var<private> no: u32;
 var<private> nr: u32;
 var<private> ranked_samples: bool;
-var<private> shown: array<u32, ROW_WORDS>;
 var<private> nu: u32;
 
+// Word `w` of slot `i`.
+fn slot_word(i: u32, w: u32) -> u32 {
+    return fbase + i * FRAG_WORDS + w;
+}
+
 fn lane(l: u32, i: u32) -> u32 {
-    let at = l * N + i;
-    return (lanes[at / 4u] >> (8u * (at % 4u))) & 255u;
+    return (work[slot_word(i, LANE_AT + l / 2u)] >> (16u * (l % 2u))) & 0xffffu;
 }
 
 fn set_lane(l: u32, i: u32, v: u32) {
-    let at = l * N + i;
-    let shift = 8u * (at % 4u);
-    lanes[at / 4u] = (lanes[at / 4u] & ~(255u << shift)) | ((v & 255u) << shift);
+    let at = slot_word(i, LANE_AT + l / 2u);
+    let shift = 16u * (l % 2u);
+    work[at] = (work[at] & ~(0xffffu << shift)) | ((v & 0xffffu) << shift);
+}
+
+// Fragment `i`'s fields, read and written in its slot.
+fn fr_rec(i: u32) -> u32 {
+    return work[slot_word(i, 0u)];
+}
+
+fn fr_row(i: u32) -> u32 {
+    return work[slot_word(i, 1u)];
+}
+
+fn fr_order(i: u32) -> u32 {
+    return work[slot_word(i, 2u)];
+}
+
+fn fr_sub(i: u32) -> u32 {
+    return work[slot_word(i, 3u)];
+}
+
+fn fr_surface(i: u32) -> u32 {
+    return work[slot_word(i, 4u)];
+}
+
+fn fr_flags(i: u32) -> u32 {
+    return work[slot_word(i, 5u)];
+}
+
+fn fr_cov(i: u32) -> u32 {
+    return work[slot_word(i, 6u)];
+}
+
+fn fr_colour(i: u32) -> u32 {
+    return work[slot_word(i, 7u)];
+}
+
+fn fr_err(i: u32) -> vec2<u32> {
+    return vec2<u32>(work[slot_word(i, 8u)], work[slot_word(i, 9u)]);
+}
+
+fn fr_own(i: u32) -> vec2<u32> {
+    return vec2<u32>(work[slot_word(i, 10u)], work[slot_word(i, 11u)]);
+}
+
+fn fw_flags(i: u32, v: u32) {
+    work[slot_word(i, 5u)] = v;
+}
+
+fn fw_cov(i: u32, v: u32) {
+    work[slot_word(i, 6u)] = v;
+}
+
+fn fw_err(i: u32, v: vec2<u32>) {
+    work[slot_word(i, 8u)] = v.x;
+    work[slot_word(i, 9u)] = v.y;
+}
+
+fn fw_own(i: u32, v: vec2<u32>) {
+    work[slot_word(i, 10u)] = v.x;
+    work[slot_word(i, 11u)] = v.y;
+}
+
+fn frag_get(i: u32) -> Frag {
+    var f: Frag;
+    f.rec = fr_rec(i);
+    f.row = fr_row(i);
+    f.order = fr_order(i);
+    f.sub = fr_sub(i);
+    f.surface = fr_surface(i);
+    f.flags = fr_flags(i);
+    f.cov = fr_cov(i);
+    f.colour = fr_colour(i);
+    f.err = fr_err(i);
+    f.own = fr_own(i);
+    return f;
+}
+
+fn frag_put(i: u32, f: Frag) {
+    work[slot_word(i, 0u)] = f.rec;
+    work[slot_word(i, 1u)] = f.row;
+    work[slot_word(i, 2u)] = f.order;
+    work[slot_word(i, 3u)] = f.sub;
+    work[slot_word(i, 4u)] = f.surface;
+    fw_flags(i, f.flags);
+    fw_cov(i, f.cov);
+    work[slot_word(i, 7u)] = f.colour;
+    fw_err(i, f.err);
+    fw_own(i, f.own);
 }
 
 fn unpack(v: u32) -> vec4<u32> {
@@ -212,15 +304,15 @@ fn blend(src: vec4<u32>, coverage: u32, dst: vec4<u32>) -> vec4<u32> {
 }
 
 fn is_area(i: u32) -> bool {
-    return (F[i].flags & AREA) != 0u;
+    return (fr_flags(i) & AREA) != 0u;
 }
 
 fn is_full(i: u32) -> bool {
-    return (F[i].flags & FULL) != 0u;
+    return (fr_flags(i) & FULL) != 0u;
 }
 
 fn is_opaque(i: u32) -> bool {
-    return (F[i].flags & OPAQUE) != 0u;
+    return (fr_flags(i) & OPAQUE) != 0u;
 }
 
 fn covers_whole(i: u32) -> bool {
@@ -228,11 +320,11 @@ fn covers_whole(i: u32) -> bool {
 }
 
 fn source(i: u32) -> u32 {
-    return F[i].flags >> 24u;
+    return fr_flags(i) >> 24u;
 }
 
 fn covers(i: u32, k: u32) -> bool {
-    return ((F[i].cov >> k) & 1u) != 0u;
+    return ((fr_cov(i) >> k) & 1u) != 0u;
 }
 
 // Fragment `i`'s 8-bit coverage at order point `k`: a mask's bit, or its exact area inside the
@@ -244,29 +336,29 @@ fn cov8(i: u32, k: u32) -> u32 {
     if (is_full(i)) {
         return 255u;
     }
-    let word = work[F[i].rec * STRIDE + 8u + k / 4u];
+    let word = work[fr_rec(i) * STRIDE + 8u + k / 4u];
     return (word >> (8u * (k % 4u))) & 255u;
 }
 
 // Its 8-bit coverage of the whole pixel (`Fragment::coverage8`).
 fn coverage8(i: u32) -> u32 {
     if (!is_area(i)) {
-        return (countOneBits(F[i].cov & 0xffffu) * 255u + 8u) / 16u;
+        return (countOneBits(fr_cov(i) & 0xffffu) * 255u + 8u) / 16u;
     }
-    return coverage_byte(work[F[i].rec * STRIDE + 7u]);
+    return coverage_byte(work[fr_rec(i) * STRIDE + 7u]);
 }
 
 fn mask_of(i: u32) -> u32 {
-    return F[i].cov & 0xffffu;
+    return fr_cov(i) & 0xffffu;
 }
 
 // `order::painted`: 0 when `a` is drawn later (in front), 2 when earlier, 1 when one place.
 fn painted(a: u32, b: u32) -> u32 {
-    if (F[a].order != F[b].order) {
-        return select(2u, 0u, F[a].order > F[b].order);
+    if (fr_order(a) != fr_order(b)) {
+        return select(2u, 0u, fr_order(a) > fr_order(b));
     }
-    if (F[a].sub != F[b].sub) {
-        return select(2u, 0u, F[a].sub > F[b].sub);
+    if (fr_sub(a) != fr_sub(b)) {
+        return select(2u, 0u, fr_sub(a) > fr_sub(b));
     }
     return 1u;
 }
@@ -276,11 +368,11 @@ fn painted(a: u32, b: u32) -> u32 {
 // Fragment `i`'s item row in the table, its path layer's extra row, its identities, shares and
 // flat record.
 fn item(i: u32) -> u32 {
-    return th(source(i)) + F[i].row * RES_WORDS;
+    return th(source(i)) + fr_row(i) * RES_WORDS;
 }
 
 fn lx_of(i: u32) -> u32 {
-    return th(H_LX) + F[i].row * LX_WORDS;
+    return th(H_LX) + fr_row(i) * LX_WORDS;
 }
 
 fn is_path(i: u32) -> bool {
@@ -304,11 +396,11 @@ fn record_of(i: u32) -> u32 {
 }
 
 fn fill_of(i: u32) -> u32 {
-    return F[i].flags & FILL_NONE;
+    return fr_flags(i) & FILL_NONE;
 }
 
 fn rows_at(i: u32, k: u32) -> u32 {
-    return work[P.rows_at + F[i].rec * ROWS_WORDS + k];
+    return work[P.rows_at + fr_rec(i) * ROWS_WORDS + k];
 }
 
 // `composite::shared_identity`: where in `a`'s identities lies the first one `b` holds too; NONE.
@@ -329,8 +421,8 @@ fn one_plane(a: u32, b: u32) -> bool {
 
 // `order::own_layers`: one path's fill and one of its own strokes.
 fn own_layers(a: u32, b: u32) -> bool {
-    return is_path(a) && is_path(b) && F[a].order == F[b].order && F[a].sub / 3u == F[b].sub / 3u
-        && F[a].sub != F[b].sub && (F[a].sub % 3u == 1u || F[b].sub % 3u == 1u);
+    return is_path(a) && is_path(b) && fr_order(a) == fr_order(b) && fr_sub(a) / 3u == fr_sub(b) / 3u
+        && fr_sub(a) != fr_sub(b) && (fr_sub(a) % 3u == 1u || fr_sub(b) % 3u == 1u);
 }
 
 // Order point `k`'s coordinates, 64-bit, as `composite::sample_point` makes them (16: the
@@ -357,14 +449,14 @@ fn corner_y() -> vec2<u32> {
 // fill at its fringe, its plane at the outline's nearest point (`path::fringe_depths`);
 // elsewhere its plane (`Depths::of_plane`).
 fn base_depth(i: u32, k: u32) -> vec2<u32> {
-    if ((F[i].flags & CURVE) != 0u) {
+    if ((fr_flags(i) & CURVE) != 0u) {
         return d_add(curve_key(rows_at(i, k), pxu, pyu, k), D_ZERO);
     }
     let t = item(i);
     let a = td(t + 4u);
     let b = td(t + 6u);
     let c = td(t + 8u);
-    if ((F[i].flags & FRINGE) != 0u) {
+    if ((fr_flags(i) & FRINGE) != 0u) {
         let code = rows_at(i, k);
         if (code != NONE) {
             let q = outline_point(code, D2(spx(k), spy(k)));
@@ -381,12 +473,12 @@ fn base_depth(i: u32, k: u32) -> vec2<u32> {
 // Its depth at `k` as the order reads it against a fragment it shares no plane with: its own,
 // or its own fill's where `strokes_on_own_fills` took that.
 fn own_depth(i: u32, k: u32) -> vec2<u32> {
-    return stored_depth(select(i, fill_of(i), ((F[i].cov >> (16u + k)) & 1u) != 0u), k);
+    return stored_depth(select(i, fill_of(i), ((fr_cov(i) >> (16u + k)) & 1u) != 0u), k);
 }
 
 // `base_depth` as `setup` stored it, in the fragment's scratch.
 fn depth_word(i: u32, k: u32) -> u32 {
-    return F[i].rec * SCRATCH_WORDS + DEPTH_AT + 2u * k;
+    return fr_rec(i) * SCRATCH_WORDS + DEPTH_AT + 2u * k;
 }
 
 fn stored_depth(i: u32, k: u32) -> vec2<u32> {
@@ -428,7 +520,7 @@ fn read_against(a: u32, b: u32, k: u32) -> Read {
         return Read(d_add(plane_at(pa, pb, pc, spx(k), spy(k)), D_ZERO),
             d_add(td(row + 6u), read_error(pa, pb, pc, corner_x(), corner_y())));
     }
-    return Read(own_depth(a, k), F[a].err);
+    return Read(own_depth(a, k), fr_err(a));
 }
 
 // `order::tied`.
@@ -451,7 +543,7 @@ fn share_of(f: u32, other: u32) -> vec2<u32> {
 
 // `order::lines`.
 fn lines(a: u32, b: u32) -> bool {
-    return d_ge(F[a].own, D_ZERO) && d_ge(F[b].own, D_ZERO) && !one_plane(a, b);
+    return d_ge(fr_own(a), D_ZERO) && d_ge(fr_own(b), D_ZERO) && !one_plane(a, b);
 }
 
 // `order::near_parallel`, as `depth::tested` runs it: the lower handle first.
@@ -481,8 +573,8 @@ fn coplanar_tied(a: u32, ra: Read, b: u32, rb: Read) -> bool {
     var sb = share_of(b, a);
     var within = !(d_is_finite(sa) && d_is_finite(sb));
     if (term == 2u) {
-        sa = F[a].own;
-        sb = F[b].own;
+        sa = fr_own(a);
+        sb = fr_own(b);
         within = false;
     }
     let t = within || tied(ra.d, reach(ra.d, ra.e, sa), rb.d, reach(rb.d, rb.e, sb));
@@ -548,8 +640,8 @@ fn relation(a: u32, b: u32, k: u32) -> u32 {
 // Whether `a`'s depth at `k` against `b` is its item's plane read at the point: no curve, no
 // fringe there, not its fill's, no plane row against `b`.
 fn plain_read(a: u32, b: u32, k: u32) -> bool {
-    let f = F[a].flags;
-    if ((f & CURVE) != 0u || ((F[a].cov >> (16u + k)) & 1u) != 0u) {
+    let f = fr_flags(a);
+    if ((f & CURVE) != 0u || ((fr_cov(a) >> (16u + k)) & 1u) != 0u) {
         return false;
     }
     if ((f & FRINGE) != 0u && rows_at(a, k) != NONE) {
@@ -605,8 +697,8 @@ fn relation32(a: u32, b: u32, k: u32) -> u32 {
     let wb = vec3<u32>(tw(tb + 21u), tw(tb + 22u), tw(tb + 23u));
     if (!(f32_below(wa.x, 40u) && f32_below(wa.y, 40u) && f32_below(wa.z, 40u)
         && f32_below(wb.x, 40u) && f32_below(wb.y, 40u) && f32_below(wb.z, 40u)
-        && f64_below(F[a].err, 40u) && f64_below(F[b].err, 40u)
-        && (F[a].err.y >> 31u) == 0u && (F[b].err.y >> 31u) == 0u)) {
+        && f64_below(fr_err(a), 40u) && f64_below(fr_err(b), 40u)
+        && (fr_err(a).y >> 31u) == 0u && (fr_err(b).y >> 31u) == 0u)) {
         return R_UNKNOWN;
     }
     // The shares that can apply (`coplanar_tied`'s terms), read only where finite and bounded.
@@ -621,12 +713,12 @@ fn relation32(a: u32, b: u32, k: u32) -> u32 {
         sa = mag_up(ha);
         sb = mag_up(hb);
     }
-    if (d_ge(F[a].own, D_ZERO) && d_ge(F[b].own, D_ZERO)) {
-        if (!(f64_below(F[a].own, 20u) && f64_below(F[b].own, 20u))) {
+    if (d_ge(fr_own(a), D_ZERO) && d_ge(fr_own(b), D_ZERO)) {
+        if (!(f64_below(fr_own(a), 20u) && f64_below(fr_own(b), 20u))) {
             return R_UNKNOWN;
         }
-        sa = max(sa, mag_up(F[a].own));
-        sb = max(sb, mag_up(F[b].own));
+        sa = max(sa, mag_up(fr_own(a)));
+        sb = max(sb, mag_up(fr_own(b)));
     }
     let x = f32(pxu * 32u + SAMPLE_X32[k]) * 0.03125;
     let y = f32(pyu * 32u + SAMPLE_Y32[k]) * 0.03125;
@@ -638,8 +730,8 @@ fn relation32(a: u32, b: u32, k: u32) -> u32 {
     let vb = pb.x + pb.y * x + pb.z * y;
     let big_a = ma * 9.5367431640625e-7 + 7.888609052210118e-31;
     let big_b = mb * 9.5367431640625e-7 + 7.888609052210118e-31;
-    let ea = d_to_f32_up(F[a].err);
-    let eb = d_to_f32_up(F[b].err);
+    let ea = d_to_f32_up(fr_err(a));
+    let eb = d_to_f32_up(fr_err(b));
     let t = ea + eb + (abs(va) + big_a + ea) * sa + (abs(vb) + big_b + eb) * sb;
     let gap = abs(va - vb) * (1.0 - 2.384185791015625e-7) - (big_a + big_b);
     if (gap > t * (1.0 + 3.814697265625e-6) + 7.52316384526264e-37) {
@@ -655,7 +747,7 @@ fn relation32(a: u32, b: u32, k: u32) -> u32 {
 // paint order where weak (`weak_at`: own layers, one depth), else `total_cmp`'s.
 // `relation` as `pair_orders` stored it: `a`'s word for `b`.
 fn rel_word(a: u32, b: u32) -> u32 {
-    return F[a].rec * SCRATCH_WORDS + REL_AT + b;
+    return fr_rec(a) * SCRATCH_WORDS + REL_AT + b;
 }
 
 fn at_sample(a: u32, b: u32, k: u32) -> u32 {
@@ -700,7 +792,7 @@ fn strong_at(a: u32, b: u32, k: u32) -> bool {
 // `a`'s record) holds bit `b` where `a` is in front of `b` (table 0), and where depth decided that
 // pair (table 1).
 fn pair_word(table_: u32, a: u32, b: u32) -> u32 {
-    return F[a].rec * SCRATCH_WORDS + table_ * ROW_WORDS + b / 32u;
+    return fr_rec(a) * SCRATCH_WORDS + table_ * ROW_WORDS + b / 32u;
 }
 
 fn bit_of(table_: u32, a: u32, b: u32) -> bool {
@@ -723,7 +815,7 @@ fn pair_orders() {
     var exact = 0u;
     for (var a = 0u; a < n; a++) {
         for (var w = 0u; w < PAIR_STRIDE; w++) {
-            work[P.scratch_at + F[a].rec * SCRATCH_WORDS + w] = 0u;
+            work[P.scratch_at + fr_rec(a) * SCRATCH_WORDS + w] = 0u;
         }
         for (var b = 0u; b < n; b++) {
             if (flat || b >= a) {
@@ -813,19 +905,19 @@ fn setup() {
     let cx = corner_x();
     let cy = corner_y();
     for (var i = 0u; i < n; i++) {
-        F[i].flags |= FILL_NONE;
-        F[i].own = D_NEG_INF;
+        fw_flags(i, fr_flags(i) | FILL_NONE);
+        fw_own(i, D_NEG_INF);
         if (is_path(i)) {
-            F[i].own = td(lx_of(i) + 4u);
+            fw_own(i, td(lx_of(i) + 4u));
         }
-        if ((F[i].flags & CURVE) != 0u) {
+        if ((fr_flags(i) & CURVE) != 0u) {
             // `path::own_at`, `Producer::point_depths` along the curve.
-            F[i].own = curve_own(F[i].row, pxu, pyu);
-            let r = curve_read(F[i].row, pxu, pyu);
+            fw_own(i, curve_own(fr_row(i), pxu, pyu));
+            let r = curve_read(fr_row(i), pxu, pyu);
             for (var k = 0u; k < 16u; k++) {
-                work[P.rows_at + F[i].rec * ROWS_WORDS + k] = r.seg[k];
+                work[P.rows_at + fr_rec(i) * ROWS_WORDS + k] = r.seg[k];
             }
-            F[i].err = r.err;
+            fw_err(i, r.err);
             continue;
         }
         let t = item(i);
@@ -855,16 +947,16 @@ fn setup() {
                     }
                 }
                 if (k < 16u) {
-                    work[P.rows_at + F[i].rec * ROWS_WORDS + k] = code;
+                    work[P.rows_at + fr_rec(i) * ROWS_WORDS + k] = code;
                 }
                 rounding = d_max(rounding, read_error(a, b, c, q.x, q.y));
             }
-            F[i].flags |= FRINGE;
-            F[i].err = d_add(e, rounding);
+            fw_flags(i, fr_flags(i) | FRINGE);
+            fw_err(i, d_add(e, rounding));
             continue;
         }
         // `Depths::of_plane`.
-        F[i].err = d_add(e, read_error(a, b, c, cx, cy));
+        fw_err(i, d_add(e, read_error(a, b, c, cx, cy)));
     }
 }
 
@@ -872,15 +964,15 @@ fn setup() {
 // an order point, the stroke takes the nearer of the two depths there.
 fn strokes_on_own_fills() {
     for (var j = 0u; j < n; j++) {
-        if (!is_path(j) || F[j].sub % 3u != 1u) {
+        if (!is_path(j) || fr_sub(j) % 3u != 1u) {
             continue;
         }
         for (var i = 0u; i < n; i++) {
-            if (F[i].sub < F[j].sub || !own_layers(i, j)) {
+            if (fr_sub(i) < fr_sub(j) || !own_layers(i, j)) {
                 continue;
             }
-            let on_err = F[j].err;
-            let own_err = F[i].err;
+            let on_err = fr_err(j);
+            let own_err = fr_err(i);
             var err = D_ZERO;
             var taken = 0u;
             for (var k = 0u; k < 16u; k++) {
@@ -902,9 +994,9 @@ fn strokes_on_own_fills() {
                 }
                 err = d_max(err, e);
             }
-            F[i].err = err;
-            F[i].cov |= taken << 16u;
-            F[i].flags = (F[i].flags & ~FILL_NONE) | j;
+            fw_err(i, err);
+            fw_cov(i, fr_cov(i) | (taken << 16u));
+            fw_flags(i, (fr_flags(i) & ~FILL_NONE) | j);
         }
     }
 }
@@ -953,7 +1045,7 @@ const NEED_DEPTHS: u32 = 0x400000u;
 const DEPTHS_READ: u32 = 0x800000u;
 
 fn need(i: u32) {
-    F[i].flags |= NEED_DEPTHS;
+    fw_flags(i, fr_flags(i) | NEED_DEPTHS);
 }
 
 // Whether the pixel is flat as the 32-bit tier reads it: 0 not (two own depths differ at an order
@@ -988,7 +1080,7 @@ fn orders(tracing: bool) {
         if (step == 0u) {
             for (var j = 0u; j < n; j++) {
                 for (var i = 0u; i < n; i++) {
-                    if (tracing || (is_path(j) && F[j].sub % 3u == 1u && F[i].sub >= F[j].sub && own_layers(i, j))) {
+                    if (tracing || (is_path(j) && fr_sub(j) % 3u == 1u && fr_sub(i) >= fr_sub(j) && own_layers(i, j))) {
                         need(i);
                         need(j);
                     }
@@ -1034,7 +1126,7 @@ fn orders(tracing: bool) {
             }
         }
         for (var i = 0u; i < n; i++) {
-            if ((F[i].flags & (NEED_DEPTHS | DEPTHS_READ)) != NEED_DEPTHS) {
+            if ((fr_flags(i) & (NEED_DEPTHS | DEPTHS_READ)) != NEED_DEPTHS) {
                 continue;
             }
             for (var k = 0u; k < 16u; k++) {
@@ -1043,7 +1135,7 @@ fn orders(tracing: bool) {
                 work[P.scratch_at + w] = d.x;
                 work[P.scratch_at + w + 1u] = d.y;
             }
-            F[i].flags |= DEPTHS_READ;
+            fw_flags(i, fr_flags(i) | DEPTHS_READ);
         }
     }
     if (n > 1u) {
@@ -1189,21 +1281,21 @@ fn rank_these(items: u32) {
 }
 
 fn is_shown(i: u32) -> bool {
-    return ((shown[i / 32u] >> (i % 32u)) & 1u) != 0u;
+    return lane(SHOWN_LANE, i) != 0u;
 }
 
 // `SampleRanks::show`: the fragments some order point's rank puts in front of every fragment
 // that hides the pixel (opaque and covering it whole, and with `tile_end` > `tile_start`, also the
 // members of the unit `ord[tile_start..tile_end]`).
 fn show(tile_start: u32, tile_end: u32) {
-    for (var w = 0u; w < ROW_WORDS; w++) {
-        shown[w] = 0u;
+    for (var i = 0u; i < n; i++) {
+        set_lane(SHOWN_LANE, i, 0u);
     }
     for (var k = 0u; k < 16u; k++) {
         let m = rank_point(k);
         for (var q = 0u; q < m; q++) {
             let i = lane(RK_OUT, q);
-            shown[i / 32u] |= 1u << (i % 32u);
+            set_lane(SHOWN_LANE, i, 1u);
             var hides = covers_whole(i);
             for (var t = tile_start; t < tile_end; t++) {
                 if (lane(ORD, t) == i) {
@@ -1226,7 +1318,7 @@ fn composite_samples(bg: vec4<u32>) -> vec4<u32> {
         var px4 = bg;
         for (var q = m; q > 0u; q--) {
             let i = lane(RK_OUT, q - 1u);
-            px4 = blend(unpack(F[i].colour), cov8(i, k), px4);
+            px4 = blend(unpack(fr_colour(i)), cov8(i, k), px4);
         }
         sum += px4;
     }
@@ -1284,9 +1376,9 @@ struct Resolved {
 fn resolve(bg: vec4<u32>) -> Resolved {
     if (n == 1u) {
         if (covers_whole(0u)) {
-            return Resolved(1u, unpack(F[0].colour));
+            return Resolved(1u, unpack(fr_colour(0)));
         }
-        return Resolved(2u, blend(unpack(F[0].colour), coverage8(0u), bg));
+        return Resolved(2u, blend(unpack(fr_colour(0)), coverage8(0u), bg));
     }
     ranked_samples = false;
     for (var q = 0u; q < n; q++) {
@@ -1326,7 +1418,7 @@ fn resolve(bg: vec4<u32>) -> Resolved {
             no = kept;
         }
         if (no == 1u && covers_whole(lane(ORD, 0))) {
-            return Resolved(1u, unpack(F[lane(ORD, 0)].colour));
+            return Resolved(1u, unpack(fr_colour(lane(ORD, 0))));
         }
     }
     // Units: a run of one surface's mask fragments whose masks do not overlap is one.
@@ -1337,7 +1429,7 @@ fn resolve(bg: vec4<u32>) -> Resolved {
         var joins = false;
         if (nu > 0u && !is_area(f)) {
             let first = lane(ORD, lane(USTART, nu - 1u));
-            joins = F[f].surface != 0u && F[f].surface == F[first].surface
+            joins = fr_surface(f) != 0u && fr_surface(f) == fr_surface(first)
                 && source(f) == source(first) && !is_area(first) && (held & mask_of(f)) == 0u;
         }
         let m = select(mask_of(f), 0u, is_area(f));
@@ -1390,9 +1482,9 @@ fn resolve(bg: vec4<u32>) -> Resolved {
             if (partial(u)) {
                 continue;
             }
-            let first = F[lane(ORD, lane(USTART, u))].colour;
+            let first = fr_colour(lane(ORD, lane(USTART, u)));
             for (var q = lane(USTART, u); q < lane(UEND, u); q++) {
-                if (F[lane(ORD, q)].colour != first) {
+                if (fr_colour(lane(ORD, q)) != first) {
                     partial_masks += 1u;
                     break;
                 }
@@ -1416,14 +1508,14 @@ fn resolve(bg: vec4<u32>) -> Resolved {
             let s = lane(USTART, u - 1u);
             let e = lane(UEND, u - 1u);
             if (e - s == 1u) {
-                px4 = blend(unpack(F[lane(ORD, s)].colour), coverage8(lane(ORD, s)), px4);
+                px4 = blend(unpack(fr_colour(lane(ORD, s))), coverage8(lane(ORD, s)), px4);
             } else {
                 var sum = vec4<u32>(0u);
                 var count = 0u;
                 for (var q = s; q < e; q++) {
                     let c = countOneBits(mask_of(lane(ORD, q)));
                     count += c;
-                    sum += unpack(F[lane(ORD, q)].colour) * c;
+                    sum += unpack(fr_colour(lane(ORD, q))) * c;
                 }
                 let colour = (sum + vec4<u32>(count / 2u)) / count;
                 let coverage = (countOneBits(unit_mask(u - 1u)) * 255u + 8u) / 16u;
@@ -1443,10 +1535,10 @@ fn resolve(bg: vec4<u32>) -> Resolved {
 // Fragment `i`'s leaf, `(object, part)` (`Stream::leaf_of`): an `instances` record's member
 // reporting its own object, else its record's object and its entry's part.
 fn leaf_key(i: u32) -> vec2<u32> {
-    let e = th(H_ENTRIES) + F[i].order * 4u;
+    let e = th(H_ENTRIES) + fr_order(i) * 4u;
     let per = tw(e + 2u);
     if (per > 0u) {
-        return vec2<u32>(tw(th(H_ENTRY_OBJECTS) + tw(e + 3u) + F[i].sub / per), 0u);
+        return vec2<u32>(tw(th(H_ENTRY_OBJECTS) + tw(e + 3u) + fr_sub(i) / per), 0u);
     }
     return vec2<u32>(tw(e), tw(e + 1u));
 }
@@ -1464,14 +1556,13 @@ const L_SHOWN: u32 = 2u;
 const L_SEEN: u32 = 4u;
 const L_PLACED: u32 = 8u;
 // A leaf's flags as written: shown; a leaf of another object lies above it; the pixel is a
-// crossing (`PixelContributors::crossing`); its place, bottom first, << 8; the pixel's count of
-// leaves << 16.
+// crossing (`PixelContributors::crossing`); its place, bottom first, << 8.
 const LEAF_SHOWN: u32 = 1u;
 const LEAF_ABOVE: u32 = 2u;
 const LEAF_CROSSING: u32 = 4u;
 
 fn before_word(a: u32, b: u32) -> u32 {
-    return F[lane(L_FIRST, a)].rec * SCRATCH_WORDS + 2u * ROW_WORDS + b / 32u;
+    return fr_rec(lane(L_FIRST, a)) * SCRATCH_WORDS + 2u * ROW_WORDS + b / 32u;
 }
 
 fn is_before(a: u32, b: u32) -> bool {
@@ -1515,7 +1606,7 @@ fn leaves(p: u32) {
     } else {
         for (var l = 0u; l < nl; l++) {
             for (var w = 0u; w < ROW_WORDS; w++) {
-                work[P.scratch_at + F[lane(L_FIRST, l)].rec * SCRATCH_WORDS + 2u * ROW_WORDS + w] = 0u;
+                work[P.scratch_at + fr_rec(lane(L_FIRST, l)) * SCRATCH_WORDS + 2u * ROW_WORDS + w] = 0u;
             }
         }
         // Each order point's fragments as the sample resolve ranks them, front to back: a leaf
@@ -1539,7 +1630,7 @@ fn leaves(p: u32) {
                     }
                 }
                 set_lane(L_STATE, l, st);
-                if ((F[i].colour >> 24u) == 255u && cov8(i, k) == 255u) {
+                if ((fr_colour(i) >> 24u) == 255u && cov8(i, k) == 255u) {
                     covered_whole = true;
                 }
                 for (var r = q + 1u; r < m; r++) {
@@ -1564,11 +1655,11 @@ fn leaves(p: u32) {
         }
         rank(n, PIXEL, true);
         for (var l = 0u; l < nl; l++) {
-            set_lane(L_NEAR, l, 255u);
+            set_lane(L_NEAR, l, LANE_NONE);
         }
         for (var q = 0u; q < n; q++) {
             let l = lane(L_OF, lane(RK_OUT, q));
-            if (lane(L_NEAR, l) == 255u) {
+            if (lane(L_NEAR, l) == LANE_NONE) {
                 set_lane(L_NEAR, l, q);
             }
         }
@@ -1646,7 +1737,7 @@ fn leaves(p: u32) {
         let l = lane(L_ORDER, q);
         let key = leaf_key(lane(L_FIRST, l));
         var flags = select(0u, LEAF_SHOWN, (lane(L_STATE, l) & L_SHOWN) != 0u)
-            | select(0u, LEAF_CROSSING, crossing) | ((live - 1u - q) << 8u) | (live << 16u);
+            | select(0u, LEAF_CROSSING, crossing) | ((live - 1u - q) << 8u);
         for (var r = 0u; r < q; r++) {
             if (leaf_key(lane(L_FIRST, lane(L_ORDER, r))).x != key.x) {
                 flags |= LEAF_ABOVE;
@@ -1673,12 +1764,12 @@ fn trace(code: u32) {
     out[base + 3u] = 0u;
     for (var i = 0u; i < n; i++) {
         let w = base + 4u + i * 38u;
-        out[w] = F[i].order;
-        out[w + 1u] = F[i].sub;
-        out[w + 2u] = F[i].colour;
+        out[w] = fr_order(i);
+        out[w + 1u] = fr_sub(i);
+        out[w + 2u] = fr_colour(i);
         out[w + 3u] = mask_of(i);
-        out[w + 4u] = F[i].err.x;
-        out[w + 5u] = F[i].err.y;
+        out[w + 4u] = fr_err(i).x;
+        out[w + 5u] = fr_err(i).y;
         for (var k = 0u; k < 16u; k++) {
             let d = own_depth(i, k);
             out[w + 6u + 2u * k] = d.x;
@@ -1688,30 +1779,31 @@ fn trace(code: u32) {
     rank_these(1u);
     for (var k = 0u; k < 16u; k++) {
         let m = rank_point(k);
-        let w = base + 4u + 38u * N + k * (N / 4u);
-        for (var q = 0u; q < N / 4u; q++) {
+        let w = base + 4u + 38u * N + k * (N / 2u);
+        for (var q = 0u; q < N / 2u; q++) {
             var word = 0u;
-            for (var b = 0u; b < 4u; b++) {
-                var v = 255u;
-                if (4u * q + b < m) {
-                    v = lane(RK_OUT, 4u * q + b);
+            for (var b = 0u; b < 2u; b++) {
+                var v = LANE_NONE;
+                if (2u * q + b < m) {
+                    v = lane(RK_OUT, 2u * q + b);
                 }
-                word |= v << (8u * b);
+                word |= v << (16u * b);
             }
             out[w + q] = word;
         }
     }
     for (var i = 0u; i < n; i++) {
-        let w = base + 4u + 42u * N + i * PAIR_STRIDE;
+        let w = base + 4u + 46u * N + i * PAIR_STRIDE;
         for (var q = 0u; q < PAIR_STRIDE; q++) {
-            out[w + q] = select(0u, work[P.scratch_at + F[i].rec * SCRATCH_WORDS + q], n > 1u);
+            out[w + q] = select(0u, work[P.scratch_at + fr_rec(i) * SCRATCH_WORDS + q], n > 1u);
         }
     }
 }
 
-// The input sequence's key of a fragment: the opaque pass first, then by producer, then by row.
-fn sequence_key(f: Frag) -> u32 {
-    return select(0u, 0x80000000u, (f.flags & PASS_TRANSPARENT) != 0u) | ((f.flags >> 24u) << 29u) | f.row;
+// The input sequence's key of fragment `i`: the opaque pass first, then by producer, then by row.
+fn sequence_key(i: u32) -> u32 {
+    let flags = fr_flags(i);
+    return select(0u, 0x80000000u, (flags & PASS_TRANSPARENT) != 0u) | ((flags >> 24u) << 29u) | fr_row(i);
 }
 
 fn load(i: u32, rec: u32) {
@@ -1749,7 +1841,7 @@ fn load(i: u32, rec: u32) {
     }
     f.err = D_ZERO;
     f.own = D_NEG_INF;
-    F[i] = f;
+    frag_put(i, f);
 }
 
 // `composite::plain`: opaque, a mask covering every order point, and carrying nothing the order
@@ -1821,6 +1913,14 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
         report(ERROR_BOUND, p, count);
         discard;
     }
+    // The pixel's slots: a batch's pixels hold no more fragments together than its records, so
+    // the region never runs out unless a list lies about its count.
+    let first = atomicAdd(&control[13], count);
+    if (first + count > P.slots) {
+        report(ERROR_SLOTS, p, count);
+        discard;
+    }
+    fbase = P.frag_at + first * FRAG_WORDS;
     pxu = x;
     pyu = y;
     let tracing = P.mode == MODE_TRACE && x >= P.wx0 && x < P.wx1 && y >= P.wy0 && y < P.wy1;
@@ -1833,13 +1933,15 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
         next = work[rec * STRIDE];
         load(n, rec);
         var at = n;
-        let f = F[n];
-        let key = sequence_key(f);
-        while (at > 0u && sequence_key(F[at - 1u]) > key) {
-            F[at] = F[at - 1u];
-            at -= 1u;
+        let key = sequence_key(n);
+        if (at > 0u && sequence_key(at - 1u) > key) {
+            let f = frag_get(n);
+            while (at > 0u && sequence_key(at - 1u) > key) {
+                frag_put(at, frag_get(at - 1u));
+                at -= 1u;
+            }
+            frag_put(at, f);
         }
-        F[at] = f;
         n += 1u;
     }
     // The opaque pass keeps the later of two plain fragments one stands for the other of
@@ -1847,17 +1949,17 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
     var kept = 0u;
     var last = NONE;
     for (var i = 0u; i < n; i++) {
-        let f = F[i];
+        let f = frag_get(i);
         if (plain(f)) {
-            if (last != NONE && repeats(F[last], f)) {
-                if (f.order > F[last].order || (f.order == F[last].order && f.sub > F[last].sub)) {
-                    F[last] = f;
+            if (last != NONE && repeats(frag_get(last), f)) {
+                if (f.order > fr_order(last) || (f.order == fr_order(last) && f.sub > fr_sub(last))) {
+                    frag_put(last, f);
                 }
                 continue;
             }
             last = kept;
         }
-        F[kept] = f;
+        frag_put(kept, f);
         kept += 1u;
     }
     n = kept;

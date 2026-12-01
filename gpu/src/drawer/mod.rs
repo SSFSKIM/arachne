@@ -55,6 +55,7 @@ const LISTS: &str = concat!(
     include_str!("byte.wgsl"),
     include_str!("lists.wgsl"),
 );
+/// The resolve's source, but for its bound (`N`), which [`resolve_source`] sets.
 const RESOLVE: &str = concat!(
     include_str!("f64.wgsl"),
     include_str!("table.wgsl"),
@@ -64,29 +65,47 @@ const RESOLVE: &str = concat!(
     include_str!("resolve.wgsl"),
 );
 
-/// The most fragments one pixel's resolve holds (`resolve.wgsl`'s `N`, derived there alike): a
-/// shader's loops must be bounded, and the resolve keeps each fragment in its private memory, within
-/// WGSL's guaranteed 8,192 bytes: [`FRAGMENT_BYTES`] per fragment past [`FIXED_BYTES`], a multiple
-/// of 4. A pixel holding more is refused by name, with its count.
-pub const LOOP_BOUND: u32 = ((PRIVATE_BUDGET - FIXED_BYTES) / FRAGMENT_BYTES) / 4 * 4;
-/// WGSL's guaranteed private memory, which the resolve's private and function memory stay within.
+/// The resolve's source at the bound `n`: `N` set at the top of the module.
+fn resolve_source(n: u32) -> String {
+    format!("const N: u32 = {n}u;\n{RESOLVE}")
+}
+
+/// The most fragments one pixel's resolve holds (`resolve.wgsl`'s `N`, which the drawer sets
+/// from this constant when it builds the resolve). A shader's running time must be bounded, so a
+/// pixel holding more is refused by name, with its count. The bound is a running time, not a
+/// device limit and not a scene's number: a pixel's worst-case resolve costs no more than the
+/// ordinary resolve of its tile. The resolve's work at a pixel grows with the square of its
+/// fragments (every pair is ordered), so a pixel of `N` costs what a tile of `TILE x TILE` pixels
+/// of [`ORDINARY_DEPTH`] costs when `N^2 <= TILE^2 * ORDINARY_DEPTH^2`, that is
+/// `N = TILE * ORDINARY_DEPTH`. Nothing the resolve keeps per fragment is in its private or function
+/// memory (it is all in storage, per pool record), so the bound sizes no invocation's memory; it
+/// sizes the pool record's scratch ([`SCRATCH_WORDS`]), which a larger bound makes fewer.
+pub const LOOP_BOUND: u32 = tiles::TILE * ORDINARY_DEPTH;
+/// The depth of a pixel of an ordinary frame that [`LOOP_BOUND`] is measured against: 8 covers
+/// the deep tail of ordinary scenes, where 4 is only the average the batches are sized by.
+pub const ORDINARY_DEPTH: u32 = 8;
+// A lane of the resolve holds a fragment's index or a count in 16 bits, 0xffff standing for none,
+// and a trace word holds two ranks.
+const _: () = assert!(LOOP_BOUND < 0xffff && LOOP_BOUND % 2 == 0);
+/// WGSL's guaranteed private memory, which the resolve's and the list pass's private and function
+/// memory stay within.
 pub const PRIVATE_BUDGET: u32 = 8192;
-/// The resolve's memory that does not grow with its bound: the order points' coordinates, the
-/// shown set, its private scalars, and the deepest chain of calls' own variables.
-pub const FIXED_BYTES: u32 = 1600;
-/// One fragment's share of the resolve's private memory: its `Frag` (48) and a byte in each of
-/// seven index lanes (7).
-pub const FRAGMENT_BYTES: u32 = 55;
 /// A row of bits over the fragments of the bound.
 const ROW_WORDS: u32 = LOOP_BOUND.div_ceil(32);
 /// The resolve's scratch per pool record (storage, not private): its fragment's two rows of the
 /// pixel's pairwise orders, a leaf's row of the contributor report's `before`, a word per
 /// fragment of the bound holding what the order read against it at each order point, and its 16
-/// depths (64-bit), read once.
+/// depths (64-bit), read once. It grows with the bound: `3 * ceil(N / 32) + N + 32` words.
 const SCRATCH_WORDS: u32 = 3 * ROW_WORDS + LOOP_BOUND + 32;
 /// Per pool record (storage): at each order point, the curve or outline segment its fragment's
 /// depth is read at.
 const ROWS_WORDS: u32 = 16;
+/// Per pool record (storage): one fragment slot of the resolve, which keeps there what it reads of
+/// each fragment of its pixel (the record's place, order, flags, coverage, colour, depths' bound
+/// and own share: 12 words) and the fragment's place in each of its seven index lanes and its
+/// shown bit (16 bits each: 4 words). A pixel takes as many consecutive slots as it holds
+/// fragments, so a batch takes at most one a record.
+const FRAG_WORDS: u32 = 16;
 /// The storage bindings the resolve's table is split across (`table.wgsl`'s `TABLE_CHUNKS`): one
 /// logical array of words cut at fixed offsets into chunks of one binding each, read through one
 /// accessor (`tw`). The resolve's fragment stage binds WebGPU's default eight storage buffers: the
@@ -96,7 +115,7 @@ const ROWS_WORDS: u32 = 16;
 pub const TABLE_CHUNKS: u32 = 4;
 /// One reported leaf's words, and one traced pixel's (`resolve.wgsl`'s `TRACE_WORDS`).
 const LEAF_WORDS: u32 = 4;
-const TRACE_WORDS: u32 = 4 + 38 * LOOP_BOUND + 4 * LOOP_BOUND + 2 * ROW_WORDS * LOOP_BOUND;
+const TRACE_WORDS: u32 = 4 + 38 * LOOP_BOUND + 8 * LOOP_BOUND + 2 * ROW_WORDS * LOOP_BOUND;
 /// The most pixels one [`Drawer::draw_resolve_traced`] window holds.
 pub const MOST_TRACED: u32 = 64;
 /// The most edges of one path layer spanning one interval of a row of the core's cover that the
@@ -132,6 +151,7 @@ const MODE_LIST: u32 = 2;
 const ERROR_BOUND: u32 = 1;
 const ERROR_EDGES: u32 = 2;
 const ERROR_LEAVES: u32 = 4;
+const ERROR_SLOTS: u32 = 8;
 const MODE_FRAME: u32 = 0;
 const MODE_LEAVES: u32 = 1;
 const MODE_TRACE: u32 = 2;
@@ -313,7 +333,7 @@ impl Pipelines {
             })
         };
         let lists_module = module("drawer lists", LISTS);
-        let resolve_module = module("drawer resolve", RESOLVE);
+        let resolve_module = module("drawer resolve", &resolve_source(LOOP_BOUND));
         let pipeline = |layout: &wgpu::PipelineLayout,
                         module: &wgpu::ShaderModule,
                         vs: &str,
@@ -548,7 +568,7 @@ struct Out {
 
 /// The traced window's pixels from the resolve's words (`resolve.wgsl`'s `trace`), each pixel
 /// [`TRACE_WORDS`]: its count, resolve, flat; per fragment its entry, bound and depths; each
-/// order point's rank, a byte a fragment; each fragment's rows of the pairwise orders.
+/// order point's rank, 16 bits a fragment; each fragment's rows of the pairwise orders.
 fn traced_pixels(words: &[u32], win: [u32; 4]) -> BTreeMap<(u32, u32), TracedPixel> {
     let most = LOOP_BOUND as usize;
     let row = ROW_WORDS as usize;
@@ -573,16 +593,16 @@ fn traced_pixels(words: &[u32], win: [u32; 4]) -> BTreeMap<(u32, u32), TracedPix
             }
             let samples = (0..16)
                 .map(|k| {
-                    let w = 4 + 38 * most + k * (most / 4);
+                    let w = 4 + 38 * most + k * (most / 2);
                     (0..most)
-                        .map(|q| (t[w + q / 4] >> (8 * (q % 4))) & 0xff)
-                        .take_while(|&v| v != 255)
+                        .map(|q| (t[w + q / 2] >> (16 * (q % 2))) & 0xffff)
+                        .take_while(|&v| v != 0xffff)
                         .map(|v| v as usize)
                         .collect()
                 })
                 .collect();
             let bit = |table: usize, a: usize, b: usize| {
-                let w = 4 + 42 * most + a * 2 * row + table * row + b / 32;
+                let w = 4 + 46 * most + a * 2 * row + table * row + b / 32;
                 (t[w] >> (b % 32)) & 1 != 0
             };
             let mut pairs = Vec::new();
@@ -771,18 +791,20 @@ impl Drawer {
 
     /// The fragment pool's records: what one storage binding holds, or less under [`Tuning`]. The
     /// pool shares its binding (the work buffer) with the resolve's scratch ([`SCRATCH_WORDS`] per
-    /// record) and its rows ([`ROWS_WORDS`] per record), so a record takes its own bytes and
-    /// theirs: at WebGPU's default binding, 48 + 640 + 64 = 752 bytes a record of the exact arm
-    /// bound the pool at 178,481 records (732 bytes, 183,357, the approximate arm's).
+    /// record), its rows ([`ROWS_WORDS`]) and its fragment slots ([`FRAG_WORDS`]), so a record
+    /// takes its own bytes and theirs: at the bound of 512 and WebGPU's default binding,
+    /// 48 + 2,368 + 64 + 64 = 2,544 bytes a record of the exact arm bound the pool at 52,758
+    /// records (2,524 bytes, 53,176, the approximate arm's).
     pub fn pool_records(&self) -> u64 {
         let binding = self.opened.limits.max_storage_buffer_binding_size;
         let most = binding / u64::from(self.work_record_bytes());
         self.tuning.pool_records.map_or(most, |p| p.clamp(1, most))
     }
 
-    /// One pool record's bytes in the work buffer: its own, its scratch's and its rows'.
+    /// One pool record's bytes in the work buffer: its own, its scratch's, its rows' and its
+    /// fragment slot's.
     fn work_record_bytes(&self) -> u32 {
-        self.arm.record_bytes() + SCRATCH_WORDS * 4 + ROWS_WORDS * 4
+        self.arm.record_bytes() + (SCRATCH_WORDS + ROWS_WORDS + FRAG_WORDS) * 4
     }
 
     /// `prepared` drawn: refused as [`Drawer::draw_data`] refuses.
@@ -1146,6 +1168,11 @@ impl Drawer {
                 "pixel ({x}, {y}): its {} leaves pass the room read back for its round's leaves",
                 control[4]
             ))),
+            ERROR_SLOTS => Err(DrawError::Device(format!(
+                "pixel ({x}, {y}): its {} fragments pass the resolve's slots left in its batch, \
+                 which hold one a pool record",
+                control[4]
+            ))),
             code => Err(DrawError::Device(format!("a pass reported error {code}"))),
         }
     }
@@ -1211,13 +1238,14 @@ impl Drawer {
         let pool_records = self.pool_records();
         let stride = self.arm.record_words();
         // The work buffer: the pool (bound alone to the list pass), then the resolve's scratch,
-        // then its rows, each a region of `pool_records` records.
+        // its rows and its fragment slots, each a region of `pool_records` records.
         let pool_bytes = pool_records * u64::from(stride) * 4;
         let scratch_at = pool_records * u64::from(stride);
         let rows_at = scratch_at + pool_records * u64::from(SCRATCH_WORDS);
+        let frag_at = rows_at + pool_records * u64::from(ROWS_WORDS);
         let work = self.scratch_buffer(
             "drawer work",
-            "the pool with the resolve's scratch and rows",
+            "the pool with the resolve's scratch, rows and fragment slots",
             pool_records * u64::from(self.work_record_bytes()),
         )?;
         let pool = (&work, pool_bytes);
@@ -1434,8 +1462,7 @@ impl Drawer {
         };
         let mut lists = window.map(|_| BTreeMap::new());
         let resolve_slot = |b: u32| -> [u32; 16] {
-            let mut p = [0u32; 16];
-            p[..14].copy_from_slice(&[
+            [
                 w,
                 h,
                 grid.tiles_x,
@@ -1450,8 +1477,9 @@ impl Drawer {
                 scratch_at as u32,
                 rows_at as u32,
                 (3 * pixels) as u32,
-            ]);
-            p
+                frag_at as u32,
+                pool_records as u32,
+            ]
         };
         let mut left = std::collections::VecDeque::from(tiles::batches(&regions, pool_records));
         while !left.is_empty() {
@@ -1527,6 +1555,8 @@ impl Drawer {
             encoder.clear_buffer(&self.control, 36, Some(4));
             for b in 0..pending.len() {
                 encoder.clear_buffer(&self.control, 0, Some(8));
+                // The resolve's slots are counted out afresh for each batch (`control[13]`).
+                encoder.clear_buffer(&self.control, 52, Some(4));
                 let draws: Vec<(Kind, &wgpu::BindGroup, usize, u32)> = tables
                     .chunks
                     .iter()
@@ -1569,7 +1599,7 @@ impl Drawer {
                     let flags = leaf[3];
                     reported.push((
                         leaf[0],
-                        (flags >> 8) & 0xff,
+                        flags >> 8,
                         ReportedLeaf {
                             x: leaf[0] % w,
                             y: leaf[0] / w,
@@ -1883,13 +1913,14 @@ mod tests {
 
     #[test]
     fn the_bounds_named_here_are_the_shaders_own() {
-        let resolve = naga::front::wgsl::parse_str(RESOLVE).expect("the resolve parses");
+        let resolve = naga::front::wgsl::parse_str(&resolve_source(LOOP_BOUND))
+            .expect("the resolve parses");
         assert_eq!(constant(&resolve, "N"), LOOP_BOUND);
-        assert_eq!(constant(&resolve, "FIXED_BYTES"), FIXED_BYTES);
-        assert_eq!(constant(&resolve, "FRAGMENT_BYTES"), FRAGMENT_BYTES);
         assert_eq!(constant(&resolve, "ROW_WORDS"), ROW_WORDS);
         assert_eq!(constant(&resolve, "SCRATCH_WORDS"), SCRATCH_WORDS);
         assert_eq!(constant(&resolve, "ROWS_WORDS"), ROWS_WORDS);
+        assert_eq!(constant(&resolve, "FRAG_WORDS"), FRAG_WORDS);
+        assert_eq!(constant(&resolve, "ERROR_SLOTS"), ERROR_SLOTS);
         assert_eq!(constant(&resolve, "TABLE_CHUNKS"), TABLE_CHUNKS);
         assert_eq!(constant(&resolve, "LEAF_WORDS"), LEAF_WORDS);
         assert_eq!(constant(&resolve, "TRACE_WORDS"), TRACE_WORDS);
@@ -1985,25 +2016,24 @@ mod tests {
     }
 
     #[test]
-    fn the_resolve_s_private_and_function_memory_keep_within_wgsl_s_8192_bytes_at_the_bound() {
-        let resolve = naga::front::wgsl::parse_str(RESOLVE).expect("the resolve parses");
-        let (private, function) = memory(&resolve);
-        let n = LOOP_BOUND;
-        // Per fragment: its Frag and its seven lane bytes; the rest is fixed.
-        let fixed = private + function - FRAGMENT_BYTES * n;
-        let left = PRIVATE_BUDGET - private - function;
+    fn the_resolve_s_private_and_function_memory_keep_within_wgsl_s_8192_bytes_at_any_bound() {
+        let at = |n: u32| {
+            let resolve = naga::front::wgsl::parse_str(&resolve_source(n))
+                .unwrap_or_else(|e| panic!("the resolve at N = {n} parses: {e}"));
+            memory(&resolve)
+        };
+        let (private, function) = at(LOOP_BOUND);
         println!(
-            "RESOLVE MEMORY at N = {n}: private {private} bytes, deepest chain of calls' own \
-             {function} bytes; per fragment {FRAGMENT_BYTES} bytes ({}), fixed {fixed} bytes \
-             (budgeted {FIXED_BYTES}); {left} bytes left of {PRIVATE_BUDGET}",
-            FRAGMENT_BYTES * n,
-        );
-        assert!(
-            fixed <= FIXED_BYTES,
-            "fixed {fixed} past the budgeted {FIXED_BYTES}"
+            "RESOLVE MEMORY at N = {LOOP_BOUND}: private {private} bytes, deepest chain of calls' \
+             own {function} bytes; {} bytes left of {PRIVATE_BUDGET}",
+            PRIVATE_BUDGET - private - function
         );
         assert!(private + function <= PRIVATE_BUDGET);
-        assert!(n % 4 == 0 && n < 255);
+        // Nothing the resolve keeps grows with its bound: the same bytes at a quarter and at four
+        // times the drawer's.
+        for n in [LOOP_BOUND / 4, LOOP_BOUND * 4] {
+            assert_eq!(at(n), (private, function), "the resolve's memory at N = {n}");
+        }
     }
 
     #[test]
