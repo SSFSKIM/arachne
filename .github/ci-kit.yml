@@ -275,3 +275,11 @@ gates:
       bash gpu/ci/drawer_measure.sh arrows arrows --frames 0,50,100 --sizes 1920x1080
       --arms exact --reps 3 --control none
     timeout: 240
+  # The loop bound's price against the rule that sets it (drawer_measure --bound-cost): one tile
+  # with every pixel at the ordinary depth, the same with one pixel at the bound, that pixel alone.
+  - name: drawer-measure-bound
+    setup: false
+    on: [dispatch]
+    run: >-
+      bash gpu/ci/drawer_measure.sh bound none --bound-cost --arms exact --reps 5 --control none
+    timeout: 180

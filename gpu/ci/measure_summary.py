@@ -28,7 +28,9 @@ def _median(values: list[float]) -> float | None:
 
 
 def _work_bytes(stats: dict) -> int:
-    """One pool record's bytes in the drawer's work binding: its own, its scratch's, its rows'."""
+    """One pool record's bytes in the drawer's work binding: its own, its scratch's, its rows'
+    and its fragment slot's.
+    """
     return DEFAULT_BINDING // stats["pool_records"] if stats.get("pool_records") else 0
 
 
@@ -343,6 +345,50 @@ def main() -> int:
             }
     rules["5"] = rule5
 
+    # The loop bound's price (`--bound-cost`): each case's exact-arm frame (the median of its
+    # timed draws, the read-back's wait included) against the ordinary tile's.
+    bound_rows = {}
+    for c in cases:
+        if c["group"] != "bound":
+            continue
+        exact = c.get("arms", {}).get("exact", {})
+        row: dict = {"case": c["name"]}
+        if "refused" in c.get("core", {}):
+            row["refused"] = c["core"]["refused"]
+        elif "refused" in exact:
+            row["refused"] = exact["refused"]
+        elif "reported" in exact:
+            stats = exact["reported"]["stats"]
+            times = _drawer_frame_times(exact)
+            found = (c.get("compare") or {}).get("exact") or {}
+            row.update(
+                {
+                    "frame_s": _median(times),
+                    "frames_s": times,
+                    "draw_s": _median(
+                        [
+                            t["stats"]["draw_s"]
+                            for t in exact.get("timings", [])
+                            if "stats" in t
+                        ]
+                    ),
+                    "counting_s": stats["counting_s"],
+                    "fragments": stats["fragments"],
+                    "deepest": stats["deepest"],
+                    "batches": stats["batches"],
+                    "exact_relations": stats["exact_relations"],
+                    "verdict": found.get("verdict"),
+                    "past_one": (found.get("pixels") or {}).get("past_one"),
+                }
+            )
+        bound_rows[c["source"]] = row
+    if bound_rows:
+        base = bound_rows.get("tile-ordinary", {}).get("frame_s")
+        for row in bound_rows.values():
+            if base and row.get("frame_s") is not None:
+                row["to_ordinary"] = row["frame_s"] / base
+        rules["bound"] = {"loop_bound": device.get("loop_bound"), "rows": bound_rows}
+
     out = {
         "part": args.part,
         "runner": args.runner,
@@ -482,6 +528,22 @@ def _markdown(out: dict) -> str:
                     f"A batch costs {_fmt(d['sweep']['seconds_per_batch'])} s (pool swept to a half and a"
                     f" quarter); the batches past 8 cost {_fmt(d['sweep']['cost_of_batches_past_8_s'])} s a frame."
                 )
+        lines.append("")
+    if "bound" in r:
+        lines += [
+            f"## The loop bound's price (N = {r['bound']['loop_bound']}, one 64 x 64 tile)",
+            "",
+            "| case | frame s (median) | x ordinary | draw s | counting s | fragments | deepest |"
+            " exact relations | verdict | past one | refused |",
+            "|---|---|---|---|---|---|---|---|---|---|---|",
+        ]
+        for name, row in r["bound"]["rows"].items():
+            lines.append(
+                f"| {name} | {_fmt(row.get('frame_s'))} | {_fmt(row.get('to_ordinary'), 2)}"
+                f" | {_fmt(row.get('draw_s'))} | {_fmt(row.get('counting_s'))} | {_fmt(row.get('fragments'))}"
+                f" | {_fmt(row.get('deepest'))} | {_fmt(row.get('exact_relations'))} | {_fmt(row.get('verdict'))}"
+                f" | {_fmt(row.get('past_one'))} | {row.get('refused', '-')} |"
+            )
         lines.append("")
     if out["contract"]:
         lines += ["## The official streams against the fixture contract", ""]

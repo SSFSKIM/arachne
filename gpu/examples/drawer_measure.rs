@@ -6,7 +6,8 @@
 //!         [--official <name>=<file.xf>]... [--frames 0,50,100] [--sizes 854x480,1920x1080]
 //!         [--control <frame>:<width>x<height>] [--kit] [--kit-sizes own,480x270] [--stress]
 //!         [--arms exact,approximate] [--threads 2] [--reps 3] [--only <prefix>]...
-//!         [--contract] [--sweep] [--pin-only] [--expect-revision <sha>] [--admitted <file>]
+//!         [--contract] [--sweep] [--bound-cost] [--pin-only] [--expect-revision <sha>]
+//!         [--admitted <file>]
 //!
 //! It prints first the pin it observes and the revision it was built at, then the device's report
 //! (adapter, driver, features, limits, downlevel flags), and refuses (before drawing anything) a
@@ -35,7 +36,10 @@
 //! of the scale scenes and writes `contract.json`. `--kit` draws every frame of every fixture of
 //! the parity kit (`arachne_core::probes::all`) at its own size and at the `--kit-sizes` given;
 //! `--stress` the stress streams. `--sweep` draws each official 1080p frame again with the pool
-//! at a half and a quarter of the binding, for the cost of a batch.
+//! at a half and a quarter of the binding, for the cost of a batch. `--bound-cost` prices the
+//! resolve's loop bound against the rule that sets it (`arachne_gpu::drawer::LOOP_BOUND`): one
+//! tile drawn whole with every pixel at the ordinary depth, the same tile with one pixel at the
+//! bound (its planes well apart, and a few steps of the plane grid apart), and that pixel alone.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -56,7 +60,8 @@ const USAGE: &str = "usage: drawer_measure --door software|gpu --out <dir> [--co
                      [--keep] [--official <name>=<file.xf>]... [--frames 0,50,100] \
                      [--sizes 854x480,1920x1080] [--control <frame>:<w>x<h>] [--kit] \
                      [--kit-sizes own,480x270] [--stress] [--arms exact,approximate] \
-                     [--threads 2] [--reps 3] [--only <prefix>]... [--contract]";
+                     [--threads 2] [--reps 3] [--only <prefix>]... [--contract] [--sweep] \
+                     [--bound-cost] [--pin-only] [--expect-revision <sha>] [--admitted <file>]";
 
 /// Rows of the core's contributor report read per call: each call lowers the whole frame again,
 /// and a call's report of every pixel it covers is held at once.
@@ -92,6 +97,7 @@ struct Options {
     only: Vec<String>,
     contract: bool,
     sweep: bool,
+    bound_cost: bool,
     pin_only: bool,
     expect_revision: Option<String>,
     admitted: Option<PathBuf>,
@@ -124,6 +130,7 @@ fn options() -> Result<Options, String> {
         only: Vec::new(),
         contract: false,
         sweep: false,
+        bound_cost: false,
         pin_only: false,
         expect_revision: None,
         admitted: None,
@@ -194,6 +201,7 @@ fn options() -> Result<Options, String> {
             "--only" => o.only.push(value()?),
             "--contract" => o.contract = true,
             "--sweep" => o.sweep = true,
+            "--bound-cost" => o.bound_cost = true,
             "--pin-only" => o.pin_only = true,
             "--expect-revision" => o.expect_revision = Some(value()?),
             "--admitted" => o.admitted = Some(PathBuf::from(value()?)),
@@ -1080,6 +1088,80 @@ fn stress() -> Result<Vec<(String, u32, u32, Stream)>, String> {
     Ok(out)
 }
 
+/// The side of the drawer's tile, which the loop bound's rule is stated against
+/// (`LOOP_BOUND = TILE * ORDINARY_DEPTH`).
+const BOUND_TILE: u32 = arachne_gpu::drawer::LOOP_BOUND / arachne_gpu::drawer::ORDINARY_DEPTH;
+
+/// The loop bound's price: a frame of one tile, seen from straight above, where each pixel holds
+/// [`ORDINARY_DEPTH`] see-through triangles at parallel planes well apart (each covering the whole
+/// tile) — the ordinary tile; the same tile with one pixel holding [`LOOP_BOUND`]: the ordinary
+/// fragments and enough small see-through triangles inside that pixel alone, on parallel planes
+/// well apart (`tile-deep`) or a few steps of the plane grid apart, so that the order reads each
+/// pair in the exact tier (`tile-deep-near`); and the pixel's [`LOOP_BOUND`] small triangles alone
+/// (`pixel-alone`). Every fragment of the deep pixel covers some of its order points.
+fn bound_cost() -> Result<Vec<(String, Stream)>, String> {
+    use arachne_gpu::drawer::{LOOP_BOUND, ORDINARY_DEPTH};
+    let side = BOUND_TILE;
+    let view = probes::view(side, side, 0.0, -90f64.to_radians());
+    let focal = 20.0;
+    // The world's units of one pixel at the plane through the origin, and the centre of the pixel
+    // right of and below the frame's centre (which lies on a pixel corner).
+    let unit = view.frame_width / f64::from(side);
+    let centre = [0.5 * unit, -0.5 * unit];
+    let tri = |slot: u32, corners: [[f64; 3]; 3], rgba: [f64; 4]| {
+        let shape = Shape::new(ShapeData::Mesh {
+            positions: corners.to_vec(),
+            triangles: vec![[0, 1, 2]],
+            normals: None,
+        });
+        let record = probes::mesh_record(slot, &shape, rgba, false);
+        (shape, record)
+    };
+    let tint = |i: u32| {
+        let c = f64::from(i % 7) / 7.0;
+        [c, 1.0 - c, 0.5, 0.3]
+    };
+    // A triangle wider than the frame at depth `z`.
+    let wide = |slot: u32, z: f64| tri(slot, [[-8.0, -8.0, z], [24.0, -8.0, z], [-8.0, 24.0, z]], tint(slot));
+    // A triangle inside the chosen pixel at depth `z`, its corners at most 0.45 of a pixel from the
+    // pixel's centre once projected (each point scaled back by the projection's factor at `z`).
+    let small = |slot: u32, z: f64| {
+        let s = unit * (focal - z) / focal;
+        let at = |dx: f64, dy: f64| [(centre[0] / unit + dx) * s, (centre[1] / unit + dy) * s, z];
+        tri(slot, [at(-0.4, -0.35), at(0.4, -0.35), at(0.0, 0.45)], tint(slot))
+    };
+    let ordinary = |items: &mut Vec<(Shape, Record)>| {
+        for k in 0..ORDINARY_DEPTH {
+            let z = -0.95 + 1.9 * f64::from(k) / f64::from(ORDINARY_DEPTH - 1);
+            items.push(wide(items.len() as u32 + 1, z));
+        }
+    };
+    let deep = |items: &mut Vec<(Shape, Record)>, count: u32, step: f64| {
+        for i in 0..count {
+            let z = -0.9 + step * f64::from(i);
+            items.push(small(items.len() as u32 + 1, z));
+        }
+    };
+    let apart = 1.8 / f64::from(LOOP_BOUND);
+    let near = 3.0 * PLANE_GRID;
+    let mut out = Vec::new();
+    let mut items = Vec::new();
+    ordinary(&mut items);
+    out.push(("tile-ordinary".to_string(), stream_of(view.clone(), &items)?));
+    let mut items = Vec::new();
+    ordinary(&mut items);
+    deep(&mut items, LOOP_BOUND - ORDINARY_DEPTH, apart);
+    out.push(("tile-deep".to_string(), stream_of(view.clone(), &items)?));
+    let mut items = Vec::new();
+    ordinary(&mut items);
+    deep(&mut items, LOOP_BOUND - ORDINARY_DEPTH, near);
+    out.push(("tile-deep-near".to_string(), stream_of(view.clone(), &items)?));
+    let mut items = Vec::new();
+    deep(&mut items, LOOP_BOUND, apart);
+    out.push(("pixel-alone".to_string(), stream_of(view, &items)?));
+    Ok(out)
+}
+
 fn square_points(half: f64) -> Vec<[f64; 3]> {
     let c = [[-half, -half, 0.0], [half, -half, 0.0], [half, half, 0.0], [-half, half, 0.0]];
     let mut points = Vec::new();
@@ -1265,6 +1347,20 @@ fn run() -> Result<(), String> {
     }
     if run.o.kit {
         kit(&mut run)?;
+    }
+    if run.o.bound_cost {
+        for (name, stream) in bound_cost()? {
+            run.case(Case {
+                name: format!("bound-{name}"),
+                group: "bound",
+                source: name.clone(),
+                frame: 0,
+                stream,
+                width: BOUND_TILE,
+                height: BOUND_TILE,
+                control: false,
+            })?;
+        }
     }
     eprintln!("drawer_measure: {} cases", run.written.len());
     Ok(())
