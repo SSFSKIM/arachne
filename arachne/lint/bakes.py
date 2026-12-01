@@ -221,7 +221,7 @@ def bake_findings(
                 message=_message(found, things, each.t),
                 line=play.source_line if play is not None else None,
                 detail=detail,
-                fix=fix_line(detail),
+                fix=fix_line(detail, _flow_start(found, made)),
             )
         )
     return out
@@ -271,16 +271,56 @@ def _computing(record: Record, t: Fraction, *, initial: bool) -> PlayRecord | No
     return record.play_at(t)
 
 
-def fix_line(detail: Mapping[str, object]) -> str:
+def fix_line(detail: Mapping[str, object], start: tuple[int, int] | None = None) -> str:
     """The fix line of a ``sim.unstable`` finding's signal, by its detail: a
-    flow's speed names the speed found.
+    flow's speed names the speed found. ``start``, for a flow's finding that
+    came in its start from rest (``arachne.simulation.fluid.start_from_rest``),
+    is its lead and the start ramp's length in ticks: the line then names
+    declaring or lengthening the lead.
     """
     signal = str(detail.get("signal"))
     line = _FIXES.get(signal, "")
     if signal == "flow_speed":
         value = detail.get("value")
         line = line.format(value="that speed" if value is None else f"{value:.6g} u/s")
+    if start is not None:
+        line += " " + _from_rest(*start)
     return line
+
+
+def _from_rest(lead: int, ramp: int) -> str:
+    """What a flow's fix line adds for a finding of its start from rest,
+    with a lead of ``lead`` ticks where the start ramp takes ``ramp``.
+    """
+    enough = f"at least {ramp} ticks (lead={ramp}/60)"
+    if lead == 0:
+        return (
+            "The flow started from rest with no lead, its sides at their full"
+            f" speeds at once, and this came in its first {ramp} ticks: declare a"
+            f" lead of {enough}, over which the solver brings the sides up to"
+            " their speeds before the fluid enters."
+        )
+    ticks = "1 tick" if lead == 1 else f"{lead} ticks"
+    return (
+        f"The flow started from rest with a lead of {ticks}, shorter than the"
+        f" {ramp} ticks over which the solver brings its sides up to their"
+        " speeds, so its start ramp was cut to the lead, and this came in its"
+        f" first {ramp} ticks: lengthen the lead to {enough}."
+    )
+
+
+def _flow_start(
+    found: BakeFinding, made: Mapping[str, tuple[Origin, Mobject]]
+) -> tuple[int, int] | None:
+    """The start of a flow's finding, as :func:`fix_line` takes it, or
+    ``None`` for any other finding.
+    """
+    if not str(found.detail.get("signal")).startswith("flow_"):
+        return None
+    from arachne.simulation.fluid import start_from_rest
+
+    fluid = made.get(found.ids[0])
+    return None if fluid is None else start_from_rest(fluid[1], found.row)
 
 
 def _flow_message(found: BakeFinding, fluid: str, t: Fraction | None) -> str:

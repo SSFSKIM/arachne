@@ -296,6 +296,34 @@ def test_flows_alike_but_for_their_reference_length_keep_one_payload(
     assert len(set(reynolds)) == 3
 
 
+def test_a_flow_baked_again_under_another_name_keeps_the_first_payload(
+    opened, monkeypatch, bakes_made
+):
+    """Two declarations that differ in their speed limit miss each other's
+    memo and are both baked; their bytes are equal, so the second holds the
+    first's payload and the record keeps it once.
+    """
+    small = 31 * 16 * 16 * 12
+    monkeypatch.setattr(fluid_module, "CONTENT_BOUND", 2 * small)
+    session = opened("TwoLimits")
+    lower, higher = (
+        session.module.MADE[name]._declaration for name in ("lower", "higher")
+    )
+    assert fluid_module.build(lower).identity() == fluid_module.build(higher).identity()
+    bakes, occurrences = _occurrences(session)
+    assert len(bakes_made) == 2
+    kept = [
+        bakes.held[fluid_module._FlowKey(fluid_module._flow_digest(d), d.rows)]
+        for d in (lower, higher)
+    ]
+    assert kept[0] is not kept[1]
+    assert kept[0].content is kept[1].content
+    (content,) = bakes.contents.values()
+    assert kept[0].content is content
+    assert len({o.content for o in occurrences}) == 1
+    assert len({o.declaration for o in occurrences}) == 2
+
+
 @pytest.mark.parametrize("scene", ["SmallThenLarge", "LargeThenSmall"])
 def test_a_second_fluid_past_the_record_s_bound_is_refused(opened, small_bound, scene):
     with pytest.raises(RaisedFinding) as raised:
@@ -597,6 +625,78 @@ def test_a_divergence_over_the_tolerance_reaches_the_lint(opened, monkeypatch):
     assert "divergence of 0.0003 at tick 5" in finding.message
     assert "tolerance of 0.0002" in finding.message
     assert "pressure work" in finding.fix
+
+
+def _inject(monkeypatch, row: int, kind: int, lead: int, value: float) -> None:
+    """Every crate built from here finds one more ``(row, kind, lead)``,
+    of ``value``.
+    """
+    build = fluid_module.build
+
+    class Finding:
+        def __init__(self, crate):
+            self._crate = crate
+
+        def __getattr__(self, name):
+            return getattr(self._crate, name)
+
+        def findings(self):
+            found = self._crate.findings().tolist()
+            found.append([row, kind, lead, 0])
+            return np.array(found, dtype=np.uint32).reshape(-1, 4)
+
+        def finding_values(self):
+            return np.append(self._crate.finding_values(), np.float32(value))
+
+    monkeypatch.setattr(fluid_module, "build", lambda d: Finding(build(d)))
+
+
+RAMP = int(arachne_sim.START_RAMP)
+
+
+@pytest.mark.parametrize(
+    ("scene", "row", "lead", "says"),
+    [
+        # In a lead of one tick from rest: the ramp was cut to it.
+        ("ShortLead", 0, 1, "cut"),
+        # In the first rows of a stay with no lead, from rest.
+        ("OnlyAFluid", 2, 0, "declare"),
+        ("OnlyAFluid", RAMP - 1, 0, "declare"),
+        # Past them, or a start in motion: the signal's own line.
+        ("OnlyAFluid", RAMP, 0, None),
+        ("InMotion", 2, 0, None),
+    ],
+)
+def test_a_finding_of_a_start_from_rest_names_the_lead(
+    opened, monkeypatch, scene, row, lead, says
+):
+    assert 0 < 1 < RAMP
+    _inject(monkeypatch, row, arachne_sim.FLOW_SPEED, lead, 9.0)
+    session = opened(scene)
+    _, found = _simulation(session)
+    (finding,) = [f for f in found if f.detail["value"] == 9.0]
+    own = bakes_module.fix_line(finding.detail)
+    assert finding.fix.startswith(own)
+    added = finding.fix[len(own) :]
+    if says is None:
+        assert added == ""
+    elif says == "cut":
+        assert f"a lead of 1 tick, shorter than the {RAMP} ticks" in added
+        assert "start ramp was cut to the lead" in added
+        assert f"lengthen the lead to at least {RAMP} ticks (lead={RAMP}/60)" in added
+    else:
+        assert "no lead" in added
+        assert f"declare a lead of at least {RAMP} ticks (lead={RAMP}/60)" in added
+
+
+def test_a_refusal_in_a_lead_shorter_than_the_ramp_names_the_lead(monkeypatch):
+    _inject(monkeypatch, 0, arachne_sim.FLOW_NON_FINITE, 1, float("nan"))
+    with pytest.raises(RaisedFinding) as raised:
+        Session.open(SCENES, "ShortLead", config={**SMALL, "frame_rate": 15})
+    served = raised.value.finding()
+    assert served["fix"].startswith(bakes_module.fix_line(raised.value.detail))
+    assert "start ramp was cut to the lead" in served["fix"]
+    assert str(raised.value).endswith(served["fix"])
 
 
 # Determinism

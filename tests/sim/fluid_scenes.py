@@ -248,6 +248,41 @@ class LargeThenSmall(Scene):
         self.wait(0.5)
 
 
+class TwoLimits(Scene):
+    """Two small channels (0.5 s) alike but for their speed limits, 1.5 and
+    2.5 u/s, whose ticks take the same number of substeps: one flow,
+    declared twice.
+    """
+
+    def construct(self):
+        MADE["lower"] = lower = channel(duration=0.5, speed_limit=1.5)
+        MADE["higher"] = higher = channel(duration=0.5, speed_limit=2.5)
+        self.add(lower)
+        self.wait(0.25)
+        self.add(higher)
+        self.wait(0.5)
+
+
+class ShortLead(Scene):
+    """The channel from rest with a lead of one tick, shorter than the
+    start ramp.
+    """
+
+    def construct(self):
+        MADE["channel"] = flow = channel(lead=1 / 60)
+        self.add(flow)
+        self.wait(1)
+
+
+class InMotion(Scene):
+    """The channel started in motion at its inflow's speed, with no lead."""
+
+    def construct(self):
+        MADE["channel"] = flow = channel(velocity=lambda x, y: (1.0, 0.0))
+        self.add(flow)
+        self.wait(1)
+
+
 class OverflowingInItsLead(Scene):
     def construct(self):
         self.add(overflowing(lead=0.25))

@@ -307,8 +307,11 @@ class Fluid(Mobject):
     once here on the cells' faces, or the two face arrays (``(nx + 1) * ny``
     x velocities, ``nx * (ny + 1)`` y velocities, ``i`` along x first); by
     default the flow starts at rest. ``lead`` is seconds of flow computed
-    before the stay's first row and not kept; ``duration`` is the stay's
-    length in seconds; each a whole number of ticks.
+    before the stay's first row and not kept; a flow from rest brings its
+    sides up to their speeds over the lead's first ticks (the crate's start
+    ramp, cut to a shorter lead), so that it does not start all at once.
+    ``duration`` is the stay's length in seconds; each a whole number of
+    ticks.
 
     Declare its obstacles (:meth:`obstacle`) and dye (:meth:`dye`), then add
     it to the scene: it is computed there, whole. Its declaration is closed
@@ -662,7 +665,7 @@ def _bake(
     )
     for row, kind, lead, _ in found:
         if kind == arachne_sim.FLOW_NON_FINITE:
-            _refuse_non_finite(tick, row, lead)
+            _refuse_non_finite(tick, row, lead, _ramping(declaration, row))
     nx, ny = declaration.cells
     producer, version, solver, solver_version, integrator, built, features = (
         crate.identity()
@@ -694,9 +697,12 @@ def _bake(
     return _Baked(content, found), digest
 
 
-def _refuse_non_finite(tick: int, row: int, lead: int) -> None:
+def _refuse_non_finite(
+    tick: int, row: int, lead: int, start: tuple[int, int] | None
+) -> None:
     """Refuse a stay entering at ``tick`` whose flow went non-finite at its
-    ``row``, or ``lead`` ticks before its first row.
+    ``row``, or ``lead`` ticks before its first row; ``start`` as
+    :func:`_ramping` gives it.
     """
     at = tick + row - lead
     when = (
@@ -712,8 +718,35 @@ def _refuse_non_finite(tick: int, row: int, lead: int) -> None:
         f"the fluid's flow went non-finite {when}: it left what the solver"
         " computes, and nothing of it is put in the record",
         detail=detail,
-        fix=fix_line(detail),
+        fix=fix_line(detail, start),
     )
+
+
+def start_from_rest(fluid: Mobject, row: int) -> tuple[int, int] | None:
+    """For a finding of ``fluid`` at ``row`` of its stay: its lead and the
+    crate's start ramp, in ticks, when the finding came in its start from
+    rest (``_ramping``); ``None`` otherwise, or for a mobject that is no
+    fluid.
+    """
+    return _ramping(fluid._declaration, row) if isinstance(fluid, Fluid) else None
+
+
+def _ramping(declaration: FluidDeclaration, row: int) -> tuple[int, int] | None:
+    """``(lead, ramp)`` when a finding at ``row`` of a stay of
+    ``declaration`` came in its start from rest: the flow started at rest,
+    its lead shorter than the crate's start ramp of ``ramp`` ticks (so the
+    ramp was cut to the lead, or there was none), and the finding within the
+    ramp's length of the flow's first tick (one of the lead's, kept at row
+    0, or a stay's row less than the ramp less the lead). A longer lead held
+    the whole ramp, which a still longer one would not lengthen.
+    """
+    import arachne_sim
+
+    ramp = int(arachne_sim.START_RAMP)
+    lead = declaration.lead
+    if declaration.velocity is not None or lead + row >= ramp:
+        return None
+    return lead, ramp
 
 
 def _findings(
