@@ -26,8 +26,13 @@ from arachne import (
     X,
     vec,
 )
+from arachne.fields import ArraySource, Grid, reading, sqrt
 from arachne.fields.law import integrate
+from arachne.lint.codes import CODES
+from arachne.lint.raised import RaisedFinding
 from arachne.quantities import PointProbe, value_at
+from arachne.server.dispatch import Dispatcher
+from arachne.server.protocol import REFUSED, RpcError
 from arachne.session import Session
 from arachne.timeline import admission
 from arachne.timeline.keys import unkeyable, value_key
@@ -127,8 +132,6 @@ def test_past_its_duration_a_path_stays_whole(turns):
     assert later["field.time"] == 6
     assert later["field.position"] == whole["field.position"]
     assert later["field.arc_length"] == pytest.approx(1.5 * 5, abs=1e-6)
-    drawn = turns.scene.mobjects[0]
-    assert drawn.ended is None
 
 
 def test_a_point_query_answers_unknown(turns):
@@ -208,20 +211,70 @@ def test_the_same_path_is_shown_at_15_and_60_frames_a_second():
         fast.close()
 
 
-def test_a_path_that_leaves_its_source_ends_at_the_edge_and_says_so():
-    session = _open("Ends")
+def test_a_rate_changed_in_a_scene_moves_the_shown_time_from_its_tick():
+    session = _open("Rates")
     try:
-        (out,) = [m for m in session.scene.mobjects if isinstance(m, Trajectory)]
-        why, at = out.ended
-        assert why == "domain"
         ids = _ids(session)
-        early = _values(session, F(1, 2), ids["out"])["field.position"]
-        assert early == pytest.approx((0.5, 0.0, 0.0), abs=1e-12)
-        last = _values(session, 2, ids["out"])["field.position"]
-        assert last == _values(session, at + F(1, 60), ids["out"])["field.position"]
-        assert 1 - 1 / 60 <= last[0] <= 1
+        # Rate 1 to 1 s, then 2 from the tick it is set at: source time is
+        # 2 (t - 0) from there.
+        for t, shown in ((F(1, 2), F(1, 2)), (F(3, 2), F(3)), (F(2), F(4))):
+            values = _values(session, t, ids["path"])
+            assert values["field.time"] == shown, t
+            point = _circle((0, 1), (0, 0), float(shown))
+            assert values["field.position"] == pytest.approx((*point, 0.0), abs=1e-7)
     finally:
         session.close()
+
+
+def _refusal(tmp_path: Path, scene: str) -> dict:
+    server = Dispatcher()
+    config = {**SMALL, "media_dir": str(tmp_path / "media")}
+    with pytest.raises(RpcError) as raised:
+        server.handle("open", {"file": str(SCENES), "scene": scene, "config": config})
+    assert raised.value.code == REFUSED, raised.value.data
+    return raised.value.data["finding"]
+
+
+def test_a_scene_whose_path_would_leave_its_source_is_refused_by_name(tmp_path):
+    finding = _refusal(tmp_path, "Ends")
+    assert finding["code"] == "field.outside"
+    assert finding["severity"] == "error"
+    assert finding["fix"] == CODES["field.outside"].fix
+    assert finding["detail"]["why"] == "domain"
+    assert finding["detail"]["subject"]
+    # It crosses x 1 at 1 s; it stops at the last tick inside.
+    assert 1 - 2 / 60 <= finding["detail"]["source_time"] <= 1
+
+
+def _made_outside(law: Law, duration=2, **clock) -> RaisedFinding:
+    with pytest.raises(RaisedFinding) as raised:
+        Trajectory(law, (0, 0), (0.5, 0), duration=duration, **clock)
+    assert raised.value.code == "field.outside"
+    return raised.value
+
+
+def test_a_path_that_would_stop_within_its_duration_is_refused_where_it_is_made():
+    wind = Formula(dimension=2, w=vec(0 * X, 0 * X), domain=((-1, 1), (-1, 1)))
+    found = _made_outside(Law(reading(wind, "w")), duration=3, start=1, rate=F(1, 2))
+    assert found.detail["why"] == "domain"
+    # At 0.5 a second it leaves x 1 at 2 s of its own time: 5 s of the
+    # scene's at half rate from 1.
+    assert 2 - 1 / 30 <= found.detail["source_time"] <= 2
+    assert found.detail["t"] == pytest.approx(1 + 2 * found.detail["source_time"])
+    assert "domain" in found.what
+    held = ArraySource(
+        Grid((2, 2), (-5.0, -5.0), (10.0, 10.0)),
+        {"g": np.zeros((2, 2, 2, 3))},
+        units={"g": "u/s^2"},
+        step=0.5,
+    )
+    found = _made_outside(Law(reading(held, "g")))
+    assert found.detail["why"] == "time"
+    assert found.detail["source_time"] == 0.5
+    found = _made_outside(Law(vec(1 / sqrt(1 - X), 0)), duration=4)
+    assert found.detail["why"] == "not_finite"
+    assert 0 < found.detail["source_time"] < 4
+    assert "finite" in found.what
 
 
 # Outside a scene

@@ -69,9 +69,23 @@ class Falls(Scene):
         self.wait(3)
 
 
+class Rates(Scene):
+    """A path under ``TURNING`` at speed 1.5 from the origin heading right,
+    first shown in the scene at 0; its clock's rate set to 2 at 1 s.
+    """
+
+    def construct(self):
+        path = Trajectory(TURNING, (0, 0), (1.5, 0), duration=5)
+        self.add(path)
+        self.wait(1)
+        path.rate = 2
+        self.wait(1)
+
+
 class Ends(Scene):
-    """A path that leaves its source's domain: a wind of nothing over the
-    box from -1 to 1, crossed heading right at 1 from the origin.
+    """A path that would leave its source's domain within its duration: a
+    wind of nothing over the box from -1 to 1, crossed heading right at 1
+    from the origin, over 2 s. It is refused where it is made.
     """
 
     def construct(self):

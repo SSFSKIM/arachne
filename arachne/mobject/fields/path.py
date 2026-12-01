@@ -11,9 +11,10 @@ each two ticks' points, the cubic curve tangent to the velocity at both.
 Before source time 0 it holds its start point; past its duration it stays
 whole. Nothing is integrated while a frame is drawn or a query answered.
 
-A path that leaves the domain or the time of a source its law reads, or
-whose state stops being finite, ends at the last tick it reached and stays
-whole from there; :attr:`Trajectory.ended` says why and when.
+A path that would leave the domain or the time of a source its law reads,
+or whose state would stop being finite, within its duration is refused
+where it is made, as ``field.outside``: its ``why`` is ``domain``, ``time``
+or ``not_finite``, and it names the source time the path stops at.
 
 A trajectory draws a law, not a source (its :attr:`~.FieldDrawing.source`
 is ``None``), so it answers no point query: it has no channel. It reports, under ``field.``, ``field.time`` (``s``), the
@@ -40,7 +41,6 @@ from typing import Any, ClassVar
 import numpy as np
 
 from ... import quantities
-from ...fields.clock import tick_time
 from ...fields.law import Law, PathTable, checked_law, integrate
 from ...fields.source import exact_time
 from ...quantities import At, PointRead, Quantity
@@ -48,13 +48,12 @@ from ...timeline.clock import TICK_RATE
 from ..types.vectorized_mobject import VMobject
 from ..values import FrozenPoints, adopt
 from .drawing import (
-    IDENTITY,
     FieldDrawing,
     PlacedPoints,
-    _exact,
+    _finding,
     _notice,
-    _present,
     axes_place,
+    clock_of,
 )
 
 
@@ -127,16 +126,11 @@ class Trajectory(PlacedPoints, FieldDrawing, VMobject):
         table = integrate(
             law, position, velocity, ticks=ticks, steps_per_tick=steps_per_tick
         )
-        start = _exact(start, "A start")
-        rate = _exact(rate, "A rate")
-        if rate == 0:
-            raise ValueError(
-                "A rate is not 0: hold a drawing still with running = False."
-            )
+        start, rate = clock_of(start, rate)
         super().__init__(**kwargs)
+        if table.ended is not None:
+            raise _stops_early(self, table, start, rate)
         first = np.asarray(table.positions)[0]
-        now = _present()
-        tick = Fraction(0) if now is None else tick_time(now)
         own = self.__dict__
         own["_field_source"] = None
         own["_field_source_key"] = law.key
@@ -148,14 +142,7 @@ class Trajectory(PlacedPoints, FieldDrawing, VMobject):
             ticks,
             table.steps_per_tick,
         )
-        own["_field_start"] = start
-        own["_field_rate"] = rate
-        own["_field_running"] = True
-        own["_field_driven"] = False
-        own["_field_place"] = IDENTITY if place is None else place
-        own["_field_time"] = rate * (tick - start)
-        own["_field_shown"] = None
-        own["_field_shown_key"] = None
+        self._init_clock(place=place, start=start, rate=rate)
         own["_field_path"] = table
         own["_field_curve"] = _curve(table)
         own["_field_anchor"] = adopt(
@@ -169,14 +156,14 @@ class Trajectory(PlacedPoints, FieldDrawing, VMobject):
         """The law the path follows."""
         return self._field_law
 
-    @property
-    def ended(self) -> tuple[str, Fraction] | None:
-        """``None`` when the path was integrated for its whole duration;
-        else why it stopped (``"domain"`` or ``"time"``: a source its law
-        reads had no value there; ``"not_finite"``) and the source time of
-        the last tick it reached.
+    def _field_check_sampling(self) -> None:
+        """Nothing to refuse: a trajectory samples no source, and its
+        steps in time are declared (``steps_per_tick``).
         """
-        return self._field_path.ended
+
+    def _field_period(self) -> float | None:
+        """None: a trajectory shows no declared wave."""
+        return None
 
     def _field_follow(self, tick: Fraction) -> None:
         """Show the source time of the scene tick ``tick`` (the driver's
@@ -207,6 +194,35 @@ class Trajectory(PlacedPoints, FieldDrawing, VMobject):
         digest.update(self._field_source_key)
         digest.update(repr(self._field_sampling).encode())
         return f"field Trajectory {digest.hexdigest()}"
+
+
+#: What each way a path stops is, in a finding's words.
+_STOPS = {
+    "domain": "leaves the domain of a source its law reads",
+    "time": "leaves the time of a source its law reads",
+    "not_finite": "stops being finite",
+}
+
+
+def _stops_early(
+    drawing: Trajectory, table: PathTable, start: Fraction, rate: Fraction
+) -> Exception:
+    """``field.outside`` for ``drawing``, whose path ``table`` stops before
+    its declared duration: why, the source time of the last tick it reaches
+    and the scene time its clock reaches that at.
+    """
+    assert table.ended is not None
+    why, stops = table.ended
+    return _finding(
+        "field.outside",
+        f"a {type(drawing).__name__}'s path {_STOPS[why]} at source time"
+        f" {float(stops):g} s, within its duration of"
+        f" {table.ticks / TICK_RATE:g} s",
+        drawing,
+        why=why,
+        source_time=float(stops),
+        t=float(start + stops / rate),
+    )
 
 
 def _the_tick(held: Mapping[str, Any]) -> int:
