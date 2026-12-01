@@ -302,7 +302,7 @@ class _ArrowBand(PlacedPoints, FieldDrawing, VMobject):
             self._field_shows(),
             self._field_channel,
             self._field_sampling,
-            self._field_time,
+            self._field_derived_at(),
             self._field_magnitudes,
             self._field_bands,
         )[self._field_band]

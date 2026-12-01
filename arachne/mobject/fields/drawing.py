@@ -9,7 +9,11 @@ What it records at every capture is small: the source by reference, the
 source time it shows (``field.time``), whether its driver has run on it, its
 placement, and, for a source that reads a bake, the shown tick's rows, which
 its driver puts on it because a frame is drawn with no record in reach. Its
-geometry is derived from those when it is read, never stored.
+geometry is derived from those when it is read, never stored, and kept in a
+small cache keyed by the source time it is derived at: the shown time, or,
+for a channel its source declares does not change with time
+(:meth:`~arachne.fields.source.Source.time_independent`), one time for every
+tick, so a running drawing of a still field is derived once.
 
 **Its place.** A drawing shows its source over a region of the source's own
 coordinates and puts that picture into the scene through its
@@ -746,6 +750,20 @@ class FieldDrawing:
         """What a drawing does after its time is set: nothing, unless it has
         no points of its own (:class:`~.vectors.FieldVectors`).
         """
+
+    def _field_derived_at(self) -> Fraction:
+        """The source time the drawing's geometry is derived at, the key of
+        what it derives: its shown time; for a channel that does not change
+        with time (:meth:`~.Source.time_independent`), one time for every
+        tick, the first of the source's time (else 0), so a running drawing
+        of it is derived once, while ``field.time`` still moves with the
+        tick.
+        """
+        source = self._field_source
+        if not source.time_independent(self._field_channel):
+            return self._field_time
+        span = source.span()
+        return Fraction(0) if span is None else span[0]
 
     def _field_shows(self) -> Source:
         """The source the picture reads: the bake's rows on the drawing, or

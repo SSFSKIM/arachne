@@ -403,3 +403,12 @@ class PlaneDrawingsAt(Scene):
         self.add(contours, lines, shown, beads)
         self.wait(1)
         self.play(contours.animate.shift(UP), run_time=1)
+
+
+class StillLines(Scene):
+    """Field lines of a field that does not change, running for 1 s."""
+
+    def construct(self):
+        still = FieldLines(TURN, "v", [(1, 0), (0.5, 0.5)], length=2)
+        self.add(still)
+        self.wait(1)

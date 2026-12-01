@@ -148,7 +148,7 @@ def _moved_shape(drawing: Any) -> np.ndarray:
         drawing._field_shows(),
         drawing._field_channel,
         positions,
-        drawing._field_time,
+        drawing._field_derived_at(),
         along,
         scale,
     )

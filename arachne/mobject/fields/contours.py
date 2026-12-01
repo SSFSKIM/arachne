@@ -429,7 +429,7 @@ class _LevelCurve(PlacedPoints, FieldDrawing, VMobject):
             self._field_shows(),
             self._field_channel,
             self._field_sampling,
-            self._field_time,
+            self._field_derived_at(),
             self._field_all_levels,
         )[self._field_level]
 

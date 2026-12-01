@@ -186,6 +186,14 @@ class Source:
         """
         return None
 
+    def time_independent(self, channel: str) -> bool:
+        """Whether ``channel``'s values are the same at every source time
+        the source has values at: what lets a drawing derive its geometry
+        once rather than at every tick its clock moves. ``False`` unless the
+        source can say so.
+        """
+        return False
+
     def shortest_period(self, channel: str) -> float | None:
         """The shortest period, in source seconds, the source declares for
         ``channel`` (a wave's), or ``None`` when it declares none.
