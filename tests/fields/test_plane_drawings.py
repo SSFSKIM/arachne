@@ -367,7 +367,7 @@ def test_between_two_samples_a_line_of_plain_waves_is_within_its_bound():
     worst = 0.0
     for start in (F(0), F(1, 3), F(7, 10)):
         drawn = Displaced(line(6.0, 60), PAIR, "h", start=-start)
-        curves = _curves(drawn.submobjects[0].points)
+        curves = _curves(drawn.points)
         # Each curve's middle: Bezier parameter 1/2.
         middle = (curves[:, 0] + 3 * curves[:, 1] + 3 * curves[:, 2] + curves[:, 3]) / 8
         rest_x = middle[:, 0]
@@ -401,7 +401,7 @@ def test_no_bound_is_claimed_for_a_packet_whose_peak_falls_between_samples():
     )
     drawn = Displaced(line(6.0, 32), packet, "h")
     assert drawn.bound is None
-    curves = _curves(drawn.submobjects[0].points)
+    curves = _curves(drawn.points)
     middle = (curves[:, 0] + 3 * curves[:, 1] + 3 * curves[:, 2] + curves[:, 3]) / 8
     peak = int(np.argmin(np.abs(middle[:, 0] - 3 / 32)))
     error = abs(middle[peak, 1] - amplitude)
@@ -476,11 +476,9 @@ def test_a_mark_with_members_moves_as_one_and_keeps_its_style_and_structure():
         == labelled.submobjects[0][0].get_fill_color()
     )
     shown = Displaced(line().set_stroke("#00FF00", width=7), WAVE, "h")
-    assert shown.submobjects[0].get_stroke_width() == 7
-    assert (
-        shown.submobjects[0].get_stroke_color()
-        == line().set_stroke("#00FF00").get_stroke_color()
-    )
+    assert not shown.submobjects
+    assert shown.get_stroke_width() == 7
+    assert shown.get_stroke_color() == line().set_stroke("#00FF00").get_stroke_color()
 
 
 def test_a_displaced_object_refuses_what_it_cannot_move():
@@ -576,7 +574,9 @@ def test_the_key_moves_with_what_each_drawing_is_made_with():
     assert _key(moved(scale=2)) != _key(moved())
     assert _key(moved(direction=RIGHT)) != _key(moved())
     assert _key(moved(line().shift(UP))) != _key(moved())
-    assert _key(moved().submobjects[0]) != _key(moved(scale=2).submobjects[0])
+    beads = moved(row())
+    assert _key(beads.submobjects[0]) != _key(moved(row(), scale=2).submobjects[0])
+    assert _key(beads.submobjects[0]) != _key(beads.submobjects[1])
 
 
 # The colour difference the arrows' bands are measured by

@@ -26,9 +26,10 @@ travelling or standing waves (amplitudes ``A_i``, wavelengths ``L_i``),
 anything else (a packet, a wave from a point, a product, a formula with no
 wave, a curved base, a row of marks) it is ``None``.
 
-The drawing's members mirror the base's family: each member with points is
-a derived path, fixed when the drawing is made, so the record keeps its
-shown time and not its points.
+A displaced line is one derived path, the drawing itself; a row's members
+mirror the base's family, each member with points a derived path, fixed
+when the drawing is made. The record keeps their shown time, not their
+points.
 """
 
 from __future__ import annotations
@@ -109,7 +110,29 @@ def _gap(positions: np.ndarray) -> float:
     return float(np.linalg.norm(np.diff(positions, axis=0), axis=1).max())
 
 
-class Displaced(FieldDrawing, VGroup):
+def _moved_shape(drawing: Any) -> np.ndarray:
+    """The points of ``drawing`` (a :class:`Displaced` line, or a member of
+    a row's mark) at its shown time, in the source's coordinates.
+    """
+    positions, along, scale, mark = drawing._field_moved_by
+    moves = _displacements(
+        drawing._field_shows(),
+        drawing._field_channel,
+        positions,
+        drawing._field_time,
+        along,
+        scale,
+    )
+    rest = _rows(drawing._field_rest)
+    if mark is not None:
+        return rest + moves[mark]
+    ends = moves.reshape(-1, 2, 3)
+    shares = _SHARES[np.newaxis, :, np.newaxis]
+    curves = ends[:, :1] * (1 - shares) + ends[:, 1:] * shares
+    return rest + curves.reshape(-1, 3)
+
+
+class Displaced(PlacedPoints, FieldDrawing, VGroup):
     """``base``, a line or a row of marks in the plane, moved by ``channel``
     of ``source`` (see the module's docs): along ``direction`` for a scalar
     channel, by the vector for a vector channel, each times ``scale``;
@@ -119,6 +142,9 @@ class Displaced(FieldDrawing, VGroup):
     """
 
     _field_bound: float | None
+    #: A line's own points at rest, and what moves them; a row has none.
+    _field_rest: bytes | None
+    _field_moved_by: tuple[Any, ...] | None
 
     def __init__(
         self,
@@ -171,6 +197,9 @@ class Displaced(FieldDrawing, VGroup):
         positions[:, 2] = 0.0
         data = positions.tobytes()
         super().__init__(**kwargs)
+        own = self.__dict__
+        own["_field_rest"] = None
+        own["_field_moved_by"] = None
         self._init_field(
             source,
             channel,
@@ -184,7 +213,11 @@ class Displaced(FieldDrawing, VGroup):
         spec = self._field_source.channels()[channel]
         along = tuple(float(c) for c in unit) if spec.rank == "scalar" else None
         if kind == "line":
-            self.add(_Moved(self, base, line.tobytes(), data, along, scale, None))
+            # One member: the drawing's own points are the line's.
+            self.match_style(base, family=False)
+            self.z_index = base.z_index
+            own["_field_rest"] = line.tobytes()
+            own["_field_moved_by"] = (data, along, scale, None)
             bound = None
             waves = self._field_source.plain_waves(channel)
             if waves is not None and _straight(line):
@@ -210,10 +243,17 @@ class Displaced(FieldDrawing, VGroup):
         """
         return self._field_bound
 
+    def _field_shape(self) -> np.ndarray:
+        if self._field_rest is None:
+            return np.zeros((0, 3))
+        return _moved_shape(self)
+
     def _field_settle(self) -> None:
-        """A drawing with no points of its own takes its placement from its
+        """A row, with no points of its own, takes its placement from its
         first member that has points.
         """
+        if self._field_rest is not None:
+            return
         for member in self.get_family()[1:]:
             if isinstance(member, _Moved):
                 place = member._field_place
@@ -264,8 +304,8 @@ def _mirror(
 
 
 class _Moved(PlacedPoints, FieldDrawing, VMobject):
-    """One member with points of a :class:`Displaced`: a line's points, each
-    anchor moved by its value, or a mark's member, moved whole by its mark's.
+    """One member with points of a row's mark, moved whole by its mark's
+    value.
     """
 
     _field_part = True
@@ -280,7 +320,7 @@ class _Moved(PlacedPoints, FieldDrawing, VMobject):
         positions: bytes,
         along: tuple[float, ...] | None,
         scale: float,
-        mark: int | None,
+        mark: int,
     ) -> None:
         super().__init__()
         self.match_style(base, family=False)
@@ -300,22 +340,7 @@ class _Moved(PlacedPoints, FieldDrawing, VMobject):
         )
 
     def _field_shape(self) -> np.ndarray:
-        positions, along, scale, mark = self._field_moved_by
-        moves = _displacements(
-            self._field_shows(),
-            self._field_channel,
-            positions,
-            self._field_time,
-            along,
-            scale,
-        )
-        rest = _rows(self._field_rest)
-        if mark is not None:
-            return rest + moves[mark]
-        ends = moves.reshape(-1, 2, 3)
-        shares = _SHARES[np.newaxis, :, np.newaxis]
-        curves = ends[:, :1] * (1 - shares) + ends[:, 1:] * shares
-        return rest + curves.reshape(-1, 3)
+        return _moved_shape(self)
 
     def _morph_key(self) -> str:
         digest = hashlib.blake2b(self._field_rest, digest_size=8).hexdigest()
