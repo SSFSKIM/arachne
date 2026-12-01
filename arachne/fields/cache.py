@@ -11,7 +11,7 @@ same functions, :func:`~.gridded.read_nearest` and
 
 **Its values stay in its files.** A read maps a channel's file
 (:func:`arachne.assets.caches.mapped`) and touches only the samples it asks
-for; a whole step is handed over as a view of the mapping. Every file is
+for; a whole step is copied out of the mapping when it is asked for. Every file is
 checked against the digest its manifest lists before anything of it is
 read, and again whenever it has changed since (``cache.changed``). The
 source holds what names its files and its declaration, never their values,
@@ -193,8 +193,10 @@ class CacheSource(GriddedSource):
     def grid_values(
         self, channel: str, time: Fraction, *, bakes: Bakes | None = None
     ) -> np.ndarray:
-        """``channel``'s whole array at ``time``, read-only: a step itself is
-        a view of the mapped file, two steps blended a new array.
+        """``channel``'s whole array at ``time``, read-only, in 64-bit floats
+        as an :class:`~.gridded.ArraySource`'s: copied out of the mapped file
+        (one step, or two blended), so nothing handed over reads the file
+        later.
         """
         vector = self._channel(channel).rank == "vector"
         steps = self._steps_at(time)
@@ -202,11 +204,14 @@ class CacheSource(GriddedSource):
             raise ValueError(f"The time {time} is outside the cache's {self.span()}.")
         values = self._mapped(channel)
         if len(steps) == 1:
-            return _three(values[steps[0][0]], vector)
-        (low, a), (high, b) = steps
-        blended = a * values[low] + b * values[high]
-        blended.flags.writeable = False
-        return _three(blended, vector)
+            found = np.array(values[steps[0][0]], dtype=np.float64)
+        else:
+            (low, a), (high, b) = steps
+            found = a * values[low].astype(np.float64) + b * values[high].astype(
+                np.float64
+            )
+        found.flags.writeable = False
+        return _three(found, vector)
 
     def read(
         self,

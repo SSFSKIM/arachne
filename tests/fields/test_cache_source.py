@@ -6,7 +6,6 @@ before anything of it is read.
 
 from __future__ import annotations
 
-import mmap
 import os
 import pickle
 import shutil
@@ -31,10 +30,12 @@ def _stepped(grid: Grid, steps: int, *, vector: bool = False) -> np.ndarray:
     return np.stack([make(grid, k) for k in range(steps)])
 
 
-def _cache(tmp_path: Path, grid: Grid, steps: int = 3, **kwargs) -> CacheSource:
+def _cache(
+    tmp_path: Path, grid: Grid, steps: int = 3, dtype: str = "<f8", **kwargs
+) -> CacheSource:
     """A cache on ``grid`` holding what :func:`.fixtures.array_grid` holds:
     ``level`` and, in the plane, ``flow`` (stored with two components), steps
-    1/2 apart, as 64-bit floats so that every value is the array's.
+    1/2 apart, as floats of ``dtype``, which hold every one of these values.
     """
     arrays = {"level": _stepped(grid, steps)}
     ranks = {}
@@ -49,7 +50,7 @@ def _cache(tmp_path: Path, grid: Grid, steps: int = 3, **kwargs) -> CacheSource:
         step=(1, 2),
         ranks=ranks,
         units={"level": "K", "flow": "u/s"},
-        dtype="<f8",
+        dtype=dtype,
         **kwargs,
     )
     return CacheSource(directory)
@@ -80,10 +81,13 @@ TIMES = [Fraction(k, 8) for k in range(-1, 10)]
 @pytest.mark.parametrize("grid", [PLANE, SPACE], ids=["plane", "space"])
 @pytest.mark.parametrize("interpolation", ["nearest", "linear"])
 @pytest.mark.parametrize("between", ["previous", "nearest", "linear"])
+@pytest.mark.parametrize("dtype", ["<f4", "<f8"])
 def test_a_cache_reads_as_an_array_source_of_its_values(
-    tmp_path, grid, interpolation, between
+    tmp_path, grid, interpolation, between, dtype
 ):
-    cache = _cache(tmp_path, grid, interpolation=interpolation, between=between)
+    cache = _cache(
+        tmp_path, grid, dtype=dtype, interpolation=interpolation, between=between
+    )
     held = _array(grid, interpolation=interpolation, between=between)
     assert cache.span() == held.span() == (Fraction(0), Fraction(1))
     assert dict(cache.channels()) == dict(held.channels())
@@ -106,18 +110,25 @@ def test_a_cache_reads_as_an_array_source_of_its_values(
                 )
 
 
-def test_a_step_is_handed_over_as_a_view_of_the_mapped_file(tmp_path):
+def test_a_step_is_handed_over_detached_and_a_later_change_is_refused(tmp_path):
     cache = _cache(tmp_path, PLANE)
     step = cache.grid_values("level", Fraction(1, 2))
-    whole = cache._mapped("level")
-    assert np.shares_memory(step, whole[1])
-    base = whole
-    while isinstance(base, np.ndarray):
-        base = base.base
-    assert isinstance(base, mmap.mmap)
+    assert not np.shares_memory(step, cache._mapped("level"))
+    assert step.dtype == np.float64
     assert not step.flags.writeable
     with pytest.raises(ValueError):
         step[0, 0] = 1.0
+    kept = np.array(step)
+    path = Path(cache.directory) / "level.npy"
+    data = bytearray(path.read_bytes())
+    data[-8:] = np.float64(7.0).tobytes()
+    with open(path, "r+b") as opened:
+        opened.write(bytes(data))
+    # What was handed over is what was checked; the next read is refused.
+    assert np.array_equal(step, kept)
+    with pytest.raises(RaisedFinding) as raised:
+        cache.grid_values("level", Fraction(1, 2))
+    _changed(raised.value, "level.npy")
     # A plane vector stored with two components comes back with three.
     flow = cache.grid_values("flow", Fraction(1, 2))
     assert flow.shape == (*PLANE.shape, 3)
@@ -246,6 +257,30 @@ def test_a_file_replaced_after_the_cache_was_made_is_refused(tmp_path):
     with pytest.raises(RaisedFinding) as raised:
         cache.grid_values("level", Fraction(0))
     _changed(raised.value, "level.npy")
+
+
+def test_a_32_bit_cache_blends_its_steps_in_64_bits(tmp_path):
+    """Two neighbouring floats of 32 bits whose mean only 64 bits hold."""
+    level = np.full((2, 2, 2), 16777216.0)
+    level[1] = 16777218.0
+    directory = write_cache(
+        tmp_path / "wide", {"level": level}, origin=(0, 0), spacing=(1, 1), step=(1, 1)
+    )
+    cache = CacheSource(directory)
+    assert (cache.grid_values("level", Fraction(1, 2)) == 16777217.0).all()
+    found = cache.read("level", np.array([[0.5, 0.5]]), Fraction(1, 2))
+    assert found.values[0] == 16777217.0
+
+
+def test_a_file_replaced_by_a_link_after_loading_is_refused(tmp_path):
+    cache = _cache(tmp_path, PLANE)
+    path = Path(cache.directory) / "level.npy"
+    elsewhere = tmp_path / "elsewhere.npy"
+    os.replace(path, elsewhere)
+    path.symlink_to(elsewhere)
+    with pytest.raises(RaisedFinding) as raised:
+        cache.read("level", np.array([[-1.0, 0.5]]), Fraction(0))
+    assert raised.value.code == "asset.remote"
 
 
 def test_a_file_touched_but_unchanged_is_digested_again_and_read(tmp_path):

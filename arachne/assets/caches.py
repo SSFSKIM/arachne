@@ -16,7 +16,8 @@ asks for.
 
 **Where the digest is checked.** Every file is digested, against the digest
 its channel lists, before any of its values is read, and once in each
-process that maps it:
+process that maps it (a process forked from one that did reads the mapping
+it inherits, checked there, under the same guard):
 
 - loading the cache reads each file through once, in bounded chunks, for
   the asset's digest (which strict loading compares with the admission
@@ -27,7 +28,16 @@ process that maps it:
   taken at, else digesting it again through that very descriptor; and it
   compares them again before every read it serves, so a file changed after
   it was mapped is digested again before anything of it is read. A file
-  whose bytes no longer have their digest is refused, as ``cache.changed``.
+  whose bytes no longer have their digest is refused, as ``cache.changed``,
+  and one reached through a link, as when the asset loaded, is
+  ``asset.remote``.
+
+The guard reads a file's identity, size and times, not its bytes: a writer
+that keeps the file mapped writable and changes it in place may leave all of
+them as they were, and is not found (a stated limit; a scene's caches are
+left alone while it reads them). A whole step handed over
+(:meth:`~arachne.fields.CacheSource.grid_values`) is a copy, so nothing
+handed out reads the file later.
 
 A file is digested in full rather than step by step because the asset's
 digest, which strict loading checks, already reads every byte of it: a
@@ -50,6 +60,7 @@ __all__ = [
 import hashlib
 import io
 import json
+import math
 import mmap
 import os
 import stat
@@ -71,11 +82,20 @@ ADMITTED = ("<f4", "<f8")
 _VERSIONS = ((1, 0), (2, 0))
 #: How many bytes a streamed pass reads at once.
 CHUNK = 1 << 20
+#: The longest ``.npy`` header read, in bytes: NumPy's own limit, applied
+#: before a byte of a longer one is read.
+HEADER_MAX = 10_000
 #: How many mapped files a process keeps (each costs address space, not
 #: memory); the oldest goes first.
 _KEPT = 64
-#: Opens a file's bytes as they are, without waiting for a writer.
-_OPEN = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+#: Opens a file's bytes as they are, without waiting for a writer, and not
+#: through a link where the system says so.
+_OPEN = (
+    os.O_RDONLY
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_BINARY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+)
 
 
 @dataclass(frozen=True)
@@ -131,10 +151,23 @@ def _signature(found: os.stat_result) -> tuple[int, ...]:
     )
 
 
-def _opened(path: str, label: str, file: str) -> int:
-    """A descriptor of the regular file at ``path`` (the asset ``label``'s
-    ``file``), opened without waiting; anything else is ``asset.unreadable``.
+def _opened(directory: str, file: str, label: str) -> int:
+    """A descriptor of the regular file ``file`` in ``directory`` (of the
+    asset ``label``), opened without waiting: one reached through a link is
+    ``asset.remote``, as at loading, anything else not a regular file
+    ``asset.unreadable``.
     """
+    path = os.path.join(directory, file)
+    inside = os.path.join(os.path.realpath(directory), file)
+    if os.path.lexists(path) and os.path.realpath(path) != inside:
+        refuse(
+            "asset.remote",
+            f"the asset {label} names the file {file}, which is now reached"
+            " through a link; an asset's files are plain files inside its"
+            " directory",
+            asset=label,
+            file=file,
+        )
     try:
         handle = os.open(path, _OPEN)
     except FileNotFoundError:
@@ -162,30 +195,54 @@ def _unreadable(label: str, file: str, reason: str) -> NoReturn:
     )
 
 
+def _exactly(handle: int, count: int) -> bytes:
+    """Up to ``count`` bytes of the file open as ``handle``, from where it
+    stands: fewer only at its end.
+    """
+    found = b""
+    while len(found) < count:
+        more = os.read(handle, count - len(found))
+        if not more:
+            break
+        found += more
+    return found
+
+
 def _header(handle: int) -> tuple[Header | None, str | None]:
     """The header of the ``.npy`` file open as ``handle``, read from its
-    start, or ``None`` and why it is not one in the admitted form.
+    start, or ``None`` and why it is not one in the admitted form. A header
+    longer than :data:`HEADER_MAX` is refused from its stated length, before
+    it is read.
     """
     os.lseek(handle, 0, os.SEEK_SET)
-    with os.fdopen(handle, "rb", buffering=0, closefd=False) as raw:
-        opened = io.BufferedReader(raw)
-        try:
-            version = npy.read_magic(opened)
-        except ValueError:
-            return None, "it is not a .npy file (its first bytes are not NumPy's)"
-        if version not in _VERSIONS:
-            return None, (
-                f"it is a .npy file of format {version[0]}.{version[1]}, and 1.0 and"
-                " 2.0 are read"
-            )
-        try:
-            if version == (1, 0):
-                shape, fortran, dtype = npy.read_array_header_1_0(opened)
-            else:
-                shape, fortran, dtype = npy.read_array_header_2_0(opened)
-        except (ValueError, OSError, SyntaxError) as error:
-            return None, f"its .npy header cannot be read ({error})"
-        offset = opened.tell()
+    start = _exactly(handle, 8)
+    if len(start) < 8 or start[:6] != npy.MAGIC_PREFIX:
+        return None, "it is not a .npy file (its first bytes are not NumPy's)"
+    version = (start[6], start[7])
+    if version not in _VERSIONS:
+        return None, (
+            f"it is a .npy file of format {version[0]}.{version[1]}, and 1.0 and"
+            " 2.0 are read"
+        )
+    width = 2 if version == (1, 0) else 4
+    stated = _exactly(handle, width)
+    length = int.from_bytes(stated, "little")
+    if len(stated) < width or length > HEADER_MAX:
+        return None, (
+            f"its .npy header states {length} bytes, and a header holds at most"
+            f" {HEADER_MAX}"
+            if len(stated) == width
+            else "its .npy header is cut short"
+        )
+    text = _exactly(handle, length)
+    if len(text) < length:
+        return None, "its .npy header is cut short"
+    read = npy.read_array_header_1_0 if version == (1, 0) else npy.read_array_header_2_0
+    try:
+        shape, fortran, dtype = read(io.BytesIO(stated + text))
+    except (ValueError, SyntaxError) as error:
+        return None, f"its .npy header cannot be read ({error})"
+    offset = 8 + width + length
     spelled = dtype.str
     if spelled not in ADMITTED:
         return None, (
@@ -213,8 +270,9 @@ def measure(
     takes it (its path, a zero byte, its length in 8 bytes big-endian and its
     bytes). The file's identity is noted as digested (:func:`mapped`).
     """
-    path = os.path.abspath(os.path.join(os.fspath(directory), file))
-    handle = _opened(path, label, file)
+    directory = os.path.abspath(os.fspath(directory))
+    path = os.path.join(directory, file)
+    handle = _opened(directory, file, label)
     try:
         before = os.fstat(handle)
         header, form = _header(handle)
@@ -232,13 +290,15 @@ def measure(
                 values.see(read, chunk)
             read += len(chunk)
         after = os.fstat(handle)
+    except OSError as error:
+        _unreadable(label, file, f"it cannot be read ({error.strerror or error})")
     finally:
         os.close(handle)
     if read != size or _signature(after) != _signature(before):
         _unreadable(label, file, "it changed while it was read")
     if header is not None:
         held = size - header.offset
-        needed = int(np.prod(header.shape)) * np.dtype(header.dtype).itemsize
+        needed = math.prod(header.shape) * np.dtype(header.dtype).itemsize
         if held != needed:
             form = (
                 f"it holds {held} bytes of values, and its header's array of shape"
@@ -264,8 +324,9 @@ def _chunks(handle: int) -> Iterator[memoryview]:
     os.lseek(handle, 0, os.SEEK_SET)
     buffer = bytearray(CHUNK)
     view = memoryview(buffer)
-    while count := os.readv(handle, [buffer]):
-        yield view[:count]
+    with os.fdopen(handle, "rb", buffering=0, closefd=False) as raw:
+        while count := raw.readinto(buffer):
+            yield view[:count]
 
 
 class _Finite:
@@ -377,50 +438,66 @@ def mapped(
         held = _MAPS.get((path, digest))
     if held is not None and held.signature == now:
         return held.array
-    handle = _opened(path, label, file)
+    handle = _opened(os.path.abspath(directory), file, label)
     try:
-        found = os.fstat(handle)
-        signature = _signature(found)
-        with _LOCK:
-            digested = _DIGESTED.get(path)
-        if digested != (signature, digest):
-            own = hashlib.sha256()
-            for chunk in _chunks(handle):
-                own.update(chunk)
-            actual = f"sha256:{own.hexdigest()}"
-            if _signature(os.fstat(handle)) != signature or actual != digest:
-                refuse(
-                    "cache.changed",
-                    f"the file {file} of the cache {label} has the digest {actual},"
-                    f" and its manifest lists {digest}: it changed after the cache"
-                    " was loaded, and nothing is read from it",
-                    asset=label,
-                    file=file,
-                    expected=digest,
-                    found=actual,
-                )
-            _note(path, signature, digest)
-        header, form = _header(handle)
-        if header is None:
-            _unreadable(label, file, form or "it is not a .npy file")
-        if header.shape != tuple(shape):
-            _unreadable(
-                label,
-                file,
-                f"its array is of shape {header.shape}, and the cache declares"
-                f" {tuple(shape)}",
-            )
-        needed = header.offset + int(np.prod(shape)) * np.dtype(header.dtype).itemsize
-        if found.st_size != needed:
-            _unreadable(
-                label,
-                file,
-                f"it holds {found.st_size} bytes, and its array takes {needed}",
-            )
-        # The mapping keeps a descriptor of its own: closing ours leaves it.
-        view = mmap.mmap(handle, 0, access=mmap.ACCESS_READ)
+        return _map(handle, path, file, digest, shape, label)
+    except OSError as error:
+        _unreadable(label, file, f"it cannot be read ({error.strerror or error})")
     finally:
         os.close(handle)
+
+
+def _map(
+    handle: int,
+    path: str,
+    file: str,
+    digest: str,
+    shape: tuple[int, ...],
+    label: str,
+) -> np.ndarray:
+    """:func:`mapped`'s work on the file open as ``handle``: digested again
+    unless this process digested it as it stands, then mapped.
+    """
+    found = os.fstat(handle)
+    signature = _signature(found)
+    with _LOCK:
+        digested = _DIGESTED.get(path)
+    if digested != (signature, digest):
+        own = hashlib.sha256()
+        for chunk in _chunks(handle):
+            own.update(chunk)
+        actual = f"sha256:{own.hexdigest()}"
+        if _signature(os.fstat(handle)) != signature or actual != digest:
+            refuse(
+                "cache.changed",
+                f"the file {file} of the cache {label} has the digest {actual},"
+                f" and its manifest lists {digest}: it changed after the cache"
+                " was loaded, and nothing is read from it",
+                asset=label,
+                file=file,
+                expected=digest,
+                found=actual,
+            )
+        _note(path, signature, digest)
+    header, form = _header(handle)
+    if header is None:
+        _unreadable(label, file, form or "it is not a .npy file")
+    if header.shape != tuple(shape):
+        _unreadable(
+            label,
+            file,
+            f"its array is of shape {header.shape}, and the cache declares"
+            f" {tuple(shape)}",
+        )
+    needed = header.offset + math.prod(shape) * np.dtype(header.dtype).itemsize
+    if found.st_size != needed:
+        _unreadable(
+            label,
+            file,
+            f"it holds {found.st_size} bytes, and its array takes {needed}",
+        )
+    # The mapping keeps a descriptor of its own: closing ours leaves it.
+    view = mmap.mmap(handle, 0, access=mmap.ACCESS_READ)
     array = np.ndarray(
         tuple(shape), dtype=np.dtype(header.dtype), buffer=view, offset=header.offset
     )

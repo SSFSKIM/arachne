@@ -351,8 +351,27 @@ def test_a_file_whose_digest_its_channel_does_not_list_fails_cache_reads(tmp_pat
     path.write_text(json.dumps(document), "utf-8")
     results = {r.name: r for r in admit(directory).results}
     assert "lists sha256:000" in results["cache_reads"].failure
-    assert results["cache_shapes"].passed
-    assert results["cache_finite"].passed
+    # Nothing is measured of bytes that are not the ones listed.
+    assert results["cache_shapes"].failure.startswith("not measured")
+    assert results["cache_finite"].failure.startswith("not measured")
+
+
+def _npy_header(version: tuple[int, int], length: int, text: bytes = b"") -> bytes:
+    width = 2 if version == (1, 0) else 4
+    return b"\x93NUMPY" + bytes(version) + length.to_bytes(width, "little") + text
+
+
+def test_a_header_stated_longer_than_numpy_reads_is_refused_unread(tmp_path):
+    data = _npy_header((2, 0), 2**31) + b" " * 64
+    results = _admitted_with(tmp_path, data)
+    assert "states 2147483648 bytes" in results["cache_reads"].failure
+
+
+def test_a_header_whose_shape_overflows_is_refused_by_its_size(tmp_path):
+    text = b"{'descr': '<f4', 'fortran_order': False, 'shape': (2, 4294967296, 2147483648), }"
+    text += b" " * (-(len(text) + 11) % 64) + b"\n"
+    results = _admitted_with(tmp_path, _npy_header((1, 0), len(text), text))
+    assert "bytes of values" in results["cache_reads"].failure
 
 
 def test_a_plane_vector_is_stored_with_two_components(tmp_path):

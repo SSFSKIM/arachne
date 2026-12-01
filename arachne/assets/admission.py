@@ -75,8 +75,8 @@ checks:
   for a vector;
 - ``cache_finite``: every value is finite.
 
-A file that ``cache_reads`` fails on is not measured by the other two, which
-fail. A check's ``worst`` is how many files fail it, and its ``pose`` the
+A file that ``cache_reads`` fails on (not in the form, or not the bytes its
+channel lists) is not measured by the other two, which fail. A check's ``worst`` is how many files fail it, and its ``pose`` the
 first failing file.
 
 The tool writes nothing but, asked to, the record of what it found into the
@@ -842,18 +842,19 @@ def cache_results(
         found = measures[normalised(file)]
         if found.header is None or found.form is not None:
             why = f"{file} is not read: {found.form}"
+        elif found.digest != channel.digest:
+            why = (
+                f"{file} has the digest {found.digest}, and its channel"
+                f" {channel.name!r} lists {channel.digest}"
+            )
+        else:
+            why = None
+        if why is not None:
+            # A file not in the form, or not the one listed, is not measured.
             reads.append((file, why))
             shapes.append((file, f"not measured: {why}"))
             finite.append((file, f"not measured: {why}"))
             continue
-        if found.digest != channel.digest:
-            reads.append(
-                (
-                    file,
-                    f"{file} has the digest {found.digest}, and its channel"
-                    f" {channel.name!r} lists {channel.digest}",
-                )
-            )
         expected = expected_shape(cache, channel)
         if found.header.shape != expected:
             shapes.append(
