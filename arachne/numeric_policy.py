@@ -22,6 +22,10 @@ module runs :func:`bootstrap`, and its import is the first statement of
 Forked render workers inherit the loaded libraries and their state. A
 variable the caller set, even to an empty string, is left as it is.
 
+The kernel needs AVX2 and FMA. On an x86_64 CPU without them, or whose
+features cannot be read, no OpenBLAS variable is set (OpenBLAS picks its
+own kernel, as without Arachne) and the difference is reported.
+
 On a CPU that is not x86_64 (arm64 included) the policy does nothing: it
 sets no variable, and :func:`in_force` reports no policy. These values are
 x86_64's, and an arm64 build has neither the features nor the kernels they
@@ -66,10 +70,12 @@ __all__ = [
     "in_force",
 ]
 
+import copy
 import hashlib
 import os
 import platform
 import sys
+import threading
 import time
 from typing import Any
 
@@ -135,11 +141,12 @@ class NumericIdentityError(RuntimeError):
     """
 
 
-#: What :func:`bootstrap` found and did, in this process: ``applies``,
-#: whether the policy is x86_64's to set here; ``numpy_loaded``, whether
-#: NumPy was imported before it; ``set``, the variables it set; ``caller``,
-#: the policy's variables the caller had set, with their values.
+#: What :func:`bootstrap` found and did, in this process (:func:`_plan`).
 BOOTSTRAP: dict[str, Any] = {}
+
+#: The groups of :func:`digests` that run only where OpenBLAS's L2 setting
+#: is known to keep its blocking the policy's (:func:`_l2_safe`).
+DEEP_GROUPS = ("float64 deep products", "float32 deep products")
 
 
 def applies() -> bool:
@@ -151,106 +158,238 @@ def _numpy_loaded() -> bool:
     return "numpy" in sys.modules or "numpy._core._multiarray_umath" in sys.modules
 
 
+def _capable(host: dict[str, Any]) -> str | None:
+    """Why ``host`` cannot run the policy's kernel (AVX2 and FMA), or
+    ``None`` when it can.
+    """
+    if not host["known"]:
+        return "this CPU's features could not be read, and the policy's kernel needs AVX2 and FMA"
+    missing = [name.upper() for name in ("avx2", "fma") if name not in host["flags"]]
+    if missing:
+        return (
+            f"this CPU lacks {' and '.join(missing)}, which the policy's kernel needs"
+        )
+    return None
+
+
+def _affected(host: dict[str, Any]) -> bool:
+    """Whether OpenBLAS 0.3.34 reblocks every kernel on ``host`` unless told
+    a 2 MB L2 (:data:`OPENBLAS_L2_SIZE`): an AMD CPU with AVX-512.
+    """
+    return host["vendor"] == "AuthenticAMD" and "avx512f" in host["flags"]
+
+
+def _plan(
+    environ: Any, *, applies: bool, numpy_loaded: bool, host: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """What the bootstrap records, and the variables it sets, in a process
+    whose environment is ``environ``.
+
+    The record: ``applies``, whether the policy is x86_64's to set here;
+    ``numpy_loaded``, whether NumPy was imported before it; ``set``, the
+    variables it sets; ``caller``, the policy's variables the caller had
+    set, with their values; ``capable`` and ``reason``, whether the CPU runs
+    the policy's kernel and why not (``None`` where no policy applies);
+    ``affected``, whether OpenBLAS 0.3.34 reblocks on it; and ``l2``, the
+    L2 size OpenBLAS reads as it loads: ``None`` when it reads the CPU's,
+    ``"unknown"`` when it loaded before.
+
+    Nothing is set once NumPy is loaded (the environment would claim an
+    arithmetic the process does not run), and no OpenBLAS variable on a CPU
+    that cannot run the kernel: OpenBLAS then picks its own, as it would
+    without Arachne, and the difference is reported.
+    """
+    caller = {name: environ[name] for name in POLICY if name in environ}
+    record: dict[str, Any] = {
+        "applies": applies,
+        "numpy_loaded": numpy_loaded,
+        "set": [],
+        "caller": caller,
+        "capable": None,
+        "reason": None,
+        "affected": applies and _affected(host),
+    }
+    setting: dict[str, str] = {}
+    if applies:
+        record["reason"] = _capable(host)
+        record["capable"] = record["reason"] is None
+        if not numpy_loaded:
+            for name, value in POLICY.items():
+                if name in caller:
+                    continue
+                if name.startswith("OPENBLAS_") and not record["capable"]:
+                    continue
+                setting[name] = value
+    record["set"] = list(setting)
+    record["l2"] = (
+        "unknown"
+        if numpy_loaded
+        else {**caller, **setting}.get(
+            "OPENBLAS_L2_SIZE", environ.get("OPENBLAS_L2_SIZE")
+        )
+    )
+    return record, setting
+
+
 def bootstrap() -> None:
     """Set the policy's variables the caller has not set, before NumPy
-    loads; on another CPU than x86_64, or once NumPy is loaded, set none.
-    Runs once per process.
+    loads (:func:`_plan`). Runs once per process.
     """
     if BOOTSTRAP:
         return
-    found: dict[str, Any] = {
-        "applies": applies(),
-        "numpy_loaded": _numpy_loaded(),
-        "set": [],
-        "caller": {name: os.environ[name] for name in POLICY if name in os.environ},
-    }
-    if found["applies"] and not found["numpy_loaded"]:
-        for name, value in POLICY.items():
-            if name not in os.environ:
-                os.environ[name] = value
-                found["set"].append(name)
-    BOOTSTRAP.update(found)
-    if found["applies"]:
-        _cpu()
+    on_x86 = applies()
+    record, setting = _plan(
+        os.environ,
+        applies=on_x86,
+        numpy_loaded=_numpy_loaded(),
+        host=_host() if on_x86 else _NO_HOST,
+    )
+    os.environ.update(setting)
+    BOOTSTRAP.update(record)
+
+
+def _avx512_in_use(
+    baseline: list[str], dispatch: list[str], features: dict[str, bool]
+) -> list[str]:
+    """The AVX-512 targets NumPy runs: those it was built for, whatever
+    the environment says, and those it dispatches to that are on together
+    with the AVX-512 foundation they extend (``X86_V4`` from NumPy 2.4,
+    ``AVX512F`` before), so that a NumPy that knows the cap by other names
+    is caught too.
+    """
+
+    def wide(name: str) -> bool:
+        return name == "X86_V4" or name.startswith("AVX512")
+
+    built = [name for name in baseline if wide(name)]
+    base = "X86_V4" if "X86_V4" in dispatch or "X86_V4" in baseline else "AVX512F"
+    if base not in baseline and not features.get(base):
+        return built
+    return built + [
+        name
+        for name in dispatch
+        if wide(name) and features.get(name) and name not in built
+    ]
+
+
+def _assess(
+    record: dict[str, Any], numpy_info: dict[str, Any], blas: list[dict[str, Any]]
+) -> list[tuple[str, bool]]:
+    """How what is in force differs from the policy, each difference with
+    whether the caller chose it (set the variable it comes from), from the
+    bootstrap's ``record``, NumPy's AVX-512 targets in use and the loaded
+    OpenBLAS libraries.
+    """
+    caller = record["caller"]
+    found: list[tuple[str, bool]] = []
+    if record.get("capable") is False:
+        found.append((f"OpenBLAS picks its own kernel: {record['reason']}", False))
+    if numpy_info["avx512"]:
+        chosen = "NPY_DISABLE_CPU_FEATURES" in caller
+        found.append(("NumPy uses " + ", ".join(numpy_info["avx512"]), chosen))
+    if not blas:
+        found.append(("no OpenBLAS is loaded", False))
+    for library in blas:
+        name = os.path.basename(library["path"])
+        if (library["kernel"] or "").lower() != OPENBLAS_KERNEL.lower():
+            chosen = "OPENBLAS_CORETYPE" in caller
+            found.append((f"{name} runs the {library['kernel']} kernel", chosen))
+        if library["threads"] != BLAS_THREADS:
+            chosen = "OPENBLAS_NUM_THREADS" in caller
+            found.append((f"{name} runs {library['threads']} threads", chosen))
+    l2 = record.get("l2")
+    if l2 == "unknown":
+        if record.get("affected"):
+            found.append(
+                ("OpenBLAS's L2 setting is unknown: it loaded before Arachne", False)
+            )
+    elif l2 != str(OPENBLAS_L2_SIZE):
+        said = (
+            f"OpenBLAS is told an L2 of {l2} KB"
+            if l2
+            else "OpenBLAS reads the CPU's L2 size"
+        )
+        found.append((said, "OPENBLAS_L2_SIZE" in caller))
+    return found
 
 
 def in_force() -> dict[str, Any]:
     """The arithmetic this process runs, as the loaded libraries report it,
-    and how it differs from the policy.
+    and how it differs from the policy. A snapshot: the caller may change
+    it freely.
 
     - ``machine``: the CPU architecture.
     - ``policy``: the policy's variables and values, or ``None`` where it
       does not apply (not x86_64).
-    - ``bootstrap``: what the bootstrap found and did (:data:`BOOTSTRAP`).
+    - ``bootstrap``: what the bootstrap found and did (:func:`_plan`).
     - ``numpy``: its ``version``; ``baseline``, the features it was built
-      for; ``enabled``, the dispatched features it uses; ``disabled``,
-      those the policy turns off that it still uses (none, when it holds).
+      for; ``enabled``, the dispatched features it has on; ``avx512``, the
+      AVX-512 targets it runs (:func:`_avx512_in_use`).
     - ``blas``: each OpenBLAS loaded in the process (NumPy's, and SciPy's
       once SciPy's linear algebra is imported): ``path``, ``version``,
       ``kernel`` and ``threads``, from OpenBLAS's own functions.
-    - ``openblas_l2_size``: the L2 size OpenBLAS is told, which it reports
-      through no function: read from the environment, which OpenBLAS read
-      as it loaded. ``None`` when unset (it reads the CPU's).
+    - ``openblas_l2_size``: the L2 size OpenBLAS read as it loaded, which it
+      reports through no function: the setting the bootstrap left in effect
+      (``None``: the CPU's; ``"unknown"``: it loaded before Arachne).
     - ``attestation``: whether this CPU computes the policy's pinned
       digests (:func:`attestation`); run once per process, and only while
       the rest of the policy holds.
     - ``differences``: how what is in force differs from the policy, one
       line each, a digest this CPU computes otherwise included; empty when
-      it holds, or where no policy applies.
+      it holds, or where no policy applies. ``unexpected``: those the
+      caller did not choose by setting a variable.
 
     Imports NumPy.
     """
     import numpy
     from numpy._core import _multiarray_umath as umath
 
+    record = copy.deepcopy(BOOTSTRAP)
     features = umath.__cpu_features__
-    enabled = [name for name in umath.__cpu_dispatch__ if features.get(name)]
-    still = [name for name in NUMPY_DISABLED if features.get(name)]
+    baseline = list(umath.__cpu_baseline__)
+    dispatch = list(umath.__cpu_dispatch__)
+    avx512 = _avx512_in_use(baseline, dispatch, features)
     blas = _openblas()
     policy = dict(POLICY) if applies() else None
-    differences: list[str] = []
-    if policy is not None:
-        if still:
-            differences.append("NumPy uses " + ", ".join(still))
-        if not blas:
-            differences.append("no OpenBLAS is loaded")
-        for library in blas:
-            name = os.path.basename(library["path"])
-            if (library["kernel"] or "").lower() != OPENBLAS_KERNEL.lower():
-                differences.append(f"{name} runs the {library['kernel']} kernel")
-            if library["threads"] != BLAS_THREADS:
-                differences.append(f"{name} runs {library['threads']} threads")
-        if os.environ.get("OPENBLAS_L2_SIZE") != str(OPENBLAS_L2_SIZE):
-            told = os.environ.get("OPENBLAS_L2_SIZE")
-            differences.append(
-                f"OpenBLAS is told an L2 of {told} KB"
-                if told
-                else "OpenBLAS reads the CPU's L2 size"
-            )
+    found = _assess(record, {"avx512": avx512}, blas) if policy is not None else []
     if policy is None:
-        attested = {"status": "skipped", "reason": f"no policy on {platform.machine()}"}
-    elif differences:
+        attested: dict[str, Any] = {
+            "status": "skipped",
+            "reason": f"no policy on {platform.machine()}",
+        }
+    elif found:
         attested = {"status": "skipped", "reason": "the policy does not hold"}
     else:
         attested = attestation()
-        differences += [
-            f"on {attested['cpu']}, {group} computes other bytes than the policy's"
+        found += [
+            (
+                f"on {attested['cpu']}, {group} computes other bytes than the policy's",
+                False,
+            )
             for group in attested["differ"]
+        ]
+        found += [
+            (
+                f"on {attested['cpu']}, {group} was not run: OpenBLAS's L2 is not known to be safe",
+                False,
+            )
+            for group in attested["not_run"]
         ]
     return {
         "machine": platform.machine(),
         "policy": policy,
-        "bootstrap": dict(BOOTSTRAP),
+        "bootstrap": record,
         "numpy": {
             "version": numpy.__version__,
-            "baseline": list(umath.__cpu_baseline__),
-            "enabled": enabled,
-            "disabled": still,
+            "baseline": baseline,
+            "enabled": [name for name in dispatch if features.get(name)],
+            "avx512": avx512,
         },
         "blas": blas,
-        "openblas_l2_size": os.environ.get("OPENBLAS_L2_SIZE"),
+        "openblas_l2_size": record.get("l2"),
         "attestation": attested,
-        "differences": differences,
+        "differences": [text for text, _ in found],
+        "unexpected": [text for text, chosen in found if not chosen],
     }
 
 
@@ -260,80 +399,124 @@ def at_render() -> dict[str, Any]:
     When what is in force differs from the policy: in a run whose frames
     count (:data:`IDENTITY`), :class:`NumericIdentityError`, whatever the
     cause; elsewhere, a ``render.numeric_policy`` finding, once per process,
-    when NumPy loaded before the bootstrap or this CPU computes other
-    digests. A difference the caller chose (a variable it set) is not
-    reported outside such a run.
+    for every difference the caller did not choose (NumPy loaded first, a
+    CPU that cannot run the kernel or computes other digests, a library
+    the policy did not reach). A difference the caller chose (a variable it
+    set) is not reported outside such a run.
     """
     found = in_force()
     differences = found["differences"]
     if not differences:
         return found
-    said = "; ".join(differences)
     if os.environ.get(IDENTITY) == "1":
         raise NumericIdentityError(
-            f"{IDENTITY} is set, and the numeric policy does not hold: {said}"
+            f"{IDENTITY} is set, and the numeric policy does not hold: "
+            + "; ".join(differences)
         )
-    from .frame_ir.lint import raise_finding
+    if found["unexpected"]:
+        from .frame_ir.lint import raise_finding
 
-    if found["bootstrap"].get("numpy_loaded"):
-        raise_finding(
-            "render.numeric_policy",
-            "numpy",
-            "NumPy was imported before Arachne, so the numeric policy is not in"
-            f" force ({said}): frames may differ in their last bits from those"
-            " of another CPU family",
+        lead = (
+            "NumPy was imported before Arachne, so the numeric policy is not in force"
+            if found["bootstrap"].get("numpy_loaded")
+            else "The numeric policy does not hold"
         )
-    elif found["attestation"].get("differ"):
         raise_finding(
             "render.numeric_policy",
             "numpy",
-            f"This CPU does not compute the numeric policy's arithmetic ({said}):"
-            " its frames may differ in their last bits from those of the hosts"
-            " that pinned it",
+            f"{lead} ({'; '.join(found['unexpected'])}): frames may differ in"
+            " their last bits from those of another CPU family",
         )
     return found
 
 
-#: This process's :func:`attestation`, once made.
+def unattested(found: dict[str, Any]) -> str | None:
+    """Why the arithmetic ``found`` (:func:`in_force`) is not the policy's,
+    with the CPU, the libraries' versions and the groups whose digests
+    differ, as one message; ``None`` when nothing the caller did not choose
+    differs.
+    """
+    if not found["unexpected"]:
+        return None
+    attested = found["attestation"]
+    cpu = attested.get("cpu") or _cpu()
+    libraries = ", ".join(
+        f"OpenBLAS {library['version']} ({os.path.basename(library['path'])})"
+        for library in found["blas"]
+    )
+    said = (
+        f"the numeric policy does not hold on {cpu}: {'; '.join(found['unexpected'])}"
+        f" (NumPy {found['numpy']['version']}, {libraries or 'no OpenBLAS'})"
+    )
+    if attested.get("differ"):
+        said += "; groups computing other bytes: " + ", ".join(attested["differ"])
+    return said
+
+
+#: This process's :func:`attestation`, once made, and the lock its first
+#: making holds.
 _attested: dict[str, Any] | None = None
+_attesting = threading.Lock()
+
+
+def _l2_safe() -> bool:
+    """Whether OpenBLAS's L2 setting keeps its blocking the policy's: told
+    the policy's size, or on a CPU it does not reblock on.
+    """
+    return BOOTSTRAP.get("l2") == str(OPENBLAS_L2_SIZE) or not _affected(_host())
 
 
 def attestation() -> dict[str, Any]:
     """Whether this CPU computes, under the policy, the bytes the policy's
     hosts computed: each group of :func:`digests` against :data:`ATTESTED`.
 
-    ``status`` is ``match``, ``mismatch`` or ``unpinned`` (a group with no
-    pin); ``cpu``, the CPU's model; ``groups``, the digests computed;
-    ``differ``, the groups whose digest is not the pinned one; ``seconds``,
-    what computing them took. Run once per process (forked workers inherit
-    it). Imports NumPy.
+    ``status`` is ``match``, ``mismatch``, ``unpinned`` (a group with no
+    pin) or ``incomplete`` (groups not run); ``cpu``, the CPU's model;
+    ``groups``, the digests computed; ``differ``, the groups whose digest
+    is not the pinned one; ``not_run``, the deep products where OpenBLAS's
+    L2 setting is not known to be safe (:func:`_l2_safe`), which on such a
+    CPU can fault; ``seconds``, what computing them took. Made once per
+    process, by whichever thread asks first (forked workers inherit it);
+    each caller gets its own copy. Imports NumPy.
     """
     global _attested
-    if _attested is not None:
-        return _attested
-    start = time.perf_counter()
-    computed = digests()
-    seconds = time.perf_counter() - start
-    differ = [g for g, digest in computed.items() if ATTESTED.get(g) != digest]
-    unpinned = [g for g in computed if g not in ATTESTED]
-    status = "match" if not differ else "unpinned" if unpinned else "mismatch"
-    _attested = {
-        "status": status,
-        "cpu": _cpu(),
-        "groups": computed,
-        "differ": differ,
-        "seconds": round(seconds, 4),
-    }
-    return _attested
+    with _attesting:
+        if _attested is None:
+            deep = _l2_safe()
+            start = time.perf_counter()
+            computed = digests(deep=deep)
+            seconds = time.perf_counter() - start
+            differ = [g for g, digest in computed.items() if ATTESTED.get(g) != digest]
+            unpinned = [g for g in computed if g not in ATTESTED]
+            not_run = [] if deep else list(DEEP_GROUPS)
+            status = (
+                "unpinned"
+                if unpinned
+                else "mismatch"
+                if differ
+                else "incomplete"
+                if not_run
+                else "match"
+            )
+            _attested = {
+                "status": status,
+                "cpu": _cpu(),
+                "groups": computed,
+                "differ": differ,
+                "not_run": not_run,
+                "seconds": round(seconds, 4),
+            }
+        return copy.deepcopy(_attested)
 
 
-def digests() -> dict[str, str]:
+def digests(deep: bool = True) -> dict[str, str]:
     """The sha256 of what each group computes from fixed inputs: products in
     double and single precision of the shapes a render makes (points by a
     3x3 or a 4x4, a matrix by a vector) and of inner dimensions past 299,
     where OpenBLAS's blocking matters; and ``exp`` and ``log``, whose
     vectorised loops NumPy picks per CPU feature. The inputs are made with
-    integer arithmetic and exact scalings, the same on every CPU.
+    integer arithmetic and exact scalings, the same on every CPU. Without
+    ``deep``, the deep products (:data:`DEEP_GROUPS`) are left out.
     """
     import numpy as np
 
@@ -360,38 +543,108 @@ def digests() -> dict[str, str]:
         return digest(*found)
 
     small = ((1000, 3, 3), (4, 4, 4), (1000, 4, 4), (300, 200, 1))
-    deep = ((300, 401, 300), (64, 512, 64))
+    deeper = ((300, 401, 300), (64, 512, 64))
     x = values(4096, 7)
     found = {}
     for dtype in (np.float64, np.float32):
         name = np.dtype(dtype).name
         found[f"{name} products"] = products(dtype, small)
-        found[f"{name} deep products"] = products(dtype, deep)
+        if deep:
+            found[f"{name} deep products"] = products(dtype, deeper)
         found[f"{name} exp"] = digest(np.exp((x * 40).astype(dtype)))
         found[f"{name} log"] = digest(np.log(((x + 0.5001) * 50).astype(dtype)))
     return found
 
 
 def _cpu() -> str:
-    """The CPU's model, as the system names it: read once, as the policy is
-    set, since a file opened while a scene runs is one of its inputs.
+    """The CPU's model, as the system names it."""
+    return str(_host()["model"])
+
+
+#: A host whose features are not read: where no policy applies.
+_NO_HOST: dict[str, Any] = {"model": "", "vendor": "", "flags": [], "known": False}
+
+#: The flags the policy reads.
+_FLAGS = ("avx2", "fma", "avx512f")
+
+#: This process's :func:`_host`, once read.
+_host_info: dict[str, Any] | None = None
+
+
+def _host() -> dict[str, Any]:
+    """The CPU: its ``model``, ``vendor``, the ``flags`` of :data:`_FLAGS`
+    it has, and whether they were ``known``. Read once, as the policy is
+    set, since a file opened while a scene runs is one of its inputs:
+    ``/proc/cpuinfo`` on Linux (whose flags are those the kernel lets
+    programs use), the system's own answers on macOS.
     """
-    global _cpu_model
-    if _cpu_model is None:
-        _cpu_model = platform.machine()
+    global _host_info
+    if _host_info is None:
+        _host_info = _read_host()
+    return _host_info
+
+
+def _read_host() -> dict[str, Any]:
+    found: dict[str, Any] = {
+        "model": platform.machine(),
+        "vendor": "",
+        "flags": [],
+        "known": False,
+    }
+    if sys.platform.startswith("linux"):
         try:
             with open("/proc/cpuinfo") as info:
+                fields: dict[str, str] = {}
                 for line in info:
-                    if line.startswith("model name"):
-                        _cpu_model = line.split(":", 1)[1].strip()
+                    if not line.strip():
                         break
+                    key, _, value = line.partition(":")
+                    fields[key.strip()] = value.strip()
         except OSError:
-            _cpu_model = platform.processor() or platform.machine()
-    return _cpu_model
+            return found
+        flags = fields.get("flags", "").split()
+        found.update(
+            model=fields.get("model name", found["model"]),
+            vendor=fields.get("vendor_id", ""),
+            flags=[name for name in _FLAGS if name in flags],
+            known="flags" in fields,
+        )
+    elif sys.platform == "darwin":
+        brand = _sysctl("machdep.cpu.brand_string")
+        found["model"] = brand or platform.processor() or found["model"]
+        if applies():
+            names = {
+                "avx2": "hw.optional.avx2_0",
+                "fma": "hw.optional.fma",
+                "avx512f": "hw.optional.avx512f",
+            }
+            have = {flag: _sysctl(name, number=True) for flag, name in names.items()}
+            found.update(
+                vendor=_sysctl("machdep.cpu.vendor") or "",
+                flags=[flag for flag, on in have.items() if on],
+                known=have["avx2"] is not None and have["fma"] is not None,
+            )
+    return found
 
 
-#: The CPU's model, once read (:func:`_cpu`).
-_cpu_model: str | None = None
+def _sysctl(name: str, number: bool = False) -> Any:
+    """macOS's ``sysctlbyname(name)``: a string, or with ``number`` an
+    integer; ``None`` when it has no such name.
+    """
+    import ctypes
+
+    system = ctypes.CDLL(
+        "/usr/lib/libSystem.B.dylib", mode=os.RTLD_NOLOAD | os.RTLD_LAZY
+    )
+    size = ctypes.c_size_t(0)
+    if system.sysctlbyname(name.encode(), None, ctypes.byref(size), None, 0) != 0:
+        return None
+    buffer = ctypes.create_string_buffer(size.value)
+    if system.sysctlbyname(name.encode(), buffer, ctypes.byref(size), None, 0) != 0:
+        return None
+    if number:
+        return int.from_bytes(buffer.raw[: size.value], "little")
+    return buffer.value.decode(errors="replace")
 
 
 def _openblas() -> list[dict[str, Any]]:
@@ -403,7 +656,8 @@ def _openblas() -> list[dict[str, Any]]:
         if "openblas" not in os.path.basename(path).lower():
             continue
         try:
-            library = ctypes.CDLL(path)
+            # Only a library already loaded: never load one to ask it.
+            library = ctypes.CDLL(path, mode=os.RTLD_NOLOAD | os.RTLD_LAZY)
         except OSError:
             continue
         config = _call(library, "openblas_get_config", ctypes.c_char_p)
@@ -474,7 +728,9 @@ def _loaded_libraries() -> list[str]:
             return []
         return paths
     if sys.platform == "darwin":
-        system = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        system = ctypes.CDLL(
+            "/usr/lib/libSystem.B.dylib", mode=os.RTLD_NOLOAD | os.RTLD_LAZY
+        )
         system._dyld_image_count.restype = ctypes.c_uint32
         system._dyld_get_image_name.restype = ctypes.c_char_p
         system._dyld_get_image_name.argtypes = [ctypes.c_uint32]

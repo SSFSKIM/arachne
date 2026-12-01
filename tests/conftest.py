@@ -259,6 +259,18 @@ def _numeric() -> str:
     )
 
 
+def _numeric_preflight() -> None:
+    """In CI (``CI`` set, as GitHub sets it), stop the session before it
+    collects anything when the numeric policy does not hold on this runner
+    for a reason no variable chose, an unattested CPU included: one message
+    naming the CPU, the libraries and the groups that differ. Elsewhere the
+    header line says what is in force, and the tests run.
+    """
+    problem = arachne.numeric_policy.unattested(arachne.numeric_policy.in_force())
+    if problem is not None and os.environ.get("CI"):
+        pytest.exit(f"numeric preflight: {problem}", returncode=3)
+
+
 def pytest_report_header(config):
     return (
         f"\nCairo Version: {cairo.cairo_version()}\nCPU: {_cpu()}"
@@ -296,6 +308,8 @@ def pytest_configure(config):
             "the test suite runs with hash randomization off: run it as "
             "PYTHONHASHSEED=0 uv run pytest"
         )
+    if not hasattr(config, "workerinput"):
+        _numeric_preflight()
     config.addinivalue_line("markers", "skip_end_to_end: mark test as end_to_end test")
     config.addinivalue_line(
         "markers",
