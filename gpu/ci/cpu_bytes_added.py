@@ -12,6 +12,7 @@ from arachne import (
     RIGHT,
     UP,
     Axes,
+    CacheSource,
     ComplexPlot,
     ContourPlot,
     DensityPlot,
@@ -93,4 +94,22 @@ class FieldDrawings(Scene):
         self.play(arrows.animate.shift(DOWN).scale(0.75), run_time=0.5)
 
 
-SCENES = (ManifestStill, PlotFamilies, FieldDrawings)
+class CacheDrawings(Scene):
+    """A simulation's cache read from its mapped files: its density as a colour
+    picture and its flux as arrows, on the scene's clock at half speed, moved.
+    """
+
+    def construct(self):
+        cache = CacheSource("fixture:moving-bump")
+        picture = FieldPicture(cache, "density", (-6, 6), (-1, 1), resolution=(60, 10))
+        arrows = FieldVectors(
+            cache, "flux", (-6, 6), (-1, 1), step=1, length_scale=0.25, rate=0.5
+        )
+        picture.shift(UP)
+        arrows.shift(2 * DOWN)
+        self.add(picture, arrows)
+        self.wait(0.5)
+        self.play(arrows.animate.shift(UP).scale(0.75), run_time=0.5)
+
+
+SCENES = (ManifestStill, PlotFamilies, FieldDrawings, CacheDrawings)

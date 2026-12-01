@@ -6,7 +6,8 @@ and a time, and how it was read. It is closed (:class:`Formula`, an
 expression of the position and the time, evaluated exactly: :mod:`.expr`)
 or gridded (values on a :class:`Grid` at steps in time, read by one layout
 and one reading: :mod:`.gridded`; :class:`ArraySource` holds its arrays,
-:class:`BakeSource` reads a bake's channels). Source time moves on the 60 Hz
+:class:`BakeSource` reads a bake's channels, :class:`CacheSource` a
+simulation's cache, mapped from its files: :mod:`.cache`). Source time moves on the 60 Hz
 tick (:mod:`.clock`). The drawings that show a source are in
 :mod:`arachne.mobject.fields`.
 """
@@ -20,6 +21,7 @@ __all__ = [
     "Z",
     "ArraySource",
     "BakeSource",
+    "CacheSource",
     "ChannelSpec",
     "Formula",
     "Grid",
@@ -45,6 +47,7 @@ __all__ = [
     "where",
 ]
 
+from .cache import CacheSource
 from .expr import (
     Formula,
     T,

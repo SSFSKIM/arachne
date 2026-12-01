@@ -39,6 +39,10 @@ tick, or, for a drawing held still or one its driver has not yet run on, at
 the time its capture shows. Its quantities, under the prefix ``field.``,
 are ``field.time`` (``s``), the source time the picture is of, and
 ``field.samples`` (``1``) and ``field.spacing`` (``u``), its sampling.
+
+A drawing of a cache (:class:`~arachne.fields.cache.CacheSource`) also
+reports the cache's own ``cache.`` quantities, and one that would show the
+cache at a time its steps do not cover is refused as ``cache.too_short``.
 """
 
 from __future__ import annotations
@@ -55,6 +59,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import numpy as np
 
 from ... import quantities
+from ...fields.cache import CacheSource
 from ...fields.clock import hold_field, tick_time
 from ...fields.gridded import BakeSource
 from ...fields.source import GriddedSource, Source, checked_source, plain_value
@@ -483,6 +488,8 @@ class FieldDrawing:
             return
         span = source.span(bakes)
         if span is not None and not span[0] <= shown <= span[1]:
+            if isinstance(source, CacheSource):
+                raise source.too_short(shown, _present(), self)
             raise ValueError(
                 f"A {type(self).__name__} shows its source at source time"
                 f" {float(shown):g} s, outside the source's range"
@@ -763,8 +770,12 @@ quantities.point_source(FieldDrawing, channels=_point_channels, value_at=_point_
 
 @quantities.provider(FieldDrawing)
 def _field_quantities(held: Mapping[str, Any], at: At) -> Iterable[Quantity]:
-    return (
+    found: tuple[Quantity, ...] = (
         Quantity("field.time", held["_field_time"], "s"),
         Quantity("field.samples", held["_field_samples"], "1"),
         Quantity("field.spacing", held["_field_spacing"], "u"),
     )
+    source = held["_field_source"]
+    if isinstance(source, CacheSource):
+        found += source.summaries(held["_field_time"])
+    return found

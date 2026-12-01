@@ -37,6 +37,28 @@ own coordinates (its node's, in the file's units). Its ``size`` is its box
 in scene units (:class:`Box`): ``width`` along the scene's x, ``height``
 along its z (up) and ``depth`` along its y. A model has no canvas.
 
+The kind ``cache``, from version :data:`CACHE_VERSION`, is a simulation
+computed by another program: values on a grid at uniform steps of its own
+time, one file per channel, described by the member ``cache``
+(:class:`CacheSpec`): its ``grid`` (``shape``, two or three counts of
+samples; ``origin``, the first sample's centre; ``spacing`` along each axis;
+in the source's coordinates, scene units), its ``time`` (``step``, seconds
+of the cache's own time between two steps, as ``[numerator, denominator]``;
+``steps``, how many), how it is read between samples in space
+(``interpolation``, ``"linear"`` unless it says ``"nearest"``) and between
+steps (``between``, ``"linear"`` unless ``"previous"`` or ``"nearest"``),
+and its ``channels``, each a ``name``, a ``rank`` (``"scalar"`` or
+``"vector"``), a ``unit``, the ``file`` holding its values and the SHA-256
+``digest`` of that file's bytes, and optionally a ``tolerance``, how far a
+value read from it may lie from the field it samples, in its unit, as its
+supplier states it. A channel's file is one array in NumPy's ``.npy`` form
+of shape steps by grid (by components, for a vector: three, or two in the
+plane), in the form :mod:`.caches` admits. Its ``size`` is the extent of
+the grid's cells (each axis's count times its spacing): ``width`` along x,
+``height`` along y and, in space, ``depth`` along z. A cache that leaves out
+its grid, its time, its channels or any of a channel's name, rank, unit,
+file and digest is refused as ``cache.metadata_missing``, naming the member.
+
 In the kind ``parts``, two members each change what is drawn, so a manifest
 carrying one lists its feature name in ``requires``, and a manifest that
 carries the member without the name is refused (a reader that knows
@@ -65,6 +87,8 @@ from __future__ import annotations
 __all__ = [
     "ANGLE_UNITS",
     "ATTACHMENTS",
+    "CACHE_KIND",
+    "CACHE_VERSION",
     "DEFAULT_UNIT",
     "DRIVER_KINDS",
     "FEATURES",
@@ -83,6 +107,8 @@ __all__ = [
     "AnchorKey",
     "AnchorSpec",
     "Box",
+    "CacheChannelSpec",
+    "CacheSpec",
     "DrawingSpec",
     "DriverSpec",
     "Extent",
@@ -132,8 +158,14 @@ MODEL_KIND = "model"
 #: The manifest version that brought the kind ``model``, which the engine's
 #: own model fixtures write.
 MODEL_VERSION = "1.2"
+#: The kind of a simulation's cache: values on a grid at steps of its own
+#: time, one ``.npy`` file per channel (:mod:`.caches`).
+CACHE_KIND = "cache"
+#: The manifest version that brought the kind ``cache``, which the engine's
+#: own cache fixtures write.
+CACHE_VERSION = "1.3"
 #: The kinds of asset this reader reads.
-KINDS = ("parts", *MEDIA_KINDS, MODEL_KIND)
+KINDS = ("parts", *MEDIA_KINDS, MODEL_KIND, CACHE_KIND)
 #: The feature names a manifest may require that this reader knows, from
 #: 1.1: raster members and depths in the kind ``parts``.
 FEATURES: frozenset[str] = frozenset({"raster", "depth"})
@@ -256,6 +288,45 @@ class ModelSpec:
     def part(self, name: str) -> ModelPartSpec | None:
         """The part ``name``, or ``None``."""
         return next((p for p in self.parts if p.name == name), None)
+
+
+@dataclass(frozen=True)
+class CacheChannelSpec:
+    """A channel of a cache: its ``name``, ``rank`` (``"scalar"`` or
+    ``"vector"``) and ``unit``; the ``file`` holding its values and that
+    file's ``digest`` (``sha256:`` and 64 lower-case hex digits); and the
+    ``tolerance`` its supplier states, or ``None``.
+    """
+
+    name: str
+    rank: str
+    unit: str
+    file: str
+    digest: str
+    tolerance: float | None = None
+
+
+@dataclass(frozen=True)
+class CacheSpec:
+    """The member ``cache`` of an asset of the kind ``cache``: its grid
+    (``shape``, ``origin``, ``spacing``), its ``step`` (seconds of its own
+    time between two steps) and ``steps``, how it is read between samples
+    (``interpolation``) and between steps (``between``), and its
+    ``channels``.
+    """
+
+    shape: tuple[int, ...]
+    origin: tuple[float, ...]
+    spacing: tuple[float, ...]
+    step: Fraction
+    steps: int
+    interpolation: str
+    between: str
+    channels: tuple[CacheChannelSpec, ...]
+
+    def channel(self, name: str) -> CacheChannelSpec | None:
+        """The channel ``name``, or ``None``."""
+        return next((c for c in self.channels if c.name == name), None)
 
 
 @dataclass(frozen=True)
@@ -427,6 +498,8 @@ class Manifest:
     media: Media | None = None
     #: The member ``model`` of the kind ``model``; ``None`` for any other.
     model: ModelSpec | None = None
+    #: The member ``cache`` of the kind ``cache``; ``None`` for any other.
+    cache: CacheSpec | None = None
 
     @property
     def size(self) -> Size:
@@ -450,6 +523,8 @@ class Manifest:
             return tuple(dict.fromkeys(frame.file for frame in self.media.frames))
         if self.model is not None:
             return (self.model.file,)
+        if self.cache is not None:
+            return tuple(dict.fromkeys(c.file for c in self.cache.channels))
         named: list[str] = [part.file for part in self.parts]
         named += [d.file for slot in self.slots for d in slot.drawings]
         named += [
@@ -743,6 +818,7 @@ class _Reader:
         number = self.integer(self.member(top, "version", ""), "version", 0)
         media: Media | None = None
         model: ModelSpec | None = None
+        cache: CacheSpec | None = None
         parts: tuple[PartSpec, ...] = ()
         slots: tuple[SlotSpec, ...] = ()
         parameters: tuple[ParameterSpec, ...] = ()
@@ -754,6 +830,9 @@ class _Reader:
         elif kind == MODEL_KIND:
             extent = self.box(self.member(top, "size", ""))
             model = self.model(self.member(top, "model", ""))
+        elif kind == CACHE_KIND:
+            cache = self.cache(self.missing(top, "cache", ""))
+            extent = self.cache_size(self.member(top, "size", ""), cache)
         else:
             extent = self.size(self.member(top, "size", ""))
             parts = tuple(
@@ -802,6 +881,7 @@ class _Reader:
             document=frozen(top),
             media=media,
             model=model,
+            cache=cache,
         )
 
     def size(self, value: Any) -> Size:
@@ -891,6 +971,170 @@ class _Reader:
         return ModelSpec(
             file=file, scale=scale, parts=tuple(parts), anchors=tuple(anchors)
         )
+
+    # Caches
+
+    def missing(self, holder: Mapping[str, Any], name: str, at: str) -> Any:
+        """``holder``'s member ``name``, required metadata of a cache: one
+        left out is ``cache.metadata_missing``, naming it.
+        """
+        if name not in holder:
+            member = _join(at, name)
+            refuse(
+                "cache.metadata_missing",
+                f"the cache {self.asset} does not declare {member}, which a cache"
+                " declares",
+                asset=self.asset,
+                member=member,
+            )
+        return holder[name]
+
+    def cache(self, value: Any) -> CacheSpec:
+        """The member ``cache`` of an asset of the kind ``cache``."""
+        entry = self.object(value, "cache")
+        grid = self.object(self.missing(entry, "grid", "cache"), "cache.grid")
+        shape = self.array(
+            self.missing(grid, "shape", "cache.grid"), "cache.grid.shape"
+        )
+        if len(shape) not in (2, 3):
+            self.invalid(
+                "cache.grid.shape", "it must be two or three counts of samples"
+            )
+        counts = tuple(self.integer(n, "cache.grid.shape", 1) for n in shape)
+        axes = len(counts)
+        coordinates = []
+        for name in ("origin", "spacing"):
+            given = self.array(
+                self.missing(grid, name, "cache.grid"), f"cache.grid.{name}"
+            )
+            if len(given) != axes:
+                self.invalid(
+                    f"cache.grid.{name}", f"it must be {axes} numbers, one an axis"
+                )
+            read = self.positive if name == "spacing" else self.number
+            coordinates.append(tuple(read(v, f"cache.grid.{name}") for v in given))
+        origin, spacing = coordinates
+        time = self.object(self.missing(entry, "time", "cache"), "cache.time")
+        given = self.array(self.missing(time, "step", "cache.time"), "cache.time.step")
+        if len(given) != 2:
+            self.invalid(
+                "cache.time.step",
+                "it must be two integers, numerator and denominator of seconds",
+            )
+        numerator, denominator = (self.integer(n, "cache.time.step", 1) for n in given)
+        steps = self.integer(
+            self.missing(time, "steps", "cache.time"), "cache.time.steps", 1
+        )
+        interpolation = self.choice(
+            entry.get("interpolation", "linear"),
+            "cache.interpolation",
+            ("nearest", "linear"),
+        )
+        between = self.choice(
+            entry.get("between", "linear"),
+            "cache.between",
+            ("previous", "nearest", "linear"),
+        )
+        listed = self.array(self.missing(entry, "channels", "cache"), "cache.channels")
+        if not listed:
+            refuse(
+                "cache.metadata_missing",
+                f"the cache {self.asset} declares no channel, and a cache declares"
+                " one or more",
+                asset=self.asset,
+                member="cache.channels",
+            )
+        channels = tuple(
+            self.cache_channel(item, f"cache.channels[{i}]")
+            for i, item in enumerate(listed)
+        )
+        self.unique(channels, "cache.channels")
+        files = [normalised(channel.file) for channel in channels]
+        for i, file in enumerate(files):
+            if file in files[:i]:
+                self.invalid(
+                    f"cache.channels[{i}].file",
+                    f"the file {channels[i].file} holds another channel's values",
+                )
+        return CacheSpec(
+            shape=counts,
+            origin=origin,
+            spacing=spacing,
+            step=Fraction(numerator, denominator),
+            steps=steps,
+            interpolation=interpolation,
+            between=between,
+            channels=channels,
+        )
+
+    def cache_channel(self, value: Any, at: str) -> CacheChannelSpec:
+        entry = self.object(value, at)
+        name = self.name(self.missing(entry, "name", at), f"{at}.name")
+        rank = self.choice(
+            self.missing(entry, "rank", at), f"{at}.rank", ("scalar", "vector")
+        )
+        unit = self.text(self.missing(entry, "unit", at), f"{at}.unit")
+        if UNIT.fullmatch(unit) is None or unit == "name":
+            self.invalid(
+                f"{at}.unit",
+                f"{unit!r} is not a unit of values: 1 to 16 printable ASCII"
+                " characters, no white space, and not 'name'",
+            )
+        file = self.text(self.missing(entry, "file", at), f"{at}.file")
+        digest = self.text(self.missing(entry, "digest", at), f"{at}.digest")
+        if FRAME_DIGEST.fullmatch(digest) is None:
+            self.invalid(
+                f"{at}.digest", "it must be sha256: and 64 lower-case hex digits"
+            )
+        tolerance = entry.get("tolerance")
+        if tolerance is not None:
+            tolerance = self.number(tolerance, f"{at}.tolerance")
+            if tolerance < 0:
+                self.invalid(f"{at}.tolerance", "it must be 0 or more")
+        return CacheChannelSpec(
+            name=name,
+            rank=rank,
+            unit=unit,
+            file=file,
+            digest=digest,
+            tolerance=tolerance,
+        )
+
+    def choice(self, value: Any, member: str, choices: Sequence[str]) -> str:
+        if value not in choices:
+            self.invalid(
+                member,
+                f"it must be one of {', '.join(choices)}, not {value!r}",
+            )
+        return str(value)
+
+    def cache_size(self, value: Any, cache: CacheSpec) -> Extent:
+        """A cache's ``size``: the extent of its grid's cells, ``width`` and
+        ``height``, and ``depth`` in space, each its axis's count times its
+        spacing; nothing else.
+        """
+        size = self.object(value, "size")
+        names = ("width", "height", "depth")[: len(cache.shape)]
+        for extra in sorted(set(size) - set(names)):
+            self.invalid(
+                f"size.{extra}",
+                f"a cache's size is the extent of its grid, {', '.join(names)} alone",
+            )
+        found = []
+        for name, count, spacing in zip(names, cache.shape, cache.spacing, strict=True):
+            given = self.positive(self.member(size, name, "size"), f"size.{name}")
+            extent = count * spacing
+            if not math.isclose(given, extent, rel_tol=1e-9):
+                self.invalid(
+                    f"size.{name}",
+                    f"the grid's cells span {extent:g} along it ({count} samples"
+                    f" {spacing:g} apart), not {given:g}",
+                )
+            found.append(given)
+        if len(found) == 3:
+            # A cache's depth is along its z, as its grid's third axis.
+            return Box(width=found[0], height=found[1], depth=found[2])
+        return Extent(width=found[0], height=found[1])
 
     # Media
 

@@ -1,6 +1,6 @@
 """``python -m arachne.assets admit <directory> [--write]``: admit an asset
-by its geometry, a media asset by its frames, or a model by its file
-(:mod:`.admission`).
+by its geometry, a media asset by its frames, a model by its file, or a
+cache by its files (:mod:`.admission`).
 
 It prints, one per line: ``asset: <name> <version> (<kind>) <digest>``;
 ``PASS <check>`` or ``FAIL <check>: <what is wrong>`` for each check, by
@@ -27,8 +27,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m arachne.assets",
         description=(
-            "Admit an asset by its geometry, a media asset by its frames, or a"
-            " model by its file."
+            "Admit an asset by its geometry, a media asset by its frames, a model"
+            " by its file, or a cache by its files."
         ),
         epilog=(
             "Admission draws the asset at its default pose, at the lowest, middle"
@@ -41,7 +41,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             " manifest says the asset has no alpha. A model is admitted by its"
             " file: it must be a binary glTF the engine reads, every named part"
             " must have triangles under it, and every anchor must lie on its"
-            " part. The module's documentation"
+            " part. A cache is admitted by its files, each read through once: each"
+            " must be a .npy array of little-endian floats with the digest its"
+            " channel lists, of the shape its channel declares, every value"
+            " finite. The module's documentation"
             " (python -m pydoc arachne.assets.admission) lists what the asset"
             " reader refuses and the two forms it passes that are drawn otherwise"
             " than SVG draws them."
