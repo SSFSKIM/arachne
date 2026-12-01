@@ -98,7 +98,7 @@ const SHOWN: u32 = 1;
 const ABOVE: u32 = 2;
 const CROSSING: u32 = 4;
 
-type LeafRow = [u32; 5];
+pub(crate) type LeafRow = [u32; 5];
 
 #[derive(Clone, Copy, PartialEq)]
 enum DoorKind {
@@ -279,7 +279,7 @@ fn arm_name(arm: Arm) -> &'static str {
     }
 }
 
-fn secs(d: Duration) -> f64 {
+pub(crate) fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
 }
 
@@ -325,7 +325,7 @@ struct Case {
 
 /// `stream` with its view drawn at `width` by `height`: the same scene, its pixels resized, as a
 /// render at another quality draws it.
-fn resized(stream: &Stream, width: u32, height: u32) -> Result<Stream, String> {
+pub(crate) fn resized(stream: &Stream, width: u32, height: u32) -> Result<Stream, String> {
     let view = stream.view().ok_or("the stream holds no view")?;
     if (view.pixel_width, view.pixel_height) == (width, height) {
         return Ok(stream.clone());
@@ -344,7 +344,7 @@ fn resized(stream: &Stream, width: u32, height: u32) -> Result<Stream, String> {
 }
 
 /// The objects the frame draws (before the overlay), and each face group's parts in order.
-fn held(stream: &Stream) -> (Vec<u32>, BTreeMap<u32, Vec<u32>>) {
+pub(crate) fn held(stream: &Stream) -> (Vec<u32>, BTreeMap<u32, Vec<u32>>) {
     let mut objects = Vec::new();
     let mut groups: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for entry in stream.order() {
@@ -374,7 +374,7 @@ fn held(stream: &Stream) -> (Vec<u32>, BTreeMap<u32, Vec<u32>>) {
 
 /// The core's leaves of every pixel, pixels in row order, each pixel's bottom first, read in
 /// bands of rows.
-fn core_leaves(stream: &Stream, width: u32, height: u32) -> Result<Vec<LeafRow>, String> {
+pub(crate) fn core_leaves(stream: &Stream, width: u32, height: u32) -> Result<Vec<LeafRow>, String> {
     let mut out = Vec::new();
     let mut y0 = 0;
     while y0 < height {
@@ -705,15 +705,15 @@ fn control_object(core: &[LeafRow], held: &[u32], cluster: f64) -> Option<(u32, 
 
 /// Whether the drawer's error is a typed refusal of the workload (`render.unsupported`), recorded
 /// by name and no failure; any other (the device's, malformed input) is the harness's failure.
-fn refused_by_drawer(e: &arachne_gpu::DrawError) -> bool {
+pub(crate) fn refused_by_drawer(e: &arachne_gpu::DrawError) -> bool {
     matches!(e, arachne_gpu::DrawError::Unsupported(_))
 }
 
-fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn write_leaves(path: &Path, rows: &[LeafRow]) -> Result<(), String> {
+pub(crate) fn write_leaves(path: &Path, rows: &[LeafRow]) -> Result<(), String> {
     let mut bytes = Vec::with_capacity(rows.len() * 20);
     for row in rows {
         for v in row {
@@ -1670,7 +1670,7 @@ fn line(slot: u32, points: &[[f64; 3]], rgba: [f64; 4], width: f64) -> (Shape, R
     (shape, record)
 }
 
-fn stress() -> Result<Vec<(String, u32, u32, Stream)>, String> {
+pub(crate) fn stress() -> Result<Vec<(String, u32, u32, Stream)>, String> {
     let mut out: Vec<(String, u32, u32, Stream)> = Vec::new();
     let mut add = |name: &str, items: Vec<(Shape, Record)>| -> Result<(), String> {
         out.push((name.to_string(), W, H, stream_of(view(), &items)?));
@@ -1905,11 +1905,11 @@ fn stress() -> Result<Vec<(String, u32, u32, Stream)>, String> {
 
 /// The side of the drawer's tile, which the loop bound's rule is stated against
 /// (`LOOP_BOUND = TILE * ORDINARY_DEPTH`).
-const BOUND_TILE: u32 = arachne_gpu::drawer::LOOP_BOUND / arachne_gpu::drawer::ORDINARY_DEPTH;
+pub(crate) const BOUND_TILE: u32 = arachne_gpu::drawer::LOOP_BOUND / arachne_gpu::drawer::ORDINARY_DEPTH;
 
 /// How a deep pixel's own triangles lie.
 #[derive(Clone, Copy, PartialEq)]
-enum Deep {
+pub(crate) enum Deep {
     /// On parallel planes well apart: one order, read in the 32-bit tier.
     Apart,
     /// On parallel planes a few steps of the plane grid apart: the exact tier decides the pairs
@@ -1934,7 +1934,7 @@ enum Deep {
 /// planes well apart, each covering the whole tile (each pixel then holds `ordinary` fragments),
 /// and `deep` see-through triangles inside one pixel alone, each covering some of its order
 /// points, laid as `kind` says. The deep pixel holds `ordinary + deep`.
-fn deep_pixel(ordinary: u32, deep: u32, kind: Deep) -> Result<Stream, String> {
+pub(crate) fn deep_pixel(ordinary: u32, deep: u32, kind: Deep) -> Result<Stream, String> {
     let side = BOUND_TILE;
     let view = probes::view(side, side, 0.0, -90f64.to_radians());
     let focal = 20.0;

@@ -6,6 +6,19 @@
 #
 #     measure_entry.sh <streams dir> <out dir> --expect-revision <sha> --admitted <admitted.json>
 #         [<drawer_measure arguments>...]
+#     measure_entry.sh <streams dir> <out dir> --expect-revision <sha> --admitted <admitted.json>
+#         --diag [<drawer_diag warm arguments>...]
+#
+# `--diag` runs the drawer's diagnosis (gpu/examples/drawer_diag.rs) instead, after the same
+# checks: every pipeline's shape; each pipeline the drawer makes and each controlled variant made
+# alone, its own process on the card (`drawer_diag compile --door gpu --draw`, in the order
+# `drawer_diag pipes` lists them, each within DIAG_PIPE_LIMIT_S, default 5400), with the driver's
+# shader cache's bytes before and after each when `__GL_SHADER_DISK_CACHE_PATH` names it (a cache
+# kept on the host and mounted, so that a second sitting reads what a kept cache saves); then the
+# frames (`drawer_diag warm`: the kit frame's passes, the resolve's ladder, the workgroup resolve,
+# the peels against the core, the baseline, the spheres' depths) on CPUs 0 and 1, with the same
+# revision, pin and CPU checks as the measurement; then diag_summary.py's measure.json and
+# measure.md (`--label card`).
 #
 # Both the revision and the admitted list are required. Before anything is drawn:
 # - the forge's start check (start_check.py, the image's own) admits the device: a pin of the list
@@ -50,6 +63,11 @@ if [ -z "$revision" ] || [ -z "$admitted" ]; then
   echo "$usage" >&2
   exit 2
 fi
+diag=0
+if [ "${1:-}" = --diag ]; then
+  diag=1
+  shift
+fi
 # The checked provenance is this wrapper's to set: a forwarded argument may not replace the
 # revision, the admitted pin, the door, the CPUs, the core's two threads, or where the run writes.
 for arg in "$@"; do
@@ -86,6 +104,59 @@ cpu_model=$(awk -F': *' '/^model name/ { print $2; exit }' /proc/cpuinfo || true
 echo "CPU: ${cpu_model:-unknown}, $(nproc --all) CPUs"
 sha256sum "$streams"/*.xf
 status=0
+# One compile's reading as a JSON line: the tool's, with its exit and the driver's cache bytes.
+merge='
+import json, sys
+pipe, code, before, after, line = sys.argv[1:6]
+r = json.loads(line) if line else {"name": pipe}
+r["exit"] = int(code)
+r["cache_bytes_before"] = int(before)
+r["cache_bytes"] = int(after)
+if int(code) == 124:
+    r["error"] = "past its limit"
+elif int(code) != 0:
+    r["error"] = f"exit {code}"
+print(json.dumps(r))
+'
+if [ "$diag" = 1 ]; then
+  dtool=${DRAWER_DIAG:-${CARGO_TARGET_DIR:-$root/gpu/target}/release/examples/drawer_diag}
+  cache=${__GL_SHADER_DISK_CACHE_PATH:-}
+  cache_bytes() { if [ -n "$cache" ] && [ -d "$cache" ]; then du -sb "$cache" | cut -f1; else echo 0; fi; }
+  echo "--- the driver's shader cache: ${cache:-not named} ($(cache_bytes) bytes)"
+  echo "--- the shapes"
+  shaped=0
+  "$dtool" shape --out "$out/shape.json" || shaped=$?
+  : > "$out/compile.jsonl"
+  for pipe in $("$dtool" pipes | cut -f1); do
+    before=$(cache_bytes)
+    echo "--- $pipe, $(( $(date +%s) - start ))s in"
+    code=0
+    taskset -c 0,1 timeout "${DIAG_PIPE_LIMIT_S:-5400}" "$dtool" compile --pipe "$pipe" \
+      --door gpu --draw > "$out/compile-$pipe.log" 2>&1 || code=$?
+    cat "$out/compile-$pipe.log"
+    line=$(sed -n 's/^COMPILE //p' "$out/compile-$pipe.log" | tail -1)
+    "$python" -c "$merge" "$pipe" "$code" "$before" "$(cache_bytes)" "$line" >> "$out/compile.jsonl"
+  done
+  echo "--- the frames, $(( $(date +%s) - start ))s in"
+  taskset -c 0,1 "$dtool" warm --door gpu --out "$out/cases" \
+    --compare "$python $root/gpu/ci/diag_compare.py" --official "spheres=$streams/spheres.xf" \
+    --arms exact,approximate --threads 2 --expect-revision "$revision" --expect-pin "$pin" \
+    --expect-affinity 0-1 "$@" || status=$?
+  summary=0
+  "$python" "$root/gpu/ci/diag_summary.py" --label card --part card \
+    --runner "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null || echo 'a GPU host'), $(nproc --all) CPUs, the tool pinned to CPUs 0 and 1" \
+    --cpu-model "${cpu_model:-unknown}" --cpu-count "$(nproc --all)" \
+    --seconds "$(( $(date +%s) - start ))" --shape "$out/shape.json" \
+    --compile "$out/compile.jsonl" --cases "$out/cases" \
+    --json "$out/measure.json" --md "$out/measure.md" || summary=$?
+  echo "=== BEGIN measure.md (card)"
+  cat "$out/measure.md"; echo
+  echo "=== END measure.md (card)"
+  echo "--- the driver's shader cache: $(cache_bytes) bytes"
+  echo "measure_entry: the diagnosis exited $status, its shapes $shaped, the summary $summary"
+  [ "$status" -eq 0 ] && [ "$shaped" -eq 0 ] && [ "$summary" -eq 0 ]
+  exit
+fi
 taskset -c 0,1 "$tool" --door gpu --out "$out/cases" \
   --compare "$python $root/gpu/ci/measure_compare.py" \
   --official "spheres=$streams/spheres.xf" --official "arrows=$streams/arrows.xf" \

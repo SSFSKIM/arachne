@@ -311,3 +311,24 @@ gates:
       bash gpu/ci/measure_ab.sh arrows-ab b81c67265fc005502f901352a84f7e44b1d88f72 arrows
       --frames 0,50,100 --sizes 1920x1080 --arms exact --reps 1 --control none
     timeout: 300
+  # The drawer's cost, diagnosed (gpu/ci/drawer_diag.sh, gpu/examples/drawer_diag.rs), on lavapipe
+  # in three jobs side by side: each pipeline and controlled variant made alone and cold, with
+  # every pipeline's shape; the kit frame's and the deep cases' passes, the resolve's ladder, the
+  # peels against the core, the baseline and the spheres' depths; and the workgroup resolve with
+  # the passes it is read against. Run by name:
+  # `ci-gate --gates drawer-diag,drawer-diag-compile,drawer-diag-wg`.
+  - name: drawer-diag-compile
+    setup: false
+    on: [dispatch]
+    run: bash gpu/ci/drawer_diag.sh compile
+    timeout: 360
+  - name: drawer-diag
+    setup: false
+    on: [dispatch]
+    run: bash gpu/ci/drawer_diag.sh warm spheres --steps split,ladder,peel,baseline,counts
+    timeout: 360
+  - name: drawer-diag-wg
+    setup: false
+    on: [dispatch]
+    run: bash gpu/ci/drawer_diag.sh wg none --steps split,wg --groups b,deep
+    timeout: 360

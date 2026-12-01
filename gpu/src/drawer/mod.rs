@@ -28,6 +28,8 @@
 //! WebGPU's default limits or without stores from the fragment stage and storage reads in the
 //! vertex stage ([`OpenError::Incapable`]).
 
+#[cfg(feature = "bench")]
+pub mod diag;
 mod tiles;
 mod upload;
 
@@ -491,6 +493,22 @@ pub struct Tuning {
     /// Storage bindings (bytes; 0 none) at which the frame's batches are packed again from its
     /// counts, as the drawer packs them, without drawing ([`DrawStats::binding_batches`]).
     pub probe_bindings: [u64; 8],
+    /// Every pass submitted and waited for alone, and each step of the draw timed apart
+    /// ([`DrawStats::passes`]): the work buffer's zeroing (otherwise wgpu's, inside the first pass
+    /// that binds it), the count's pass and its read-back, the CPU's packing, each batch's list
+    /// pass and resolve, each read-back. Each pass also carries its GPU time where the device
+    /// writes timestamps (a bench device's, [`Drawer::open_timed`]).
+    pub split_passes: bool,
+}
+
+/// One step of a draw under [`Tuning::split_passes`]: its wall time (a pass's from its
+/// submission to its completion), and its time between the GPU's timestamps at its pass's start
+/// and end, where the device writes them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PassTime {
+    pub name: String,
+    pub wall: Duration,
+    pub gpu: Option<Duration>,
 }
 
 /// What one draw took.
@@ -537,6 +555,11 @@ pub struct DrawStats {
     /// where the counts this draw read cannot say (a tile past that pool not counted per pixel,
     /// or a pixel past it).
     pub binding_batches: Vec<(u64, u64, Option<u32>)>,
+    /// Under [`Tuning::split_passes`], each step in order.
+    pub passes: Vec<PassTime>,
+    /// A diagnosis's colours, a word a pixel, where its resolve writes them to storage
+    /// (`diag::WORKGROUP`, bench only).
+    pub diag_out: Option<Vec<u32>>,
 }
 
 /// A drawn frame: CE's pixel bytes (premultiplied RGBA, rows top first), each pixel's resolve as
@@ -757,6 +780,28 @@ pub struct Drawer {
     pix: wgpu::Buffer,
     control: wgpu::Buffer,
     empty: wgpu::Buffer,
+    /// The resolve replaced for a measurement (`diag`, bench only): its code and argument.
+    #[cfg(feature = "bench")]
+    diag: Option<(u32, u32)>,
+}
+
+/// What a measurement's hook changes in one draw (`diag`, bench only); nothing otherwise.
+#[derive(Default)]
+struct BenchDraw {
+    /// The resolve's pipeline drawn instead of the drawer's own, and the four words it reads in
+    /// a frame draw's window.
+    resolve: Option<wgpu::RenderPipeline>,
+    window: [u32; 4],
+    /// A compute resolve dispatched instead, a workgroup a pixel, with its layout; its colours
+    /// go to `out`, a word a pixel.
+    compute: Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
+}
+
+/// The timestamps one pass writes at its start and end, resolved and read back.
+struct Stamps {
+    set: wgpu::QuerySet,
+    resolved: wgpu::Buffer,
+    read: wgpu::Buffer,
 }
 
 /// Little-endian words of `bytes` (a mapped range's copy, of no alignment of its own).
@@ -792,7 +837,10 @@ impl Drawer {
     }
 
     pub(crate) fn open_on(door: Door, width: u32, height: u32) -> Result<Drawer, OpenError> {
-        let opened = device::open(door)?;
+        Drawer::with_device(device::open(door)?, width, height)
+    }
+
+    fn with_device(opened: Opened, width: u32, height: u32) -> Result<Drawer, OpenError> {
         if let Some(reason) = lacking(&opened.info.name, opened.downlevel.flags, &opened.limits) {
             return Err(OpenError::Incapable(reason));
         }
@@ -845,6 +893,8 @@ impl Drawer {
             pix: buffer("drawer heads", pix_bytes),
             control: buffer("drawer control", CONTROL_WORDS as u64 * 4),
             empty: buffer("drawer empty", 16),
+            #[cfg(feature = "bench")]
+            diag: None,
             grid: Grid::new(width, height),
             arm: Arm::Exact,
             tuning: Tuning::default(),
@@ -1145,7 +1195,11 @@ impl Drawer {
             })
     }
 
-    fn pass<'e>(&self, encoder: &'e mut wgpu::CommandEncoder) -> wgpu::RenderPass<'e> {
+    fn pass<'e>(
+        &self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        stamps: Option<&Stamps>,
+    ) -> wgpu::RenderPass<'e> {
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1159,9 +1213,81 @@ impl Drawer {
             })],
             depth_stencil_attachment: None,
             occlusion_query_set: None,
-            timestamp_writes: None,
+            timestamp_writes: stamps.map(|s| wgpu::RenderPassTimestampWrites {
+                query_set: &s.set,
+                beginning_of_pass_write_index: Some(0),
+                end_of_pass_write_index: Some(1),
+            }),
             multiview_mask: None,
         })
+    }
+
+    /// The timestamps a pass of a split draw writes, where the device writes them.
+    fn stamps(&self) -> Option<Stamps> {
+        let device = &self.opened.device;
+        if !(self.tuning.split_passes && device.features().contains(wgpu::Features::TIMESTAMP_QUERY)) {
+            return None;
+        }
+        let buffer = |label: &str, usage| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: 16,
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        Some(Stamps {
+            set: device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: Some("drawer pass stamps"),
+                ty: wgpu::QueryType::Timestamp,
+                count: 2,
+            }),
+            resolved: buffer(
+                "drawer pass stamps resolved",
+                wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            ),
+            read: buffer(
+                "drawer pass stamps read",
+                wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            ),
+        })
+    }
+
+    /// `encoder` submitted and waited for alone, as step `name`: its wall time from submission to
+    /// completion, and with `stamps` (written by its pass) the time between them.
+    fn timed(
+        &self,
+        name: String,
+        mut encoder: wgpu::CommandEncoder,
+        stamps: Option<&Stamps>,
+    ) -> Result<PassTime, DrawError> {
+        if let Some(s) = stamps {
+            encoder.resolve_query_set(&s.set, 0..2, &s.resolved, 0);
+            encoder.copy_buffer_to_buffer(&s.resolved, 0, &s.read, 0, 16);
+        }
+        let t = Instant::now();
+        let index = self.opened.queue.submit(Some(encoder.finish()));
+        self.opened
+            .device
+            .poll(wgpu::PollType::Wait {
+                submission_index: Some(index.clone()),
+                timeout: None,
+            })
+            .map_err(device_error)?;
+        let wall = t.elapsed();
+        let gpu = match stamps {
+            Some(s) => {
+                let bytes = self.map(&s.read, index)?;
+                let at = |k: usize| {
+                    u64::from_le_bytes(bytes[8 * k..8 * k + 8].try_into().expect("8 bytes"))
+                };
+                let ticks = at(1).saturating_sub(at(0));
+                let period = f64::from(self.opened.queue.get_timestamp_period());
+                Some(Duration::from_secs_f64(ticks as f64 * period * 1e-9))
+            }
+            None => None,
+        };
+        Ok(PassTime { name, wall, gpu })
     }
 
     /// One pass drawing each chunk's instances `(kind, group, slot, count)`.
@@ -1169,8 +1295,9 @@ impl Drawer {
         &self,
         encoder: &mut wgpu::CommandEncoder,
         draws: &[(Kind, &wgpu::BindGroup, usize, u32)],
+        stamps: Option<&Stamps>,
     ) {
-        let mut pass = self.pass(encoder);
+        let mut pass = self.pass(encoder, stamps);
         let order: Vec<usize> = if self.tuning.reverse {
             (0..draws.len()).rev().collect()
         } else {
@@ -1296,6 +1423,14 @@ impl Drawer {
         let pipes = Arc::clone(&self.pipes);
         let resolve_pipeline =
             pipes.resolve_for(&self.opened.device, self.arm, matches!(ask, Ask::Trace(_)));
+        // A measurement's resolve (bench only), built here the first time, before the clock.
+        #[cfg(feature = "bench")]
+        let bench = self.bench_draw(ask)?;
+        #[cfg(not(feature = "bench"))]
+        let bench = BenchDraw::default();
+        let resolve_pipeline = bench.resolve.as_ref().unwrap_or(resolve_pipeline);
+        let split = self.tuning.split_passes;
+        let mut passes: Vec<PassTime> = Vec::new();
         let start = Instant::now();
         self.check(data)?;
         let device = &self.opened.device;
@@ -1382,6 +1517,16 @@ impl Drawer {
         };
         let mut reported = Vec::new();
         let uploaded = start.elapsed();
+        if split {
+            passes.push(PassTime {
+                name: "upload (CPU: the tables packed, buffers made and written)".into(),
+                wall: uploaded,
+                gpu: None,
+            });
+            let mut encoder = self.encoder();
+            encoder.clear_buffer(&work, 0, None);
+            passes.push(self.timed("work buffer zeroed".into(), encoder, None)?);
+        }
         let tiles = grid.tiles();
         let undercount = self.tuning.undercount.max(1);
         // A batch's attempts on the pool's allocation counter (one 32-bit word) are at most its
@@ -1477,12 +1622,32 @@ impl Drawer {
             .enumerate()
             .map(|(k, c)| (c.kind, &groups[k], k, instances_of(c, &every[k][..])))
             .collect();
-        self.lists_pass(&mut encoder, &draws);
+        let count_stamps = self.stamps();
+        self.lists_pass(&mut encoder, &draws, count_stamps.as_ref());
         let sources = [
             (&counters, 0, tiles as u64 * 8),
             (&self.control, 0, CONTROL_WORDS as u64 * 4),
         ];
-        let (read, count_setup, count_pass, count_readback) = if self.tuning.split_count {
+        let (read, count_setup, count_pass, count_readback) = if split {
+            let setup = counting.elapsed();
+            passes.push(PassTime {
+                name: "count set-up (CPU: buffers, params, bind groups)".into(),
+                wall: setup,
+                gpu: None,
+            });
+            let pass = self.timed("count pass".into(), encoder, count_stamps.as_ref())?;
+            let pass_wall = pass.wall;
+            passes.push(pass);
+            let t = Instant::now();
+            let read = self.read(self.encoder(), &sources)?;
+            let readback = t.elapsed();
+            passes.push(PassTime {
+                name: "count read-back (copy, map, the CPU's wait)".into(),
+                wall: readback,
+                gpu: None,
+            });
+            (read, Some(setup), Some(pass_wall), Some(readback))
+        } else if self.tuning.split_count {
             let setup = counting.elapsed();
             let submitted = Instant::now();
             let index = self.opened.queue.submit(Some(encoder.finish()));
@@ -1503,6 +1668,7 @@ impl Drawer {
         self.refusal(&read[1], data)?;
         let tile_counts: Vec<u64> = count64(&read[0]).into_iter().map(counted).collect();
         let counted_in = counting.elapsed();
+        let packing = Instant::now();
 
         // Tiles past the pool alone, counted again per pixel and cut.
         let over: Vec<usize> = (0..tiles)
@@ -1550,7 +1716,7 @@ impl Drawer {
                 .enumerate()
                 .map(|(k, c)| (c.kind, &groups[k], k, instances_of(c, &every[k][..])))
                 .collect();
-            self.lists_pass(&mut encoder, &draws);
+            self.lists_pass(&mut encoder, &draws, None);
             let read = self.read(
                 encoder,
                 &[(&counters, tiles as u64 * 8, over.len() as u64 * 4096 * 8)],
@@ -1621,6 +1787,7 @@ impl Drawer {
             count_readback,
             binding_batches,
             pool_records,
+            diag_out: None,
             record_bytes: self.arm.record_bytes(),
             chunks: tables.chunks.len() as u32,
             table_bytes: tables.resolve.len() as u64 * 4,
@@ -1649,8 +1816,25 @@ impl Drawer {
             ]
         };
         let mut left = std::collections::VecDeque::from(tiles::batches(&regions, pool_records));
+        if split {
+            passes.push(PassTime {
+                name: "tiles and batches packed (CPU: the counts read, regions, batches)".into(),
+                wall: packing.elapsed(),
+                gpu: None,
+            });
+        }
+        // A compute resolve's colours (bench only), a word a pixel.
+        let diag_out = match &bench.compute {
+            Some(_) => Some(self.scratch_buffer(
+                "drawer diag colours",
+                "a diagnosis's colours",
+                pixels * 4,
+            )?),
+            None => None,
+        };
         while !left.is_empty() {
             stats.rounds += 1;
+            let round_started = Instant::now();
             let (take, m, per_chunk) =
                 self.round(&tables, left.make_contiguous(), ask == Ask::Leaves)?;
             let pending: Vec<Vec<Region>> = left.drain(..take).collect();
@@ -1692,10 +1876,14 @@ impl Drawer {
             let out_buffer = leaves_out
                 .as_ref()
                 .or(trace_out.as_ref())
+                .or(diag_out.as_ref())
                 .unwrap_or(&self.empty);
             let out_words = (out_buffer.size() / 4) as u32;
             for slot in slots.iter_mut().skip(n).step_by(n + 1) {
                 slot[5] = out_words;
+                if ask == Ask::Frame && (bench.resolve.is_some() || bench.compute.is_some()) {
+                    slot[6..10].copy_from_slice(&bench.window);
+                }
             }
             let params = self.params(&slots)?;
             let groups: Vec<wgpu::BindGroup> = (0..n)
@@ -1711,12 +1899,25 @@ impl Drawer {
                 })
                 .collect();
             let resolve_group = self.resolve_group(&params, &work, &table, out_buffer);
+            let compute_group = bench.compute.as_ref().map(|(_, layout)| {
+                self.group_on(layout, &params, &work, &table, out_buffer)
+            });
             let batch_stats = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("drawer batch stats"),
                 size: pending.len() as u64 * 8,
                 usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
+            if split {
+                passes.push(PassTime {
+                    name: format!(
+                        "round {} set-up (CPU: membership, instances, params, bind groups)",
+                        stats.rounds
+                    ),
+                    wall: round_started.elapsed(),
+                    gpu: None,
+                });
+            }
             let mut encoder = self.encoder();
             encoder.clear_buffer(&self.pix, 0, Some(pixels * 8));
             encoder.clear_buffer(&self.control, 36, Some(4));
@@ -1730,7 +1931,8 @@ impl Drawer {
                     .enumerate()
                     .map(|(k, c)| (c.kind, &groups[k], b * (n + 1) + k, counts[b][k]))
                     .collect();
-                self.lists_pass(&mut encoder, &draws);
+                let list_stamps = self.stamps();
+                self.lists_pass(&mut encoder, &draws, list_stamps.as_ref());
                 encoder.copy_buffer_to_buffer(
                     &self.control,
                     0,
@@ -1738,15 +1940,50 @@ impl Drawer {
                     b as u64 * 8,
                     Some(8),
                 );
+                if split {
+                    let done = std::mem::replace(&mut encoder, self.encoder());
+                    passes.push(self.timed(
+                        format!("round {} batch {b}: list pass", stats.rounds),
+                        done,
+                        list_stamps.as_ref(),
+                    )?);
+                }
                 if let (Some(window), Some(lists)) = (window, lists.as_mut()) {
                     let done = std::mem::replace(&mut encoder, self.encoder());
                     self.trace(done, data, &m, b as u32, &work, window, lists)?;
                 }
-                let mut pass = self.pass(&mut encoder);
-                pass.set_pipeline(resolve_pipeline);
-                pass.set_bind_group(0, &resolve_group, &[self.slot(b * (n + 1) + n)]);
-                pass.draw(0..3, 0..1);
+                let resolve_stamps = self.stamps();
+                let slot = self.slot(b * (n + 1) + n);
+                if let (Some((compute, _)), Some(group)) = (&bench.compute, &compute_group) {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("drawer diag resolve"),
+                        timestamp_writes: resolve_stamps.as_ref().map(|s| {
+                            wgpu::ComputePassTimestampWrites {
+                                query_set: &s.set,
+                                beginning_of_pass_write_index: Some(0),
+                                end_of_pass_write_index: Some(1),
+                            }
+                        }),
+                    });
+                    pass.set_pipeline(compute);
+                    pass.set_bind_group(0, group, &[slot]);
+                    pass.dispatch_workgroups(w, h, 1);
+                } else {
+                    let mut pass = self.pass(&mut encoder, resolve_stamps.as_ref());
+                    pass.set_pipeline(resolve_pipeline);
+                    pass.set_bind_group(0, &resolve_group, &[slot]);
+                    pass.draw(0..3, 0..1);
+                }
+                if split {
+                    let done = std::mem::replace(&mut encoder, self.encoder());
+                    passes.push(self.timed(
+                        format!("round {} batch {b}: resolve", stats.rounds),
+                        done,
+                        resolve_stamps.as_ref(),
+                    )?);
+                }
             }
+            let t = Instant::now();
             let read = self.read(
                 encoder,
                 &[
@@ -1754,6 +1991,13 @@ impl Drawer {
                     (&self.control, 0, CONTROL_WORDS as u64 * 4),
                 ],
             )?;
+            if split {
+                passes.push(PassTime {
+                    name: format!("round {}: batch counts read back", stats.rounds),
+                    wall: t.elapsed(),
+                    gpu: None,
+                });
+            }
             self.refusal(&read[1], data)?;
             stats.deepest = stats.deepest.max(read[1][8]);
             stats.undecided = u64::from(read[1][6]);
@@ -1761,7 +2005,15 @@ impl Drawer {
             stats.exact_relations = u64::from(read[1][10]) | u64::from(read[1][11]) << 32;
             if let Some(out) = &leaves_out {
                 let count = u64::from(read[1][9]);
+                let t = Instant::now();
                 let words = &self.read(self.encoder(), &[(out, 0, count * u64::from(LEAF_WORDS) * 4)])?[0];
+                if split {
+                    passes.push(PassTime {
+                        name: format!("round {}: leaves read back", stats.rounds),
+                        wall: t.elapsed(),
+                        gpu: None,
+                    });
+                }
                 for leaf in words.chunks_exact(LEAF_WORDS as usize) {
                     let flags = leaf[3];
                     reported.push((
@@ -1798,9 +2050,21 @@ impl Drawer {
                 left.extend(tiles::redo(&grid, batch));
             }
         }
+        let t = Instant::now();
         let (rgba, classes) = self.read_frame()?;
+        if split {
+            passes.push(PassTime {
+                name: "frame read back (copy, map, the CPU's wait)".into(),
+                wall: t.elapsed(),
+                gpu: None,
+            });
+        }
         stats.upload = uploaded;
         stats.draw = start.elapsed() - uploaded;
+        if let Some(out) = &diag_out {
+            stats.diag_out = Some(self.read(self.encoder(), &[(out, 0, pixels * 4)])?.remove(0));
+        }
+        stats.passes = passes;
         reported.sort_by_key(|&(p, place, _)| (p, place));
         let traced = match (ask, &trace_out) {
             (Ask::Trace(win), Some(t)) => {
@@ -1889,6 +2153,18 @@ impl Drawer {
         table: &[&wgpu::Buffer],
         out: &wgpu::Buffer,
     ) -> wgpu::BindGroup {
+        self.group_on(&self.pipes.resolve_layout, params, work, table, out)
+    }
+
+    /// The resolve's bindings on `layout` (the drawer's own, or a measurement's).
+    fn group_on(
+        &self,
+        layout: &wgpu::BindGroupLayout,
+        params: &wgpu::Buffer,
+        work: &wgpu::Buffer,
+        table: &[&wgpu::Buffer],
+        out: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
         let uniform = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
             buffer: params,
             offset: 0,
@@ -1917,7 +2193,7 @@ impl Drawer {
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("drawer resolve"),
-                layout: &self.pipes.resolve_layout,
+                layout,
                 entries: &entries,
             })
     }

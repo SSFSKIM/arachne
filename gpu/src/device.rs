@@ -250,6 +250,35 @@ fn open_in(slot: &Mutex<Option<Opened>>, door: Door) -> Result<Opened, NoGpu> {
 
 /// Opens a new device on the most preferred adapter the door accepts.
 fn request(door: Door) -> Result<Opened, NoGpu> {
+    request_with(door, wgpu::Features::empty())
+}
+
+/// A device of its own on the adapter the ordinary door's choice would be, opened as [`open`]
+/// opens one (the same limits) but with the timestamp queries the adapter offers, for a
+/// measurement that times a drawer's passes on the GPU (`bench` only, never a drawer's ordinary
+/// device): kept for the process, as [`open`] keeps its device.
+#[cfg(feature = "bench")]
+pub(crate) fn open_timed(door: Door) -> Result<Opened, OpenError> {
+    static ORDINARY: Mutex<Option<Opened>> = Mutex::new(None);
+    static SOFTWARE: Mutex<Option<Opened>> = Mutex::new(None);
+    this_process_owns_vulkan()?;
+    let slot = match door {
+        Door::Ordinary => &ORDINARY,
+        Door::Software => &SOFTWARE,
+    };
+    let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(held) = slot.as_ref()
+        && !held.lost.load(Ordering::Acquire)
+    {
+        return Ok(held.clone());
+    }
+    let fresh = request_with(door, wgpu::Features::TIMESTAMP_QUERY)?;
+    *slot = Some(fresh.clone());
+    Ok(fresh)
+}
+
+/// [`request`], asking for those of `wanted` the adapter offers.
+fn request_with(door: Door, wanted: wgpu::Features) -> Result<Opened, NoGpu> {
     let all = enumerate();
     let seen: Vec<AdapterSummary> = all
         .iter()
@@ -283,7 +312,7 @@ fn request(door: Door) -> Result<Opened, NoGpu> {
     };
     let requested = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("arachne-gpu"),
-        required_features: wgpu::Features::empty(),
+        required_features: wanted & adapter.features(),
         required_limits: limits.clone(),
         experimental_features: wgpu::ExperimentalFeatures::disabled(),
         memory_hints: wgpu::MemoryHints::Performance,
