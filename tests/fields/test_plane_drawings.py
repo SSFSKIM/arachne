@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import math
+import warnings
 from fractions import Fraction as F
 from pathlib import Path
 
@@ -30,15 +31,18 @@ from arachne import (
     Square,
     T,
     VGroup,
+    VMobject,
     X,
     Y,
     cos,
     sin,
+    sqrt,
     vec,
 )
 from arachne.fields import ArraySource, Grid
 from arachne.lint.raised import RaisedFinding
-from arachne.mobject.fields.lines import trace
+from arachne.mobject.fields.contours import level_lines
+from arachne.mobject.fields.lines import MAX_STEPS, steps_of, trace
 from arachne.quantities import PointProbe, value_at
 from arachne.session import Session
 from arachne.timeline import admission
@@ -152,6 +156,55 @@ def test_a_level_curve_lies_where_the_samples_read_its_level():
     # Linear reading between samples 0.05 apart is within 0.05**2 / 4 of the
     # bowl's own value, which moves the radius by under 0.001.
     assert np.abs(radii - 1).max() < 1e-3
+
+
+def test_a_level_the_samples_touch_but_never_cross_is_drawn_once():
+    # X squared is 0 on the column x = 0 and above it everywhere else.
+    sampling = ("contours", -1.0, 1.0, -1.0, 1.0, 5, 4)
+    xs = np.linspace(-1, 1, 5)
+    touching = np.tile(xs**2, (4, 1))
+    (curve,) = level_lines(touching, sampling, 0.0)
+    assert np.array_equal(curve[:, 0], np.zeros(4))
+    assert sorted(curve[:, 1]) == pytest.approx(np.linspace(-1, 1, 4))
+    # A level crossed on a column of samples is drawn there once too.
+    (crossed,) = level_lines(np.tile(xs, (4, 1)), sampling, 0.0)
+    assert len(crossed) == 4
+    assert np.array_equal(crossed[:, 0], np.zeros(4))
+    # Inside a region at the level nothing is drawn but its edge.
+    flat = np.zeros((4, 5))
+    (edge,) = level_lines(flat, sampling, 0.0)
+    assert np.allclose(np.abs(edge).max(axis=1), 1.0)
+    # The level drawn by FieldContours: the same column.
+    drawn = FieldContours(
+        Formula(dimension=2, h=X * X),
+        "h",
+        (-1, 1),
+        (-1, 1),
+        levels=[0.0],
+        resolution=(5, 4),
+    )
+    points = np.asarray(drawn.submobjects[0].points)
+    assert np.abs(points[:, 0]).max() == 0.0
+    assert np.ptp(points[:, 1]) == 2.0
+
+
+def test_a_saddle_is_split_as_the_bilinear_reading_splits_it():
+    # Corners 9 (lower left), -4, 1 (upper right), -4: their mean is above 0,
+    # the bilinear function's saddle point (13/18, 13/18) below it, so the
+    # two corners above are apart and the two below joined.
+    sampling = ("contours", 0.0, 1.0, 0.0, 1.0, 2, 2)
+    corners = np.array([[9.0, -4.0], [-4.0, 1.0]])
+    curves = level_lines(corners, sampling, 0.0)
+    assert len(curves) == 2
+    ends = sorted(sorted(map(tuple, curve.tolist())) for curve in curves)
+    assert np.allclose(ends[0], [(0.0, 9 / 13), (9 / 13, 0.0)])
+    assert np.allclose(ends[1], [(0.8, 1.0), (1.0, 0.8)])
+
+    def bilinear(x, y):
+        return 9 * (1 - x) * (1 - y) - 4 * x * (1 - y) + x * y - 4 * (1 - x) * y
+
+    # On the diagonal between the corners above, the function dips below 0.
+    assert bilinear(13 / 18, 13 / 18) < 0
 
 
 def test_halving_the_resolution_moves_the_curves_and_their_sampling():
@@ -304,6 +357,30 @@ def test_a_line_ends_at_the_domain_s_edge_and_where_the_field_fades():
     assert 0.1 <= found[0, 0] < 0.11
 
 
+def test_a_vector_of_no_length_ends_a_line_even_where_none_is_too_small():
+    still = Formula(dimension=2, v=vec(0 * X, 0 * Y))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        (found,) = _lines(still, [(0.5, 0.5, 0.0)], smallest=0.0)
+    assert np.array_equal(found, [[0.5, 0.5, 0.0]])
+
+
+def test_a_line_takes_a_whole_number_of_steps_and_at_most_its_budget():
+    field = Formula(dimension=2, v=vec(1 + 0 * X, 0 * Y))
+    (found,) = _lines(field, [(0.0, 0.0, 0.0)], length=1.0, step=0.3)
+    # 0.3, 0.3, 0.3 and 0.1 each way.
+    assert len(found) == 9
+    assert found[-1] == pytest.approx((1.0, 0.0, 0.0), abs=1e-12)
+    assert steps_of(1.0, 0.3) == 4
+    assert steps_of(8.0, 0.02) == 400
+    assert steps_of(MAX_STEPS * 0.5, 0.5) == MAX_STEPS
+    with pytest.raises(ValueError, match="at most 10000 steps") as raised:
+        FieldLines(field, "v", [(0, 0)], length=100, step=0.001)
+    assert "a step of 0.01 or more" in str(raised.value)
+    with pytest.raises(ValueError, match="at most 10000 steps"):
+        _lines(field, [(0.0, 0.0, 0.0)], length=100, step=0.001)
+
+
 def test_lines_are_traced_again_when_the_shown_time_changes():
     # A uniform field that turns with its source time: its lines turn with it.
     field = Formula(dimension=2, v=vec(cos(T + 0 * X), sin(T + 0 * Y)))
@@ -411,6 +488,45 @@ def test_no_bound_is_claimed_for_a_packet_whose_peak_falls_between_samples():
     assert error > 1.5 * plain
 
 
+def _segment(at: float, handles: float) -> VMobject:
+    """One straight curve one unit long from ``(at, 0)``, its handles moved
+    ``handles`` along it from its thirds.
+    """
+    start = np.array([at, 0.0, 0.0])
+    shares = np.array([0.0, 1 / 3 + handles, 2 / 3 + handles, 1.0])
+    segment = VMobject()
+    segment.set_points(start + np.outer(shares, RIGHT))
+    return segment
+
+
+def _middle_error(drawn: Displaced, source: Formula) -> float:
+    (curve,) = _curves(drawn.points)
+    middle = (curve[0] + 3 * curve[1] + 3 * curve[2] + curve[3]) / 8
+    truth = source.read("h", middle[np.newaxis] * [1, 0, 0], F(0)).values[0]
+    return abs(float(middle[1]) - float(truth))
+
+
+def test_handles_off_their_thirds_far_from_the_origin_state_no_bound():
+    long = Formula(dimension=2, h=PlaneWave(wavelength=1000, speed=1))
+    even = 1 - math.cos(math.pi / 1000)
+    # A quarter wavelength past 10 million, where the wave is steepest.
+    at = 1e7 + 250
+    # Moved 0.005 of the curve's length: the bound of an even curve is false.
+    off = Displaced(_segment(at, 0.005), long, "h")
+    assert off.bound is None
+    assert _middle_error(off, long) > 4 * even
+    # Moved within a millionth of it: stated, with what the handles add.
+    near = Displaced(_segment(at, 5e-7), long, "h")
+    # (to within what 10 million's rounding moves the handles by).
+    added = 0.75 * 5e-7 * 2 * math.pi / 1000
+    assert near.bound - even == pytest.approx(added, rel=0.01)
+    assert _middle_error(near, long) <= near.bound
+
+
+def test_a_constant_states_no_bound():
+    assert Displaced(line(), Formula(dimension=2, h=0.5), "h").bound is None
+
+
 @pytest.mark.parametrize(
     "case",
     ["radial", "product", "no wave", "curved", "marks"],
@@ -502,6 +618,31 @@ def test_a_displaced_object_refuses_what_it_cannot_move():
         )
     with pytest.raises(RaisedFinding, match="field.undersampled"):
         Displaced(Line(LEFT * 3, RIGHT * 3), WAVE, "h")
+
+
+def test_a_mark_with_points_and_members_or_an_empty_group_is_refused_by_name():
+    both = Square(0.2)
+    both.add(Dot())
+    with pytest.raises(ValueError, match="points and submobjects both"):
+        Displaced(VGroup(Dot(), both), WAVE, "h")
+    with pytest.raises(ValueError, match="an empty group"):
+        Displaced(VGroup(Dot(), VGroup(Dot(), VGroup())), WAVE, "h")
+
+
+def test_a_value_that_is_not_finite_is_refused_before_it_is_drawn():
+    root = Formula(dimension=2, h=sqrt(X))
+    with pytest.raises(ValueError, match="no finite number") as raised:
+        _ = Displaced(line(), root, "h").points
+    assert "outside" not in str(raised.value)
+    assert "(-3, 0)" in str(raised.value)
+    with pytest.raises(ValueError, match="no finite number") as raised:
+        _ = Displaced(row(), root, "h").submobjects[0].points
+    contours = FieldContours(
+        root, "h", (-1, 1), (-1, 1), levels=[0.5], resolution=(5, 5)
+    )
+    with pytest.raises(ValueError, match="no finite number") as raised:
+        _ = contours.submobjects[0].points
+    assert "outside" not in str(raised.value)
 
 
 def test_a_wave_on_a_row_of_marks_reports_its_speeds_and_its_crest_moves_at_them(rows):

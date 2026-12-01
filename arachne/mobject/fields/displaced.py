@@ -20,11 +20,23 @@ base object itself is left as it is.
 At a sample the displacement is the source's value there exactly. Between
 the samples of a line, the value shown departs from the source's by at most
 :attr:`Displaced.bound`, which is stated only where it is true: for a line
-whose curves are straight and evenly parametrised, showing a sum of plain
-travelling or standing waves (amplitudes ``A_i``, wavelengths ``L_i``),
-``sum(A_i * (1 - cos(pi * h / L_i)))`` for samples at most ``h`` apart. For
-anything else (a packet, a wave from a point, a product, a formula with no
-wave, a curved base, a row of marks) it is ``None``.
+whose curves are straight, each handle within a millionth of its curve's
+length of its third, showing a sum of one or more plain travelling or
+standing waves (amplitudes ``A_i``, wavelengths ``L_i``),
+``sum(A_i * (1 - cos(pi * h / L_i))) + 3/4 * e * sum(2 * pi * A_i / L_i)``
+for samples at most ``h`` apart and handles at most ``e`` from their
+thirds: the first term the error of a mix of the two anchors' values along
+the straight curve, the second what a point's distance from its even place
+adds, at the waves' steepest. For anything else (a packet, a wave from a
+point, a product, a formula with no wave, a constant, a curved base, a row
+of marks) it is ``None``.
+
+**Its base**: a line is a vectorized object with points and no
+submobjects; a row is a group whose every mark is a leaf with points or a
+group of such marks. A member with both points and submobjects, or a group
+with neither, is refused by name: what moving it whole would mean is not
+settled. A value that is not finite where a sample is read is refused
+before it moves anything.
 
 A displaced line is one derived path, the drawing itself; a row's members
 mirror the base's family, each member with points a derived path, fixed
@@ -40,7 +52,7 @@ import functools
 import hashlib
 import math
 from fractions import Fraction
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -48,7 +60,7 @@ from ...constants import UP
 from ...fields.source import Source
 from ..mobject import Mobject
 from ..types.vectorized_mobject import VGroup, VMobject
-from .drawing import FieldDrawing, PlacedPoints
+from .drawing import FieldDrawing, PlacedPoints, finite_values
 
 #: Where a curve's four points sit along it: each the share of the curve's
 #: end anchor's displacement it takes.
@@ -73,7 +85,14 @@ def _displacements(
     ``positions`` at ``time``: its value times ``scale``, along ``along`` for
     a scalar, ``(n, 3)``, read-only.
     """
-    values = np.asarray(source.read(channel, _rows(positions), time).values)
+    rows = _rows(positions)
+    values = finite_values(
+        source.read(channel, rows, time).values,
+        rows,
+        drawing="A Displaced",
+        channel=channel,
+        time=time,
+    )
     if along is None:
         found = scale * values
     else:
@@ -88,10 +107,17 @@ def _anchors(points: np.ndarray) -> np.ndarray:
     return points.reshape(-1, 4, 3)[:, [0, 3]].reshape(-1, 3)
 
 
-def _straight(points: np.ndarray) -> bool:
-    """Whether every cubic curve of ``points`` is a straight segment with its
-    handles at its thirds, so a mix of its anchors' displacements by place
-    is one in arc length too.
+#: How far, as a share of its curve's length, a handle may be from its
+#: third for the curve to count as evenly parametrised.
+_EVEN = 1e-6
+
+
+def _uneven(points: np.ndarray) -> float | None:
+    """The most a handle of ``points``' cubic curves is from its curve's
+    third, where every handle is within :data:`_EVEN` of its curve's length
+    of it (so the curves are straight and evenly parametrised, up to that);
+    else ``None``. Measured on each curve against its own length, so a
+    curve far from the origin is held to what it is, not to its distance.
     """
     curves = points.reshape(-1, 4, 3)
     start, end = curves[:, 0], curves[:, 3]
@@ -99,8 +125,11 @@ def _straight(points: np.ndarray) -> bool:
         start[:, np.newaxis]
         + _SHARES[np.newaxis, :, np.newaxis] * (end - start)[:, np.newaxis]
     )
-    size = max(float(np.abs(points).max()), 1.0)
-    return bool(np.abs(curves - thirds).max() <= 1e-9 * size)
+    off = np.linalg.norm(curves - thirds, axis=2).max(axis=1)
+    lengths = np.linalg.norm(end - start, axis=1)
+    if not (off <= _EVEN * lengths).all():
+        return None
+    return float(off.max())
 
 
 def _gap(positions: np.ndarray) -> float:
@@ -184,6 +213,8 @@ class Displaced(PlacedPoints, FieldDrawing, VGroup):
             positions = _anchors(line)
         elif not own_points and base.submobjects:
             kind = "marks"
+            for mark in base.submobjects:
+                _check_mark(mark)
             positions = np.array(
                 [mark.get_center() for mark in base.submobjects], dtype=np.float64
             )
@@ -191,7 +222,8 @@ class Displaced(PlacedPoints, FieldDrawing, VGroup):
             raise ValueError(
                 "A Displaced moves a line (an object with points and no"
                 " submobjects) or a row of marks (a group of them, each moved"
-                f" whole); this {type(base).__name__} is neither."
+                f" whole); this {type(base).__name__} is neither: it has"
+                f" {'points and submobjects' if own_points else 'neither'}."
             )
         positions = np.array(positions)
         positions[:, 2] = 0.0
@@ -220,10 +252,12 @@ class Displaced(PlacedPoints, FieldDrawing, VGroup):
             own["_field_moved_by"] = (data, along, scale, None)
             bound = None
             waves = self._field_source.plain_waves(channel)
-            if waves is not None and _straight(line):
+            off = _uneven(line)
+            if waves and off is not None:
                 h = _gap(positions)
                 bound = float(
                     sum(a * (1 - math.cos(math.pi * h / lam)) for a, lam in waves)
+                    + 0.75 * off * sum(2 * math.pi * a / lam for a, lam in waves)
                 )
         else:
             self.add(
@@ -262,6 +296,29 @@ class Displaced(PlacedPoints, FieldDrawing, VGroup):
                 return
 
 
+def _check_mark(mobject: Mobject) -> None:
+    """Refuse, by name, a mark of a row that is not a vectorized leaf with
+    points or a group of such marks.
+    """
+    name = type(mobject).__name__
+    if not isinstance(mobject, VMobject):
+        raise TypeError(f"A Displaced row is of vectorized marks; a {name} is not one.")
+    has_points = len(mobject.points) > 0
+    if has_points and mobject.submobjects:
+        raise ValueError(
+            f"A Displaced row's mark is a leaf with points or a group of marks;"
+            f" this {name} has points and submobjects both. Put its points and"
+            " its submobjects side by side in a VGroup."
+        )
+    if not has_points and not mobject.submobjects:
+        raise ValueError(
+            f"A Displaced row's mark is a leaf with points or a group of marks;"
+            f" this {name} is an empty group, with neither. Leave it out of the row."
+        )
+    for child in mobject.submobjects:
+        _check_mark(child)
+
+
 def _mirror(
     of: Displaced,
     mobject: Mobject,
@@ -270,37 +327,27 @@ def _mirror(
     scale: float,
     index: int,
 ) -> VMobject:
-    """``mobject``, a mark of the row or a member of one, as the drawing's
-    members: its points moved whole by the mark ``index``'s displacement,
-    its submobjects likewise, in a group where it has any.
+    """``mobject``, a mark of the row or a member of one (checked by
+    :func:`_check_mark`), as the drawing's members: a leaf's points moved
+    whole by the mark ``index``'s displacement, a group's members likewise,
+    in a group.
     """
-    if not isinstance(mobject, VMobject):
-        raise TypeError(
-            f"A Displaced row is of vectorized marks; a {type(mobject).__name__}"
-            " is not one."
-        )
-    moved = (
-        _Moved(
+    if not mobject.submobjects:
+        return _Moved(
             of,
-            mobject,
+            cast(VMobject, mobject),
             np.array(mobject.points).tobytes(),
             positions,
             along,
             scale,
             index,
         )
-        if len(mobject.points)
-        else None
+    return VGroup(
+        *(
+            _mirror(of, child, positions, along, scale, index)
+            for child in mobject.submobjects
+        )
     )
-    if not mobject.submobjects:
-        assert moved is not None
-        return moved
-    children = [
-        _mirror(of, child, positions, along, scale, index)
-        for child in mobject.submobjects
-    ]
-    group = VGroup(*([moved] if moved is not None else []), *children)
-    return group
 
 
 class _Moved(PlacedPoints, FieldDrawing, VMobject):

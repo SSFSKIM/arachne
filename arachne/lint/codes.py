@@ -625,8 +625,10 @@ _TABLE = (
         "FieldOutside",
         "a field drawing asks its source for a value where it has none: at a"
         " position outside the source's domain, or at a source time outside its"
-        " range; raised where the drawing is made, or at the instant it would show"
-        " the source there, so nothing is drawn with a hole in it",
+        " range; raised where the drawing is made; for a drawing shown in a"
+        " scene, recorded at the instant it would show the source there, the"
+        " drawing holding the nearest end of the source's time, and every frame"
+        " of the scene refused, so nothing is drawn with a hole in it",
         "Keep the drawing's region inside the source's domain, and its clock"
         " inside the source's time: start the drawing where the source begins"
         " (start=), slow it (rate=), end its stay before the source ends, or stop"
@@ -653,7 +655,9 @@ _TABLE = (
         "a field drawing shows a wave that repeats in under two frames of the"
         " render's frame rate: its frames sample the wave too coarsely in time, so"
         " the wave seen moves at another speed than it has, and a draft at a lower"
-        " frame rate shows another motion than the final render",
+        " frame rate shows another motion than the final render; found where the"
+        " drawing first becomes a shown member of the scene, and where its clock,"
+        " shown, starts running or changes rate",
         "Slow the drawing's clock (rate=), show a slower wave, or render at a"
         " frame rate of more than two frames a period.",
         ("subject", "period", "frame_rate"),
@@ -663,8 +667,12 @@ _TABLE = (
         "warning",
         "FieldLateJoin",
         "a field drawing entered the scene inside a running play, put into a"
-        " group the scene holds: the scene tells it only at the play's end, so"
-        " until then it shows, and is read at, the source time it was made with",
+        " group the scene holds: the scene tells it only at the play's end"
+        " (runs_from), so until then it shows, and is read at, the source time it"
+        " was made with; joined_at is the instant of the first capture the record"
+        " kept that holds it in this stay (a play's record keeps only the ticks"
+        " its frames read, so an entry between two frames reads as the next"
+        " frame's), null when the record kept none before the play's end",
         "Add the drawing with self.add(...) before the play, or put it into the"
         " group between plays, so it runs with the scene's clock from the start.",
         ("subject", "joined_at", "runs_from"),

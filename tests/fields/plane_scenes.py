@@ -20,6 +20,7 @@ from arachne import (
     FieldPicture,
     FieldVectors,
     Formula,
+    Group,
     Line,
     PlaneWave,
     Scene,
@@ -163,7 +164,8 @@ class OutsideLater(Scene):
     """A picture of an array grid whose steps cover 1 s, shown for 2 s."""
 
     def construct(self):
-        self.add(FieldPicture(array_grid(PLANE), "level", (-1, 0.5), (0.5, 1)))
+        picture = FieldPicture(array_grid(PLANE), "level", (-1, 0.5), (0.5, 1))
+        self.add(picture)
         self.wait(2)  # @outside
 
 
@@ -181,17 +183,93 @@ class TooFastLater(Scene):
         self.wait(0.5)
 
 
+#: A wave of 10 a second: a period of 1/10 s, under two frames at 15 a
+#: second and over two at 60.
+QUICK = Formula(dimension=2, h=PlaneWave(wavelength=2, frequency=10))
+#: A drawing of it made outside any scene.
+MADE_BEFORE = FieldPicture(QUICK, "h", (-1, 1), (-1, 1), resolution=(16, 16))
+
+
 class Aliased(Scene):
-    """A wave of 10 a second: a period of 1/10 s, under two frames at 15 a
-    second and over two at 60.
+    """``QUICK`` drawn where it is made, and shown."""
+
+    def construct(self):
+        box = ((-1, 1), (-1, 1))
+        picture = FieldPicture(QUICK, "h", *box, resolution=(16, 16))
+        self.add(picture)  # @aliased
+        self.wait(0.5)
+
+
+class AliasedLater(Scene):
+    """``QUICK`` drawn outside the scene, then shown in it."""
+
+    def construct(self):
+        self.wait(0.5)
+        self.add(MADE_BEFORE)  # @aliased-later
+        self.wait(0.5)
+
+
+class AliasedUnshown(Scene):
+    """``QUICK`` drawn in the scene and never shown."""
+
+    def construct(self):
+        FieldPicture(QUICK, "h", (-1, 1), (-1, 1), resolution=(16, 16))
+        self.add(Dot())
+        self.wait(0.5)
+
+
+class AliasedWhenRun(Scene):
+    """A wave of 2 a second shown, then its clock made 4 times as fast (a
+    period of 1/8 s); and ``QUICK`` shown held still, then started.
     """
 
     def construct(self):
-        quick = Formula(dimension=2, h=PlaneWave(wavelength=2, frequency=10))
-        box = ((-1, 1), (-1, 1))
-        picture = FieldPicture(quick, "h", *box, resolution=(16, 16))  # @aliased
-        self.add(picture)
+        slow = Formula(dimension=2, h=PlaneWave(wavelength=2, frequency=2))
+        sped = FieldPicture(slow, "h", (-1, 1), (-1, 1), resolution=(16, 16))
+        held = FieldPicture(QUICK, "h", (-1, 1), (-1, 1), resolution=(16, 16))
+        held.running = False
+        self.add(sped, held)
         self.wait(0.5)
+        sped.rate = 4  # @by-rate
+        self.wait(0.5)
+        held.running = True  # @by-start
+        self.wait(0.5)
+
+
+def _late_join(scene: Scene, at: float) -> None:
+    """Put a picture into a group the scene holds, inside a play from 1 to
+    2, at the first tick at or after ``at``.
+    """
+    group = Group(Dot(DOWN * 2))
+    late = FieldPicture(Formula(dimension=2, h=X), "h", (-1, 1), (-1, 1))
+    dot = Dot(UP * 3)
+    scene.add(group, dot)
+    scene.wait(1)
+
+    def join(mob):
+        if scene.time >= at and late not in group.submobjects:
+            group.add(late)
+
+    dot.add_updater(join)
+    scene.play(dot.animate.shift(RIGHT), run_time=1)  # @join
+    dot.remove_updater(join)
+    scene.wait(0.5)
+
+
+class JoinOffGrid(Scene):
+    """A picture put into a group a tick after 1, between two frames of a
+    render at 15 frames a second.
+    """
+
+    def construct(self):
+        _late_join(self, 61 / 60)
+
+
+class JoinAtEnd(Scene):
+    """A picture put into a group at the play's last tick."""
+
+    def construct(self):
+        _late_join(self, 2)
 
 
 class TimedField(Scene):

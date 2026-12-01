@@ -11,7 +11,7 @@ way stops
 - where the vector's length falls under ``smallest``, or is not finite;
 - where the direction turns back on itself within a step, as it does on
   reaching a point source or sink, which the line ends within a step of;
-- after ``length`` of arc;
+- after ``length`` of arc, in at most :data:`MAX_STEPS` steps;
 
 and a line that returns to within a step of its seed is closed there, and
 not traced the other way. The lines are integrated again whenever the shown
@@ -38,7 +38,34 @@ import numpy as np
 from ...fields.source import Source
 from ..types.vectorized_mobject import VMobject
 from ..values import FrozenPoints, adopt
-from .drawing import FieldDrawing, PlacedPoints, axes_place, positive_number
+from .drawing import (
+    FieldDrawing,
+    PlacedPoints,
+    axes_place,
+    positive_number,
+    straight_curves,
+)
+
+#: The most steps a line is traced each way: ``length / step`` is refused
+#: above it, so a line's work, done again whenever its shown time changes,
+#: stays bounded.
+MAX_STEPS = 10_000
+
+
+def steps_of(length: float, step: float) -> int:
+    """How many steps trace ``length`` of arc in steps of ``step``, the
+    last one shorter where it does not divide; a ``ValueError`` above
+    :data:`MAX_STEPS`.
+    """
+    count = math.ceil(length / step * (1 - 1e-12))
+    if count > MAX_STEPS:
+        raise ValueError(
+            f"A field line is traced in at most {MAX_STEPS} steps each way: a"
+            f" length of {length:g} in steps of {step:g} takes {count}. Take a"
+            f" step of {length / MAX_STEPS:g} or more, or a length of"
+            f" {step * MAX_STEPS:g} or less."
+        )
+    return max(count, 1)
 
 
 def _seeds(sampling: tuple[Any, ...]) -> np.ndarray:
@@ -68,7 +95,7 @@ def trace(
     alive = np.ones(2 * count, dtype=bool)
     closed = np.zeros(count, dtype=bool)
     traced: list[list[np.ndarray]] = [[np.array(point)] for point in positions]
-    travelled = 0.0
+    budget = steps_of(length, step)
 
     def direction(
         points: np.ndarray, sign: np.ndarray
@@ -76,12 +103,21 @@ def trace(
         reading = source.read(channel, points, time)
         values = np.asarray(reading.values, dtype=np.float64)
         lengths = np.linalg.norm(values, axis=1)
-        good = reading.inside & np.isfinite(lengths) & (lengths >= smallest)
+        # A vector of no length has no direction, whatever ``smallest``.
+        good = (
+            reading.inside
+            & np.isfinite(lengths)
+            & (lengths >= smallest)
+            & (lengths > 0)
+        )
         safe = np.where(good, lengths, 1.0)[:, np.newaxis]
         return np.where(good[:, np.newaxis], values / safe * sign, 0.0), good
 
-    while travelled < length and alive.any():
-        h = min(step, length - travelled)
+    for taken in range(1, budget + 1):
+        if not alive.any():
+            break
+        h = step if taken < budget else length - (budget - 1) * step
+        travelled = (taken - 1) * step + h
         which = np.flatnonzero(alive)
         p, sign = positions[which], signs[which]
         k1, g1 = direction(p, sign)
@@ -93,7 +129,6 @@ def trace(
         onward = np.einsum("ij,ij->i", k1, k4) > 0
         going = g1 & g2 & g3 & g4 & onward
         going &= source.contains(moved)
-        travelled += h
         for index, line, point in zip(which, going, moved, strict=True):
             if not line:
                 alive[index] = False
@@ -147,17 +182,7 @@ def _field_lines(
         if len(line) < 2:
             pieces.append(np.repeat(line[:1], 4, axis=0))
             continue
-        starts, ends = line[:-1], line[1:]
-        thirds = np.stack(
-            [
-                starts,
-                starts + (ends - starts) / 3,
-                starts + 2 * (ends - starts) / 3,
-                ends,
-            ],
-            axis=1,
-        )
-        pieces.append(thirds.reshape(-1, 3))
+        pieces.append(straight_curves(line))
     return adopt(np.concatenate(pieces), FrozenPoints)
 
 
@@ -204,6 +229,7 @@ class FieldLines(PlacedPoints, FieldDrawing, VMobject):
             held.append((seed[0], seed[1], 0.0))
         length = positive_number(length, "A length")
         step = positive_number(step, "A step")
+        steps_of(length, step)
         smallest = float(smallest)
         if not (math.isfinite(smallest) and smallest >= 0):
             raise ValueError(

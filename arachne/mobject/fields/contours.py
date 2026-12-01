@@ -44,7 +44,9 @@ from .drawing import (
     axes_place,
     coloring_span,
     field_range,
+    finite_values,
     fixed_coloring,
+    straight_curves,
 )
 
 #: The most levels one drawing shows: ``field.level`` reads them all.
@@ -69,35 +71,46 @@ def level_lines(
     columns)``, on the grid of ``sampling``) linearly along each grid line
     takes ``level``, each an ``(n, 2)`` polyline through the points where it
     crosses the grid's lines, straight across each cell: a closed one ends
-    on its first point, an open one ends on the box at both ends. A cell
-    whose corners alternate is split as the mean of its corners says, as the
-    function that reads it bilinearly splits it.
+    on its first point, an open one ends on the box at both ends.
+
+    A sample at the level counts with those above it, and is a point of a
+    curve where one passes through it; a grid line whose two samples are both
+    at the level is a piece of a curve, drawn once, unless the cells on both
+    of its sides are wholly at the level (a curve does not draw the inside of
+    a region where the function is the level). A cell whose corners
+    alternate is split as the function that reads it bilinearly splits it:
+    by its value at its saddle point (the asymptotic decider).
     """
     _, x0, x1, y0, y1, columns, rows = sampling
+    columns, rows = int(columns), int(rows)
     xs = np.linspace(x0, x1, columns)
     ys = np.linspace(y0, y1, rows)
     shifted = np.asarray(values, dtype=np.float64) - level
     above = shifted >= 0
-    # The crossing on each grid line between two samples, where there is one:
-    # along x, edge (j, i) runs from sample (j, i) to (j, i + 1); along y,
-    # from (j, i) to (j + 1, i).
-    crossings: dict[int, tuple[float, float]] = {}
+    on = shifted == 0
+    nodes = rows * columns
+    # A point of a curve is a sample (its key its index) or a crossing inside
+    # a grid line: along x, line (j, i) runs from sample (j, i) to (j, i + 1)
+    # (key nodes + its index); along y, from (j, i) to (j + 1, i) (key
+    # 2 * nodes + its index). A crossing at a sample is that sample.
+    points: dict[int, tuple[float, float]] = {}
 
-    def crossing(key: int) -> tuple[float, float]:
-        found = crossings.get(key)
-        if found is None:
-            if key < rows * columns:
-                j, i = divmod(key, columns)
-                a, b = shifted[j, i], shifted[j, i + 1]
-                share = a / (a - b)
-                found = (xs[i] + share * (xs[i + 1] - xs[i]), ys[j])
-            else:
-                j, i = divmod(key - rows * columns, columns)
-                a, b = shifted[j, i], shifted[j + 1, i]
-                share = a / (a - b)
-                found = (xs[i], ys[j] + share * (ys[j + 1] - ys[j]))
-            crossings[key] = found
-        return found
+    def crossing(j: int, i: int, along_x: bool) -> int:
+        a = shifted[j, i]
+        b = shifted[j, i + 1] if along_x else shifted[j + 1, i]
+        if a == 0:
+            return j * columns + i
+        if b == 0:
+            return (j * columns + i + 1) if along_x else ((j + 1) * columns + i)
+        key = (nodes if along_x else 2 * nodes) + j * columns + i
+        if key not in points:
+            share = a / (a - b)
+            points[key] = (
+                (xs[i] + share * (xs[i + 1] - xs[i]), ys[j])
+                if along_x
+                else (xs[i], ys[j] + share * (ys[j + 1] - ys[j]))
+            )
+        return key
 
     corners = (
         above[:-1, :-1].astype(np.int8)
@@ -105,36 +118,49 @@ def level_lines(
         | above[1:, 1:].astype(np.int8) << 2
         | above[1:, :-1].astype(np.int8) << 3
     )
-    segments: list[tuple[int, int]] = []
-    offset = rows * columns
+    segments: set[tuple[int, int]] = set()
+
+    def join(a: int, b: int) -> None:
+        if a != b:
+            segments.add((min(a, b), max(a, b)))
+
     for j, i in zip(*np.nonzero((corners != 0) & (corners != 15)), strict=True):
-        bottom = j * columns + i
-        top = (j + 1) * columns + i
-        left = offset + j * columns + i
-        right = offset + j * columns + i + 1
         case = int(corners[j, i])
         if case in _SADDLES:
-            mean = (
-                shifted[j, i]
-                + shifted[j, i + 1]
-                + shifted[j + 1, i]
-                + shifted[j + 1, i + 1]
-            )
-            pieces = _SADDLES[case][0 if mean >= 0 else 1]
+            a, b = shifted[j, i], shifted[j, i + 1]
+            c, d = shifted[j + 1, i + 1], shifted[j + 1, i]
+            saddle = (a * c - b * d) / (a + c - b - d)
+            pieces = _SADDLES[case][0 if saddle >= 0 else 1]
         else:
             pieces = _PIECES[case]
-        sides = {"b": bottom, "r": right, "t": top, "l": left}
-        segments += [(sides[piece[0]], sides[piece[1]]) for piece in pieces]
+        for piece in pieces:
+            join(*(crossing(j + up, i + right, x) for up, right, x in _SIDES[piece]))
+    # Grid lines wholly at the level, but for those inside a region at it.
+    flat = on[:-1, :-1] & on[:-1, 1:] & on[1:, :-1] & on[1:, 1:]
+    for j, i in zip(*np.nonzero(on[:, :-1] & on[:, 1:]), strict=True):
+        if not (0 < j < rows - 1 and flat[j - 1, i] and flat[j, i]):
+            join(j * columns + i, j * columns + i + 1)
+    for j, i in zip(*np.nonzero(on[:-1, :] & on[1:, :]), strict=True):
+        if not (0 < i < columns - 1 and flat[j, i - 1] and flat[j, i]):
+            join(j * columns + i, (j + 1) * columns + i)
+
+    def place(key: int) -> tuple[float, float]:
+        if key < nodes:
+            j, i = divmod(key, columns)
+            return (xs[i], ys[j])
+        return points[key]
+
     return [
-        np.array([crossing(key) for key in chain], dtype=np.float64)
-        for chain in _chains(segments)
+        np.array([place(key) for key in chain], dtype=np.float64)
+        for chain in _chains(sorted(segments))
     ]
 
 
 #: The sides of a cell (bottom, right, top, left) each piece of it joins, by
 #: which of its corners are at or above the level (bit 0 its lower left, 1
 #: its lower right, 2 its upper right, 3 its upper left); a saddle (5, 10)
-#: is split by its mean, at or above the level (first) or below (second).
+#: is split by the bilinear value at its saddle point, at or above the
+#: level (first) or below (second).
 _PIECES: dict[int, tuple[str, ...]] = {
     1: ("lb",),
     14: ("lb",),
@@ -148,6 +174,17 @@ _PIECES: dict[int, tuple[str, ...]] = {
     9: ("bt",),
     7: ("lt",),
     8: ("lt",),
+}
+#: Each piece's two sides, as the grid line each lies on: its offset from
+#: the cell's lower left sample (up, right) and whether it runs along x.
+_SIDES: dict[str, tuple[tuple[int, int, bool], ...]] = {
+    "".join(pair): tuple(
+        {"b": (0, 0, True), "t": (1, 0, True), "l": (0, 0, False), "r": (0, 1, False)}[
+            side
+        ]
+        for side in pair
+    )
+    for pair in ("lb", "br", "lr", "rt", "bt", "lt")
 }
 _SADDLES: dict[int, tuple[tuple[str, ...], tuple[str, ...]]] = {
     5: (("lt", "br"), ("lb", "rt")),
@@ -182,23 +219,10 @@ def _chains(segments: list[tuple[int, int]]) -> list[list[int]]:
 
 
 def _pieces(curves: list[np.ndarray]) -> np.ndarray | None:
-    """Polylines as cubic curves of straight lines, ``(4 * segments, 3)``;
-    ``None`` for none.
+    """A level's polylines as one path of straight cubic curves; ``None``
+    for none.
     """
-    found = []
-    for curve in curves:
-        points = np.column_stack([curve, np.zeros(len(curve))])
-        starts, ends = points[:-1], points[1:]
-        thirds = np.stack(
-            [
-                starts,
-                starts + (ends - starts) / 3,
-                starts + 2 * (ends - starts) / 3,
-                ends,
-            ],
-            axis=1,
-        )
-        found.append(thirds.reshape(-1, 3))
+    found = [straight_curves(curve) for curve in curves]
     return np.concatenate(found) if found else None
 
 
@@ -216,7 +240,14 @@ def _contour_levels(
     curve (else the box's centre).
     """
     _, x0, x1, y0, y1, columns, rows = sampling
-    values = np.asarray(source.read(channel, _nodes(sampling), time).values)
+    nodes = _nodes(sampling)
+    values = finite_values(
+        source.read(channel, nodes, time).values,
+        nodes,
+        drawing="Level curves",
+        channel=channel,
+        time=time,
+    )
     grid = values.reshape(rows, columns)
     pieces = [_pieces(level_lines(grid, sampling, level)) for level in levels]
     drawn = next((p for p in pieces if p is not None), None)
