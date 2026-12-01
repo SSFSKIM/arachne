@@ -545,6 +545,8 @@ class Inexact(Scene):
         self.wait(0.25)
 
 
+#: What :func:`traced`'s displaced line is moved by, of its fluid's velocity.
+DISPLACED_SCALE = 0.25
 #: The colour each of :func:`traced`'s drawings is stroked in.
 TRACED_COLOURS = {"lines": "#FF0000", "contours": "#00FF00", "displaced": "#0000FF"}
 
@@ -559,7 +561,7 @@ def traced(flow: Fluid, name: str, *, edges: bool = False):
     - ``"contours"``: level curves of its dye at 0.25 and 0.75, one grid
       point a fluid cell;
     - ``"displaced"``: a line across it at mid-height, of a curve every two
-      cells, displaced by a quarter of its velocity.
+      cells, displaced by :data:`DISPLACED_SCALE` of its velocity.
 
     Each is stroked in its colour of :data:`TRACED_COLOURS`.
     """
@@ -587,14 +589,15 @@ def traced(flow: Fluid, name: str, *, edges: bool = False):
     middle = (ys[0] + ys[1]) / 2
     base = Line((xs[0], middle, 0), (xs[1], middle, 0))
     base.insert_n_curves(flow.cells[0] // 2 - 1).set_stroke(colour)
-    return Displaced(base, flow.source, "velocity", scale=0.25)
+    return Displaced(base, flow.source, "velocity", scale=DISPLACED_SCALE)
 
 
 class Traced(Scene):
     """The stream shown as field lines of its velocity, as level curves of
     its dye and as a line displaced by its velocity (:func:`traced`), each
     over the span between its outermost cells' centres, for its duration;
-    each first made over the region's edges, and refused there.
+    each first made over the region's edges, and refused there. Its
+    displaced line's points are read at 2 s.
     """
 
     def construct(self):
@@ -607,7 +610,10 @@ class Traced(Scene):
                 REFUSED[name] = refused
             SHOWN[name] = traced(flow, name)
         self.add(*(SHOWN[name] for name in TRACED_COLOURS))
-        self.wait(4)
+        self.wait(2)
+        displaced = SHOWN["displaced"]
+        READ["displaced"] = (displaced.time, displaced.points.copy())
+        self.wait(2)
 
 
 class Outlasting(Scene):

@@ -80,6 +80,44 @@ def _pixel(pixels: np.ndarray, x: float, y: float) -> np.ndarray:
     return pixels[row, column].astype(int)
 
 
+def _bilinear(row, channel: str, cells) -> tuple[tuple, np.ndarray]:
+    """The four cells around the grid position ``cells`` and the bake row's
+    ``channel`` read bilinearly there, weighted by hand.
+    """
+    (x, y), (i, j) = cells, (int(np.floor(c)) for c in cells)
+    fx, fy = x - i, y - j
+    weights = {
+        (i, j): (1 - fx) * (1 - fy),
+        (i, j + 1): (1 - fx) * fy,
+        (i + 1, j): fx * (1 - fy),
+        (i + 1, j + 1): fx * fy,
+    }
+    value = sum(w * row[channel][c].astype(float) for c, w in weights.items())
+    return tuple(weights), np.asarray(value, dtype=float)
+
+
+#: A probe between four centres, at unequal fractions of a cell: a plain
+#: mean of the four would read otherwise wherever they differ.
+OFF = (0.3, 0.7)
+
+
+def _discerning(row, channel: str) -> tuple[int, int]:
+    """The lower corner of the 2x2 patch of the row's ``channel`` where the
+    bilinear read at :data:`OFF` departs most from the plain mean.
+    """
+    values = row[channel].astype(float)
+    if values.ndim == 2:
+        values = values[..., np.newaxis]
+    a, b = values[:-1, :-1], values[:-1, 1:]
+    c, d = values[1:, :-1], values[1:, 1:]
+    fx, fy = OFF
+    weighted = (1 - fx) * (1 - fy) * a + (1 - fx) * fy * b + fx * (1 - fy) * c
+    weighted += fx * fy * d
+    gap = np.abs(weighted - (a + b + c + d) / 4).max(axis=-1)
+    i, j = np.unravel_index(int(np.argmax(gap)), gap.shape)
+    return int(i), int(j)
+
+
 # The source and the ranges
 
 
@@ -169,16 +207,23 @@ def test_a_query_reads_the_bake_at_a_centre_and_between_four(opened, scene):
         u, v = (float(c) for c in row["velocity"][40, 20])
         assert velocity.value == (u, v, 0.0)
         assert velocity.unit == "u/s"
-        between = grid.from_grid((40.5, 20.5))[:2]
-        four = ((40, 20), (40, 21), (41, 20), (41, 21))
-        dye = _query(session, 2, drawing, "dye", between)
-        assert dye.cells == four
-        expected = np.mean([float(row["dye"][i, j]) for i, j in four])
-        assert dye.value == pytest.approx(expected, abs=1e-12)
-        velocity = _query(session, 2, drawing, "velocity", between)
-        assert velocity.cells == four
-        mean = np.mean([row["velocity"][i, j].astype(float) for i, j in four], axis=0)
-        assert velocity.value == pytest.approx((*mean, 0.0), abs=1e-12)
+        # Between four centres, on the patch of each channel where the
+        # weighting tells most, the four cells' values weighted bilinearly.
+        for channel in ("dye", "velocity"):
+            i, j = _discerning(row, channel)
+            cells = (i + OFF[0], j + OFF[1])
+            four, expected = _bilinear(row, channel, cells)
+            mean = np.mean([row[channel][c].astype(float) for c in four], axis=0)
+            # The patch is not uniform: a plain mean reads otherwise.
+            assert np.abs(expected - mean).max() > 1e-3, (channel, four)
+            found = _query(session, 2, drawing, channel, grid.from_grid(cells)[:2])
+            assert found.cells == four, channel
+            assert found.interpolation == "linear"
+            shown = np.atleast_1d(found.value)[: expected.size]
+            assert shown == pytest.approx(np.atleast_1d(expected), abs=1e-9), (
+                channel,
+                four,
+            )
 
 
 def test_upstream_of_the_box_the_stream_runs_at_its_inflow_s_speed(opened):
@@ -344,6 +389,27 @@ def test_lines_level_curves_and_a_displaced_line_of_a_fluid_draw(opened):
         others = np.delete(region, channel, axis=1)
         own = (region[:, channel] > 200) & (others < 80).all(axis=1)
         assert int(own.sum()) > 100, (name, int(own.sum()))
+    # The displaced line is moved, not drawn at rest: its anchor where the
+    # flow is fastest lies at its rest position plus the scale times the
+    # bake's velocity there, read bilinearly by hand.
+    flow = session.module.MADE["stream"]
+    grid = flow.source.grid
+    time, points = session.module.READ["displaced"]
+    row = _row(session, flow, time)
+    (x0, x1), (y0, y1) = flow.inner_x_range, flow.inner_y_range
+    curves = points.reshape(-1, 4, 3)
+    rest = np.linspace(x0, x1, len(curves) + 1)[:-1]
+    middle = (y0 + y1) / 2
+    moved = []
+    for x in rest:
+        cells = (np.array([x, middle]) - np.array(grid.origin)) / np.array(grid.spacing)
+        moved.append(_bilinear(row, "velocity", cells)[1])
+    k = int(np.argmax(np.linalg.norm(moved, axis=1)))
+    shift = fluid_scenes.DISPLACED_SCALE * moved[k]
+    # A shift of over a tenth of a unit: about seven pixels at 960 by 540.
+    assert np.linalg.norm(shift) > 0.1, shift
+    expected = (rest[k] + shift[0], middle + shift[1], 0.0)
+    assert curves[k, 0] == pytest.approx(expected, abs=1e-6), (k, curves[k, 0])
 
 
 def test_an_instant_two_frame_rates_share_draws_the_same_bytes(opened):
