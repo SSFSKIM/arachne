@@ -6,10 +6,12 @@
 //!         [--official <name>=<file.xf>]... [--frames 0,50,100] [--sizes 854x480,1920x1080]
 //!         [--control <frame>:<width>x<height>] [--kit] [--kit-sizes own,480x270] [--stress]
 //!         [--arms exact,approximate] [--threads 2] [--reps 3] [--only <prefix>]...
-//!         [--contract]
+//!         [--contract] [--sweep] [--pin-only] [--expect-revision <sha>] [--admitted <file>]
 //!
 //! It prints first the pin it observes and the revision it was built at, then the device's report
-//! (adapter, driver, features, limits, downlevel flags). Each case is one stream state at one size:
+//! (adapter, driver, features, limits, downlevel flags), and refuses (before drawing anything) a
+//! build of another revision than `--expect-revision` or a device no approved pin of `--admitted`
+//! (the admitted list) matches field for field; `--pin-only` stops there. Each case is one stream state at one size:
 //!
 //! - **core**: the prepared frame (`Stream::prepared`, its wall time and stages: the preparation),
 //!   the core's own draw of it (`Prepared::rasterize` on `--threads`), its export (what the drawer
@@ -32,7 +34,8 @@
 //! and its counts beside it (`<name>.json`); `--contract` checks each against the fixture contract
 //! of the scale scenes and writes `contract.json`. `--kit` draws every frame of every fixture of
 //! the parity kit (`arachne_core::probes::all`) at its own size and at the `--kit-sizes` given;
-//! `--stress` the stress streams.
+//! `--stress` the stress streams. `--sweep` draws each official 1080p frame again with the pool
+//! at a half and a quarter of the binding, for the cost of a batch.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -88,6 +91,10 @@ struct Options {
     reps: usize,
     only: Vec<String>,
     contract: bool,
+    sweep: bool,
+    pin_only: bool,
+    expect_revision: Option<String>,
+    admitted: Option<PathBuf>,
 }
 
 fn size(value: &str) -> Result<(u32, u32), String> {
@@ -116,6 +123,10 @@ fn options() -> Result<Options, String> {
         reps: 3,
         only: Vec::new(),
         contract: false,
+        sweep: false,
+        pin_only: false,
+        expect_revision: None,
+        admitted: None,
     };
     let mut door = None;
     let mut out = None;
@@ -182,6 +193,10 @@ fn options() -> Result<Options, String> {
             "--reps" => o.reps = value()?.parse().map_err(|e| format!("--reps: {e}"))?,
             "--only" => o.only.push(value()?),
             "--contract" => o.contract = true,
+            "--sweep" => o.sweep = true,
+            "--pin-only" => o.pin_only = true,
+            "--expect-revision" => o.expect_revision = Some(value()?),
+            "--admitted" => o.admitted = Some(PathBuf::from(value()?)),
             _ => return Err(format!("{arg}: {USAGE}")),
         }
     }
@@ -615,6 +630,30 @@ impl Run {
             );
         }
         record["arms"] = Value::Object(arms);
+
+        // The extra batches' cost: the exact arm's frame again with the pool at a half and a
+        // quarter of what the binding holds (more batches, nothing requested above the default),
+        // for a line of wall time against batches.
+        if self.o.sweep && case.group == "official" && (w, h) == (1920, 1080) {
+            let drawer = self.drawer(w, h)?;
+            drawer.set_arm(Arm::Exact);
+            let full = drawer.pool_records();
+            let mut rows = Vec::new();
+            for share in [1u64, 2, 4] {
+                drawer.tune(arachne_gpu::drawer::Tuning {
+                    pool_records: Some(full / share),
+                    ..Default::default()
+                });
+                let t = Instant::now();
+                rows.push(match drawer.draw_data(&data) {
+                    Ok(d) => json!({"pool_records": full / share, "wall_s": secs(t.elapsed()),
+                                    "stats": stats_json(&d.stats)}),
+                    Err(e) => json!({"pool_records": full / share, "refused": e.to_string()}),
+                });
+            }
+            drawer.tune(arachne_gpu::drawer::Tuning::default());
+            record["sweep"] = json!(rows);
+        }
 
         if let Some((object, shown)) = control {
             let (data, rows) = without(&data, object);
@@ -1146,6 +1185,31 @@ fn run() -> Result<(), String> {
     println!("BUILT AT: {built_at}");
     println!("DEVICE:\n{}", first.report());
     println!("pipelines made in {:.1}s", secs(opened));
+    if let Some(want) = &run.o.expect_revision
+        && want != built_at
+    {
+        return Err(format!("built at {built_at}, the sitting asked for {want}: refusing"));
+    }
+    if let Some(path) = &run.o.admitted {
+        let doc: Value = fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .ok_or_else(|| format!("{}: not a pin list", path.display()))?;
+        let ours = [&pin.adapter, &pin.backend, &pin.driver, &pin.wgpu];
+        let matches = doc["pins"].as_array().is_some_and(|pins| {
+            pins.iter().any(|p| {
+                ["adapter", "backend", "driver", "wgpu"]
+                    .iter()
+                    .zip(ours)
+                    .all(|(k, v)| p[*k].as_str() == Some(v.as_str()))
+                    && p["approved_by"].as_str().is_some_and(|a| !a.is_empty())
+            })
+        });
+        if !matches {
+            return Err(format!("no approved pin of {} matches this device: refusing", path.display()));
+        }
+        println!("PIN ADMITTED by {}", path.display());
+    }
     let _ = std::io::stdout().flush();
     let header = json!({
         "pin": {"adapter": pin.adapter, "backend": pin.backend, "driver": pin.driver, "wgpu": pin.wgpu},
@@ -1160,6 +1224,9 @@ fn run() -> Result<(), String> {
         &run.o.out.join("device.json"),
         serde_json::to_string_pretty(&header).expect("json").as_bytes(),
     )?;
+    if run.o.pin_only {
+        return Ok(());
+    }
     let mut contracts = Vec::new();
     for (name, file) in run.o.official.clone() {
         contracts.push(official(&mut run, &name, &file)?);

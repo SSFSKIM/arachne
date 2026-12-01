@@ -41,6 +41,31 @@ def _batches_at(fragments: int, record: int, binding: int) -> int:
     return math.ceil(fragments / (binding // record))
 
 
+def _sweep(rows: list[dict], batches: int | None) -> dict:
+    """The cost of a batch: the least-squares slope of wall time against batches, the same
+    frame drawn with the pool at its full size, a half and a quarter (wall times include the
+    read-back's wait); and what the batches past 8 cost at that slope.
+    """
+    xs = [r["stats"]["batches"] for r in rows]
+    ys = [r["wall_s"] for r in rows]
+    mx, my = sum(xs) / len(xs), sum(ys) / len(ys)
+    var = sum((x - mx) ** 2 for x in xs)
+    slope = (
+        sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True)) / var
+        if var
+        else None
+    )
+    extra = None if slope is None or batches is None else slope * max(0, batches - 8)
+    return {
+        "points": [
+            {"pool_records": r["pool_records"], "batches": x, "wall_s": y}
+            for r, x, y in zip(rows, xs, ys, strict=True)
+        ],
+        "seconds_per_batch": slope,
+        "cost_of_batches_past_8_s": extra,
+    }
+
+
 def _drawer_frame_times(arm: dict) -> list[float]:
     times = [t["wall_s"] for t in arm.get("timings", []) if "wall_s" in t]
     if not times and "reported" in arm:
@@ -240,7 +265,9 @@ def main() -> int:
             }
         )
     rules["4"] = {
-        "label": "the runner's CPU (a GitHub-hosted runner), not rule 4's reading, which is the L4 host's",
+        "label": "the GPU host's CPU, the tool pinned to two CPUs: rule 4's reading"
+        if args.part == "card"
+        else "the runner's CPU (a GitHub-hosted runner), not rule 4's reading, which is the L4 host's",
         "rows": rule4,
     }
 
@@ -288,6 +315,9 @@ def main() -> int:
                     "draw_s": stats["draw_s"],
                 }
             )
+        sweep = [x for x in c.get("sweep", []) if "wall_s" in x]
+        if len(sweep) >= 2:
+            row["sweep"] = _sweep(sweep, row.get("batches_at_128_mib"))
         approx = c.get("arms", {}).get("approximate")
         if approx is not None and "refused" in approx:
             row.setdefault("refused", {})["approximate"] = approx["refused"]
@@ -302,6 +332,7 @@ def main() -> int:
             densest = max(drawn, key=lambda r: r["fragments"])
             stream["densest_1080p"] = {
                 "case": densest["case"],
+                "sweep": densest.get("sweep"),
                 "fragments": densest["fragments"],
                 "batches_at_128_mib": densest["batches_at_128_mib"],
                 "over_8_batches": densest["batches_at_128_mib"] > 8,
@@ -415,7 +446,7 @@ def _markdown(out: dict) -> str:
         )
     lines += [
         "",
-        "## Rule 4 (the runner's CPU, NOT rule 4's reading: that is the L4 host's)",
+        f"## Rule 4 ({r['4']['label']})",
         "",
         "| case | preparation s | rasterize s | whole s | share |",
         "|---|---|---|---|---|",
@@ -446,6 +477,11 @@ def _markdown(out: dict) -> str:
                 f" at 128 MiB; a binding of {d['binding_avoiding_extra_batches_mib']} MiB would give 8 or"
                 f" fewer, {d['binding_for_1_batch_mib']} MiB one (computed from the counts, not requested)."
             )
+            if d.get("sweep"):
+                lines.append(
+                    f"A batch costs {_fmt(d['sweep']['seconds_per_batch'])} s (pool swept to a half and a"
+                    f" quarter); the batches past 8 cost {_fmt(d['sweep']['cost_of_batches_past_8_s'])} s a frame."
+                )
         lines.append("")
     if out["contract"]:
         lines += ["## The official streams against the fixture contract", ""]
