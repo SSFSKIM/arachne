@@ -213,7 +213,7 @@ def summarise(root: Path, part: str, runner: str, seconds: float) -> dict:
         )
         exact = c.get("arms", {}).get("exact") or {}
         if (
-            c["name"] == "stress-cycle-of-three"
+            c["name"] == "stress-cycle-of-three-from-above"
             and "reported" in exact
             and not (exact.get("cycle_witness") or {}).get("exercised")
         ):
@@ -598,6 +598,19 @@ def _markdown(out: dict) -> str:
         )
     lines += ["", "## Rule 2: the order", "", f"**{r['2']['stop_reading']}**", ""]
     lines += [f"- unavailable: {u}" for u in r["2"]["unavailable"]]
+    for c in out["cases"]:
+        w = (c.get("arms", {}).get("exact") or {}).get("cycle_witness")
+        if not w:
+            continue
+        edges = "; ".join(
+            f"{e['front']} over {e['behind']} at {e['at']}"
+            for e in w.get("decided", [])
+        )
+        lines.append(
+            f"- cycle witness, {c['name']}: {'a cycle' if w.get('exercised') else 'no cycle'}"
+            f" ({w.get('cycle') or '-'}); pairs decided: {edges or '-'}; a pixel whose own"
+            f" pairs cycle: {w.get('pixel_cycle') or 'none found'}"
+        )
     lines += [
         "",
         "| case | side | counted | verdict | findings | untested | past one | widest "

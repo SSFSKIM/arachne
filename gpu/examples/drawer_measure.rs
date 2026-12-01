@@ -859,7 +859,7 @@ impl Run {
                     Err(e) => json!({"refused": e.to_string()}),
                 };
                 drawer.tune(Tuning::default());
-                if case.name == "stress-cycle-of-three" {
+                if case.name.starts_with("stress-cycle-of-three") {
                     witness = cycle_witness(drawer, &data, &reported.leaves);
                 }
             }
@@ -1592,6 +1592,16 @@ fn stress() -> Result<Vec<(String, u32, u32, Stream)>, String> {
             band(3, 2.0 * third, GREEN),
         ],
     )?;
+    // The same three bands seen from straight above, where every pair's crossing lies on the
+    // screen: from the order tests' view, only two of the three overlap in the frame.
+    let from_above = stream_of(
+        probes::view(W, H, 0.0, -90f64.to_radians()),
+        &[
+            band(1, 0.0, RED),
+            band(2, third, BLUE),
+            band(3, 2.0 * third, GREEN),
+        ],
+    )?;
     let fan = |slot: u32, turn: f64, rgba: [f64; 4]| {
         let (c, s) = (libm::cos(turn), libm::sin(turn));
         sheet(
@@ -1671,6 +1681,7 @@ fn stress() -> Result<Vec<(String, u32, u32, Stream)>, String> {
     // pool): it must be split and drawn.
     out.push(("pixel-of-2000".into(), W, H, stacked(2000, 0.6)?));
     out.push(("tile-of-100-deep".into(), W, H, stacked(100, 8.0)?));
+    out.push(("cycle-of-three-from-above".into(), W, H, from_above));
     Ok(out)
 }
 
