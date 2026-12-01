@@ -12,6 +12,7 @@ from arachne import (
     RIGHT,
     UP,
     Axes,
+    BoxShape,
     CacheSource,
     ComplexPlot,
     ContourPlot,
@@ -20,12 +21,17 @@ from arachne import (
     FadeIn,
     FieldPicture,
     FieldVectors,
+    Fluid,
     Formula,
     Histogram,
+    Inflow,
     ListLinePlot,
+    Outflow,
     RegionPlot,
+    ScaleColoring,
     ScatterPlot,
     Scene,
+    Slip,
     Still,
     T,
     X,
@@ -112,4 +118,47 @@ class CacheDrawings(Scene):
         self.play(arrows.animate.shift(UP).scale(0.75), run_time=0.5)
 
 
-SCENES = (ManifestStill, PlotFamilies, FieldDrawings, CacheDrawings)
+class FluidDrawings(Scene):
+    """A stream past a box, computed as it enters: its dye as a colour picture,
+    one picture cell a fluid cell, and its velocity as arrows, on the scene's
+    clock: an image and paths Cairo draws from the fluid's bake.
+    """
+
+    def construct(self):
+        flow = Fluid(
+            (-4, 4),
+            (-1.5, 1.5),
+            cell=0.125,
+            viscosity=0.005,
+            speed=1.0,
+            length=0.5,
+            duration=1,
+            lead=0.25,
+            left=Inflow(1.0, dye=[(-0.5, 0.5, 1.0)]),
+            right=Outflow(),
+            bottom=Slip(),
+            top=Slip(),
+        )
+        flow.obstacle(BoxShape(0.5, 0.5, at=(-2, 0)))
+        self.add(flow)
+        picture = FieldPicture(
+            flow.source,
+            "dye",
+            flow.x_range,
+            flow.y_range,
+            resolution=flow.cells,
+            coloring=ScaleColoring(["#10223A", "#F2C14E"], range=(0, 1)),
+        )
+        arrows = FieldVectors(
+            flow.source,
+            "velocity",
+            flow.inner_x_range,
+            flow.inner_y_range,
+            step=0.5,
+            length_scale=0.4,
+        )
+        self.add(picture, arrows)
+        self.wait(1)
+
+
+SCENES = (ManifestStill, PlotFamilies, FieldDrawings, CacheDrawings, FluidDrawings)
