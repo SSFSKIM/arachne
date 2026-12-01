@@ -24,7 +24,9 @@ declared rule, ``"previous"``, ``"nearest"`` (a tie goes to the later) or
 A bake is the stepped source whose steps are the 60 Hz ticks of its stay and
 whose rule is ``"previous"``.
 
-:class:`ArraySource` holds its arrays, copied in when it is made.
+:class:`ArraySource` holds its arrays, copied in when it is made;
+:func:`sampled` makes one from a scene's own function, called once per
+sample then and never again.
 :class:`BakeSource` names channels of a bake (:mod:`arachne.timeline.bake`),
 read by the record's bakes, and its time is scene time; a drawing of one is
 handed the shown tick's rows by its driver (:meth:`BakeSource.resolved`),
@@ -39,13 +41,14 @@ __all__ = [
     "Grid",
     "read_linear",
     "read_nearest",
+    "sampled",
 ]
 
 import hashlib
 import itertools
 import math
 import struct
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from types import MappingProxyType
@@ -329,6 +332,37 @@ def _space_rule(interpolation: str) -> str:
     return interpolation
 
 
+def _plain_text(value: Any) -> Any:
+    """``value`` as an exact ``str`` when it is a string (a subclass's
+    instance made again as the engine's own); anything else as it is, for
+    the check it meets to refuse.
+    """
+    return str.__str__(value) if isinstance(value, str) else value
+
+
+def _plainly_named(mapping: Mapping[Any, Any], what: str) -> dict[str, Any]:
+    """``mapping`` with each key an exact ``str``; a key that is not a
+    string, or two that are one, refused.
+    """
+    named: dict[str, Any] = {}
+    for key, value in mapping.items():
+        if not isinstance(key, str):
+            raise TypeError(f"{what} is a string, not {key!r}.")
+        plain = _plain_text(key)
+        if plain in named:
+            raise ValueError(f"{what} {plain!r} is given twice.")
+        named[plain] = value
+    return named
+
+
+def _plain_time(value: Any, what: str) -> Fraction:
+    """``value``, a time or a time step, as an exact ``Fraction`` of exact
+    integers, whatever class it came as.
+    """
+    found = exact_time(value, what)
+    return Fraction(int.__index__(found.numerator), int.__index__(found.denominator))
+
+
 def _text(text: str) -> bytes:
     data = text.encode()
     return len(data).to_bytes(4, "big") + data
@@ -375,12 +409,20 @@ class ArraySource(GriddedSource):
         _exact_grid(grid, "An ArraySource")
         if not channels:
             raise ValueError("An ArraySource holds at least one channel.")
-        _space_rule(interpolation)
+        # What it keeps is the engine's own: a str or Fraction of a class of
+        # the caller's would keep its class's code, and whatever it carries.
+        interpolation = _space_rule(_plain_text(interpolation))
+        between = _plain_text(between)
         if between not in TIME_RULES:
             raise ValueError(
                 f"Steps are read between by 'previous', 'nearest' or 'linear',"
                 f" not {between!r}."
             )
+        channels = _plainly_named(channels, "A channel's name")
+        units = {
+            name: _plain_text(unit)
+            for name, unit in _plainly_named(units, "A unit's channel").items()
+        }
         missing = sorted(set(channels) - set(units))
         extra = sorted(set(units) - set(channels))
         if missing or extra:
@@ -391,11 +433,11 @@ class ArraySource(GriddedSource):
         stepped = step is not None
         if not stepped and start is not None:
             raise ValueError("A start is the first step's time: give the step too.")
-        step_time = exact_time(step, "A step") if stepped else None
+        step_time = _plain_time(step, "A step") if stepped else None
         if step_time is not None and step_time <= 0:
             raise ValueError(f"A step is above 0, not {step}.")
         start_time = (
-            exact_time(start if start is not None else 0, "A start")
+            _plain_time(start if start is not None else 0, "A start")
             if stepped
             else None
         )
@@ -521,6 +563,169 @@ class ArraySource(GriddedSource):
     def __repr__(self) -> str:
         names = ", ".join(name for name, _ in self._specs)
         return f"ArraySource({self.grid}, channels {names})"
+
+
+#: The most a sampled source holds, in bytes: past it, a coarser grid, fewer
+#: instants, or an imported simulation's cache.
+SAMPLED_CEILING = 64 * 2**20
+
+
+def sampled(
+    func: Callable[..., Any],
+    grid: Grid,
+    *,
+    start: float | Fraction | None = None,
+    step: float | Fraction | None = None,
+    count: int | None = None,
+    channel: str = "value",
+    unit: str = "1",
+    rank: str = "scalar",
+    interpolation: str = "linear",
+    between: str = "linear",
+) -> ArraySource:
+    """A scene's own function as a gridded source: ``func`` is called once
+    per sample, now, and never again; the source holds the samples.
+
+    ``func`` takes a sample's position, an array of three coordinates (the
+    third 0 on a plane grid), and returns a number, or for a ``"vector"``
+    ``rank`` three components (two on a plane grid, or a third that is 0).
+    A field that changes in time gives ``step`` and ``count``: ``func`` is
+    then called as ``func(position, t)`` at the ``count`` instants
+    ``start + k * step`` of source time (``start`` 0 by default; ``t`` a
+    float), and between two of them the source reads by ``between``. A
+    field with no ``step`` is called with the position alone and has its
+    values at every time. ``interpolation`` is how it reads between samples
+    in space. The samples are an :class:`ArraySource` of one ``channel`` in
+    ``unit``; one whose arrays would pass 64 MiB is refused before any call.
+
+    ``sampled(lambda p, t: math.exp(-t) * math.sin(p[0]), Grid((81, 41),
+    (-4, -2), 0.1), step=Fraction(1, 30), count=91)``
+    """
+    if not callable(func):
+        raise TypeError(f"A sampled source samples a function, not {func!r}.")
+    _exact_grid(grid, "A sampled source")
+    spec = ChannelSpec(rank, unit)
+    _space_rule(interpolation)
+    if between not in TIME_RULES:
+        raise ValueError(
+            f"Steps are read between by 'previous', 'nearest' or 'linear',"
+            f" not {between!r}."
+        )
+    if (step is None) != (count is None):
+        raise ValueError(
+            "A field that changes in time gives its step and its count of"
+            " instants together."
+        )
+    if step is None and start is not None:
+        raise ValueError("A start is the first instant's time: give the step too.")
+    instants = 1
+    first = step_time = Fraction(0)
+    if step is not None:
+        if isinstance(count, bool) or not isinstance(count, (int, np.integer)):
+            raise TypeError(f"A count of instants is a whole number, not {count!r}.")
+        instants = int(count)
+        if instants < 1:
+            raise ValueError(f"A sampled source has at least one instant, not {count}.")
+        step_time = exact_time(step, "A step")
+        if step_time <= 0:
+            raise ValueError(f"A step is above 0, not {step}.")
+        first = exact_time(start if start is not None else 0, "A start")
+    components = 1
+    if spec.rank == "vector":
+        components = 2 if grid.dimension == 2 else 3
+    size = 8 * instants * math.prod(grid.shape) * components
+    if size > SAMPLED_CEILING:
+        raise ValueError(
+            f"Sampling {_named(func)} on a grid of {grid.shape} at {instants}"
+            f" instants holds {_mib(size)} MiB, over the {_mib(SAMPLED_CEILING)} MiB"
+            " a sampled source may hold: sample on a coarser grid or at fewer"
+            " instants, or bring the values in as a simulation's cache"
+            " (CacheSource)."
+        )
+    values = np.empty((instants, *grid.shape, components))
+    for k in range(instants):
+        t = None if step is None else float(first + k * step_time)
+        for index in np.ndindex(grid.shape):
+            position = np.array(grid.from_grid(index))
+            value = func(position) if t is None else func(position, t)
+            values[(k, *index)] = _sample(func, value, spec.rank, grid, position, t)
+    if spec.rank == "scalar":
+        values = values[..., 0]
+    if step is None:
+        values = values[0]
+    return ArraySource(
+        grid,
+        {channel: values},
+        units={channel: unit},
+        interpolation=interpolation,
+        start=start,
+        step=step,
+        between=between,
+    )
+
+
+def _mib(size: int) -> str:
+    """``size`` bytes in MiB, to the 8 bytes a sample is: never rounded onto
+    the ceiling.
+    """
+    return f"{size / 2**20:.6f}".rstrip("0").rstrip(".")
+
+
+def _named(func: Any) -> str:
+    return getattr(func, "__qualname__", None) or repr(func)
+
+
+def _sample(
+    func: Any, value: Any, rank: str, grid: Grid, position: np.ndarray, t: float | None
+) -> np.ndarray:
+    """``value``, what ``func`` returned at ``position`` and ``t``, as the
+    components a sample of ``rank`` keeps; anything else is refused, naming
+    where it was returned.
+    """
+    where = f"at the position {tuple(float(v) for v in position)}"
+    if t is not None:
+        where += f" and source time {t:g}"
+    try:
+        raw = np.asarray(value)
+    except (TypeError, ValueError) as error:
+        raise TypeError(
+            f"{_named(func)} returned {value!r} {where}, not a number."
+        ) from error
+    if raw.dtype.kind == "c":
+        raise TypeError(
+            f"{_named(func)} returned {value!r} {where}: a complex value, which a"
+            " field's channel is not. Sample its real part, its imaginary part or"
+            " its modulus, each as a source of its own."
+        )
+    try:
+        found = raw.astype(np.float64)
+    except (TypeError, ValueError) as error:
+        raise TypeError(
+            f"{_named(func)} returned {value!r} {where}, not a number."
+        ) from error
+    plane = grid.dimension == 2
+    if rank == "scalar":
+        if found.shape != ():
+            raise ValueError(
+                f"{_named(func)} returns a number for a scalar channel; {where} it"
+                f" returned {value!r}."
+            )
+        found = found.reshape(1)
+    elif found.shape not in (((2,), (3,)) if plane else ((3,),)):
+        kept = "two or three components" if plane else "three components"
+        raise ValueError(
+            f"{_named(func)} returns a vector of {kept}; {where} it returned {value!r}."
+        )
+    elif plane:
+        if len(found) == 3 and found[2] != 0:
+            raise ValueError(
+                f"{_named(func)} returns a vector in the plane: its third component"
+                f" is 0 everywhere, but {where} it returned {value!r}."
+            )
+        found = found[:2]
+    if not np.all(np.isfinite(found)):
+        raise ValueError(f"{_named(func)}'s value is not finite {where}: {value!r}.")
+    return found
 
 
 @source_class

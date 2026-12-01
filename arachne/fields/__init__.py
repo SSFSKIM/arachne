@@ -8,7 +8,8 @@ the waves :class:`PlaneWave`, :class:`RadialWave`, :class:`StandingWave`
 and :class:`Packet` are nodes of one that carry their declared numbers:
 :mod:`.waves`; two formulas add) or gridded (values on a :class:`Grid` at
 steps in time, read by one layout and one reading: :mod:`.gridded`;
-:class:`ArraySource` holds its arrays, :class:`BakeSource` reads a bake's
+:class:`ArraySource` holds its arrays (:func:`sampled` samples a scene's own
+function into one, once), :class:`BakeSource` reads a bake's
 channels, :class:`CacheSource` a simulation's cache, mapped from its files:
 :mod:`.cache`). Source time moves on the 60 Hz tick (:mod:`.clock`). The
 drawings that show a source are in :mod:`arachne.mobject.fields`.
@@ -45,6 +46,7 @@ __all__ = [
     "norm",
     "read_linear",
     "read_nearest",
+    "sampled",
     "sin",
     "source_class",
     "sqrt",
@@ -75,6 +77,13 @@ from .expr import (
     vec,
     where,
 )
-from .gridded import ArraySource, BakeSource, Grid, read_linear, read_nearest
+from .gridded import (
+    ArraySource,
+    BakeSource,
+    Grid,
+    read_linear,
+    read_nearest,
+    sampled,
+)
 from .source import ChannelSpec, GriddedSource, Reading, Source, source_class
 from .waves import Packet, PlaneWave, RadialWave, StandingWave
