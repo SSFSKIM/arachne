@@ -112,7 +112,9 @@ def test_a_field_line_is_drawn_on_its_circle():
         session.close()
 
 
-@pytest.mark.parametrize("t", [F(0), F(1, 2), F(14, 15)])
+# Instants on the 15 fps grid: between two frames a running drawing shows
+# the earlier frame, as a render does.
+@pytest.mark.parametrize("t", [F(0), F(2, 5), F(14, 15)])
 def test_a_wave_on_a_row_of_dots_and_on_a_line_is_drawn_where_it_puts_them(t):
     session = _open("RowProbe", 15, PROBE)
     try:
