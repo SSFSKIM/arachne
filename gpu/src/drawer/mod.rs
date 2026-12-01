@@ -34,7 +34,7 @@ mod upload;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use arachne_core::prepared::{PREPARED_VERSION, Prepared, PreparedData};
@@ -263,12 +263,16 @@ pub(crate) fn lacking(
 }
 
 /// The drawer's pipelines on one device: per arm the three producers' list pipelines and the
-/// resolve's.
+/// resolve's; and, built the first time a trace is drawn, the resolve's that counts its ranks
+/// (`COUNT_RANKS`), which only a trace draws with.
 pub(crate) struct Pipelines {
     lists_layout: wgpu::BindGroupLayout,
     resolve_layout: wgpu::BindGroupLayout,
     lists: [[wgpu::RenderPipeline; 3]; 2],
     resolve: [wgpu::RenderPipeline; 2],
+    resolve_pipeline_layout: wgpu::PipelineLayout,
+    resolve_module: wgpu::ShaderModule,
+    counting: OnceLock<[wgpu::RenderPipeline; 2]>,
 }
 
 fn layout_entry(
@@ -345,42 +349,6 @@ impl Pipelines {
         };
         let lists_module = module("drawer lists", LISTS);
         let resolve_module = module("drawer resolve", &resolve_source(LOOP_BOUND));
-        let pipeline = |layout: &wgpu::PipelineLayout,
-                        module: &wgpu::ShaderModule,
-                        vs: &str,
-                        fs: &str,
-                        constants: &[(&str, f64)],
-                        write_mask: wgpu::ColorWrites| {
-            let options = || wgpu::PipelineCompilationOptions {
-                constants,
-                zero_initialize_workgroup_memory: true,
-            };
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(fs),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some(vs),
-                    compilation_options: options(),
-                    buffers: &[],
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some(fs),
-                    compilation_options: options(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: TARGET,
-                        blend: None,
-                        write_mask,
-                    })],
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
         let lists_of = |exact: f64| {
             let constants = [("EXACT", exact)];
             [
@@ -390,6 +358,7 @@ impl Pipelines {
             ]
             .map(|(vs, fs)| {
                 pipeline(
+                    device,
                     &lists_pipeline_layout,
                     &lists_module,
                     vs,
@@ -399,23 +368,107 @@ impl Pipelines {
                 )
             })
         };
-        let resolve_of = |arm: Arm| {
-            pipeline(
+        let resolve = [Arm::Exact, Arm::Approximate].map(|arm| {
+            resolve_pipeline(
+                device,
                 &resolve_pipeline_layout,
                 &resolve_module,
-                "vs_full",
-                "fs_resolve",
-                &[("STRIDE", f64::from(arm.record_words()))],
-                wgpu::ColorWrites::ALL,
+                arm,
+                false,
             )
-        };
+        });
         Pipelines {
             lists: [lists_of(1.0), lists_of(0.0)],
-            resolve: [resolve_of(Arm::Exact), resolve_of(Arm::Approximate)],
+            resolve,
             lists_layout,
             resolve_layout,
+            resolve_pipeline_layout,
+            resolve_module,
+            counting: OnceLock::new(),
         }
     }
+
+    /// The resolve's pipeline for `arm`: the one that counts its ranks for a trace, built the first
+    /// time one is asked for, else the drawer's own.
+    fn resolve_for(&self, device: &wgpu::Device, arm: Arm, trace: bool) -> &wgpu::RenderPipeline {
+        if !trace {
+            return &self.resolve[arm.index()];
+        }
+        &self.counting.get_or_init(|| {
+            [Arm::Exact, Arm::Approximate].map(|arm| {
+                resolve_pipeline(
+                    device,
+                    &self.resolve_pipeline_layout,
+                    &self.resolve_module,
+                    arm,
+                    true,
+                )
+            })
+        })[arm.index()]
+    }
+}
+
+/// The resolve's pipeline for `arm`, counting its ranks (`COUNT_RANKS`) or not.
+fn resolve_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    arm: Arm,
+    count_ranks: bool,
+) -> wgpu::RenderPipeline {
+    pipeline(
+        device,
+        layout,
+        module,
+        "vs_full",
+        "fs_resolve",
+        &[
+            ("STRIDE", f64::from(arm.record_words())),
+            ("COUNT_RANKS", if count_ranks { 1.0 } else { 0.0 }),
+        ],
+        wgpu::ColorWrites::ALL,
+    )
+}
+
+/// One render pipeline of the drawer: `vs` and `fs` of `module`, with `constants` set.
+fn pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    module: &wgpu::ShaderModule,
+    vs: &str,
+    fs: &str,
+    constants: &[(&str, f64)],
+    write_mask: wgpu::ColorWrites,
+) -> wgpu::RenderPipeline {
+    let options = || wgpu::PipelineCompilationOptions {
+        constants,
+        zero_initialize_workgroup_memory: true,
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(fs),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some(vs),
+            compilation_options: options(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(fs),
+            compilation_options: options(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: TARGET,
+                blend: None,
+                write_mask,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 /// The drawer's measurement hooks, for its tests and its measurements: not a supported
@@ -536,7 +589,8 @@ pub struct TracedPixel {
     /// What the pixel's own resolve did in its ranks (`order::ranked`'s port), counted: the
     /// calls; those that found one order; the picks of the pick loop, one a removal; the pairs
     /// its candidates' scans of what was left looked at; the picks through a strong cycle; the
-    /// calls that stopped at a strong cycle. The trace's own ranks are not counted.
+    /// calls that stopped at a strong cycle. The trace's own ranks are not counted. Only a trace
+    /// draws with the resolve that counts (`COUNT_RANKS`): no other draw counts.
     pub rank: RankCounts,
 }
 
@@ -1222,6 +1276,11 @@ impl Drawer {
         window: Option<[u32; 4]>,
         ask: Ask,
     ) -> Result<Out, DrawError> {
+        // A trace draws with the resolve that counts its ranks, built here the first time, before
+        // the draw's own clock starts.
+        let pipes = Arc::clone(&self.pipes);
+        let resolve_pipeline =
+            pipes.resolve_for(&self.opened.device, self.arm, matches!(ask, Ask::Trace(_)));
         let start = Instant::now();
         self.check(data)?;
         let device = &self.opened.device;
@@ -1615,7 +1674,7 @@ impl Drawer {
                     self.trace(done, data, &m, b as u32, &work, window, lists)?;
                 }
                 let mut pass = self.pass(&mut encoder);
-                pass.set_pipeline(&self.pipes.resolve[self.arm.index()]);
+                pass.set_pipeline(resolve_pipeline);
                 pass.set_bind_group(0, &resolve_group, &[self.slot(b * (n + 1) + n)]);
                 pass.draw(0..3, 0..1);
             }

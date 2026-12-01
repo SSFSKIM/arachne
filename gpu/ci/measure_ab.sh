@@ -62,8 +62,11 @@ for round in 1 2; do
   done
 done
 echo "--- the pairing, $(( $(date +%s) - start ))s in (status $status)"
+# An incomplete pairing exits non-zero, after it has written what it names missing: its
+# summaries are printed first, then the gate fails.
 "$python" "$root/gpu/ci/measure_ab.py" "$out" "$out/ab.json" "$out/ab.md" --base "$base" \
-  --head "$(git -C "$root" rev-parse HEAD)" --runner "github-hosted ubuntu, $(nproc) CPUs"
+  --head "$(git -C "$root" rev-parse HEAD)" --runner "github-hosted ubuntu, $(nproc) CPUs" \
+  || status=$?
 echo "=== BEGIN measure.md ($part)"
 cat "$out/ab.md"; echo
 echo "=== END measure.md ($part)"

@@ -168,7 +168,11 @@ var<private> nu: u32;
 // What `rank` did for this pixel, for a trace (the cost of its paths, counted, not timed): its
 // calls; those that found one order; the picks of its pick loop (one a removal); the candidates'
 // scans of what is left (each a pair looked at); the picks through a strong cycle; and the
-// calls that stopped at a strong cycle (`through` false).
+// calls that stopped at a strong cycle (`through` false). Counted only in the trace's own
+// pipeline (`COUNT_RANKS` set when it is built): every other pipeline leaves it false, a
+// constant of the pipeline, so its draws carry no counting; a trace's counts in another
+// pipeline read 0.
+override COUNT_RANKS: bool = false;
 var<private> rk_calls: u32;
 var<private> rk_one: u32;
 var<private> rk_picks: u32;
@@ -1179,7 +1183,7 @@ fn strong_in(mode: u32, a: u32, b: u32) -> bool {
 // through cycles (`rank_sample`), the one in front of the most left first. Returns 0 one order,
 // 1 weak, 2 strong.
 fn rank(m: u32, mode: u32, through: bool) -> u32 {
-    rk_calls += 1u;
+    if (COUNT_RANKS) { rk_calls += 1u; }
     var len = 0u;
     for (var q = 0u; q < m; q++) {
         let i = lane(RK_IN, q);
@@ -1206,7 +1210,7 @@ fn rank(m: u32, mode: u32, through: bool) -> u32 {
         }
     }
     if (one) {
-        rk_one += 1u;
+        if (COUNT_RANKS) { rk_one += 1u; }
         return 0u;
     }
     var how = 1u;
@@ -1216,14 +1220,14 @@ fn rank(m: u32, mode: u32, through: bool) -> u32 {
     var left = m;
     var out = 0u;
     while (left > 0u) {
-        rk_picks += 1u;
+        if (COUNT_RANKS) { rk_picks += 1u; }
         var pick = NONE;
         var at = 0u;
         for (var q = 0u; q < left; q++) {
             let i = lane(RK_LEFT, q);
             var free = true;
             for (var r = 0u; r < left; r++) {
-                rk_scans += 1u;
+                if (COUNT_RANKS) { rk_scans += 1u; }
                 let j = lane(RK_LEFT, r);
                 if (j != i && strong_in(mode, j, i) && front_in(mode, j, i)) {
                     free = false;
@@ -1237,17 +1241,17 @@ fn rank(m: u32, mode: u32, through: bool) -> u32 {
         }
         if (pick == NONE) {
             if (!through) {
-                rk_cycle_exits += 1u;
+                if (COUNT_RANKS) { rk_cycle_exits += 1u; }
                 return 2u;
             }
-            rk_fallbacks += 1u;
+            if (COUNT_RANKS) { rk_fallbacks += 1u; }
             how = 2u;
             var best = 0u;
             for (var q = 0u; q < left; q++) {
                 let i = lane(RK_LEFT, q);
                 var wins = 0u;
                 for (var r = 0u; r < left; r++) {
-                    rk_scans += 1u;
+                    if (COUNT_RANKS) { rk_scans += 1u; }
                     let j = lane(RK_LEFT, r);
                     if (j != i && front_in(mode, i, j)) {
                         wins += 1u;

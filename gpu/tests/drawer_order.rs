@@ -451,6 +451,11 @@ fn same_as_core(name: &str, stream: &Stream, w: u32, h: u32, traced: usize) -> (
             let (traced, ours) = d
                 .draw_resolve_traced(&core.data, window)
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
+            // The trace's resolve counts its ranks; the drawer's own does not; they draw one frame.
+            assert!(
+                traced.rgba == plain.rgba && traced.resolves == plain.resolves,
+                "{name}: the trace's counting resolve draws another frame than the drawer's own"
+            );
             let mut pixels = 0;
             for (at, pixel) in &report {
                 if at.0 < window[0] || at.0 >= window[2] || at.1 < window[1] || at.1 >= window[3] {
@@ -462,6 +467,12 @@ fn same_as_core(name: &str, stream: &Stream, w: u32, h: u32, traced: usize) -> (
                 let what = format!("{name}: pixel {},{} (named {x},{y})", at.0, at.1);
                 let t = ours.get(at).unwrap_or_else(|| panic!("{what}: not traced"));
                 same_trace(&what, pixel, t);
+                // A pixel of two or more fragments ranks at least once, and the trace counts it.
+                assert!(
+                    t.entries.len() < 2 || t.rank.calls > 0,
+                    "{what}: its ranks were not counted: {:?}",
+                    t.rank
+                );
                 pixels += 1;
             }
             println!("{name}: named pixel {x},{y}: {pixels} pixels around it traced as the core's");

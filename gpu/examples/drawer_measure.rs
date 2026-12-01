@@ -44,7 +44,9 @@
 //! crossing (the leaves' rank through cycles), and laid over one order point each so that its
 //! orders are weak and no one order (the rank's pick loop run to its end, in the colour and the
 //! leaves, and the leaves' placement). Each bound case also times the reported draw (the leaves),
-//! and reports what its deep pixel's ranks did, counted from a traced draw outside the timed ones. `--depth-probe` gives each official frame the exact arm drew a synthetic depth
+//! and reports what its deep pixel's ranks did, counted from a traced draw outside the timed
+//! ones: only a trace draws with the resolve that counts, whose frame must equal the timed draws'.
+//! `--depth-probe` gives each official frame the exact arm drew a synthetic depth
 //! probe: one see-through pixel of the frame's deepest count drawn alone in a tile, beside the
 //! same draw of one fragment (a reference draw). It is not the frame's own deepest pixel, whose
 //! resolve is not timed apart.
@@ -670,21 +672,39 @@ impl Run {
                             "crossing": crossing}))
             }).flatten();
             // What the deep pixel's own resolve did in its ranks, from a traced draw outside the
-            // timed ones: which of the rank's paths the case reaches, counted.
+            // timed ones: which of the rank's paths the case reaches, counted. Only the trace's
+            // resolve counts (the timed draws' does not), so its frame must be theirs.
             let mut deep_pixel = deep_pixel;
             if let Some(deep) = deep_pixel.as_mut()
                 && let (Some(x), Some(y)) = (deep["x"].as_u64(), deep["y"].as_u64())
             {
                 let (x, y) = (x as u32, y as u32);
                 match drawer.draw_resolve_traced(&data, [x, y, x + 1, y + 1]) {
-                    Ok((_, traced)) => {
+                    Ok((counted, traced)) => {
+                        if counted.rgba != drawn.rgba
+                            || counted.resolves != drawn.resolves
+                            || counted.flags != drawn.flags
+                        {
+                            return Err(format!(
+                                "{}: the trace's counting resolve drew another frame than the \
+                                 drawer's own",
+                                case.name
+                            ));
+                        }
                         if let Some(t) = traced.get(&(x, y)) {
                             let r = t.rank;
+                            if r.calls == 0 {
+                                return Err(format!(
+                                    "{}: the trace counted no rank at its deep pixel",
+                                    case.name
+                                ));
+                            }
                             deep["rank"] = json!({"calls": r.calls, "one_order": r.one_order,
                                                   "picks": r.picks, "scans": r.scans,
                                                   "fallbacks": r.fallbacks,
                                                   "cycle_exits": r.cycle_exits,
-                                                  "traced_resolve": t.resolve});
+                                                  "traced_resolve": t.resolve,
+                                                  "same_frame": true});
                         }
                     }
                     Err(e) => deep["rank"] = json!({"refused": e.to_string()}),
