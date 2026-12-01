@@ -70,12 +70,9 @@ FLOW: dict[tuple[str, str], str] = {
 }
 #: What the committed scene's bake finds, each ``[signal, row, tick, value,
 #: limit]``: a flow judged as a world's is, at the rise of each value over its
-#: limit. Both are of the lead, the first two ticks of its start from rest.
+#: limit. None: its lead of 15 ticks holds the whole start ramp.
 FOUND: dict[tuple[str, str], list[list[object]]] = {
-    ("LiteralFlow", NAME): [
-        ["flow_speed", 0, -15, None, 2.0],
-        ["flow_divergence", 0, -14, None, 2e-4],
-    ],
+    ("LiteralFlow", NAME): [],
 }
 
 
