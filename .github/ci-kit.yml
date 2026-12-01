@@ -283,3 +283,21 @@ gates:
     run: >-
       bash gpu/ci/drawer_measure.sh bound none --bound-cost --arms exact --reps 5 --control none
     timeout: 180
+  # The official spheres at the loop bound of 512, as the official job draws the other streams
+  # (the exact arm), in two jobs that run side by side: the draft size with the negative control
+  # and the fixture contract, and 1080p with the batch sweep. Each frame also gives its floor: its
+  # deepest pixel's depth drawn as one pixel alone (drawer_measure --floor).
+  - name: drawer-measure-spheres-draft
+    setup: false
+    on: [dispatch]
+    run: >-
+      bash gpu/ci/drawer_measure.sh spheres-draft spheres --frames 0,50,100 --sizes 854x480
+      --control 50:854x480 --arms exact --reps 1 --contract --floor
+    timeout: 360
+  - name: drawer-measure-spheres-1080
+    setup: false
+    on: [dispatch]
+    run: >-
+      bash gpu/ci/drawer_measure.sh spheres-1080 spheres --frames 0,50,100 --sizes 1920x1080
+      --control none --arms exact --reps 1 --sweep --floor
+    timeout: 360

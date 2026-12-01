@@ -317,6 +317,12 @@ def main() -> int:
                     "draw_s": stats["draw_s"],
                 }
             )
+        if "floor" in c:
+            row["floor"] = {
+                "depth": c["floor"]["depth"],
+                "deepest_alone_s": c["floor"]["deepest"]["median_s"],
+                "one_alone_s": c["floor"]["one"]["median_s"],
+            }
         sweep = [x for x in c.get("sweep", []) if "wall_s" in x]
         if len(sweep) >= 2:
             row["sweep"] = _sweep(sweep, row.get("batches_at_128_mib"))
@@ -506,14 +512,16 @@ def _markdown(out: dict) -> str:
         lines.append(f"### {name}")
         lines.append("")
         lines.append(
-            "| case | fragments | batches @128 MiB | counting s | deepest | exact relations | frame s | refused |"
+            "| case | fragments | batches @128 MiB | counting s | deepest | exact relations | frame s"
+            " | floor: deepest alone s | floor: depth 1 alone s | refused |"
         )
-        lines.append("|---|---|---|---|---|---|---|---|")
+        lines.append("|---|---|---|---|---|---|---|---|---|---|")
         for row in x["frames"]:
             lines.append(
                 f"| {row['case']} | {_fmt(row.get('fragments'))} | {_fmt(row.get('batches_at_128_mib'))}"
                 f" | {_fmt(row.get('counting_s'))} | {_fmt(row.get('deepest'))} | {_fmt(row.get('exact_relations'))}"
-                f" | {_fmt(row.get('frame_s'))} | {row.get('refused', '-')} |"
+                f" | {_fmt(row.get('frame_s'))} | {_fmt(row.get('floor', {}).get('deepest_alone_s'))}"
+                f" | {_fmt(row.get('floor', {}).get('one_alone_s'))} | {row.get('refused', '-')} |"
             )
         if "densest_1080p" in x:
             d = x["densest_1080p"]

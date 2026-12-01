@@ -30,7 +30,7 @@ status=0
 ${pinned[@]+"${pinned[@]}"} "$tool" --door gpu --out "$out/cases" \
   --compare "$python $root/gpu/ci/measure_compare.py" \
   --official "spheres=$streams/spheres.xf" --official "arrows=$streams/arrows.xf" \
-  --official "points=$streams/points.xf" --contract --kit --stress --sweep --bound-cost "$@" || status=$?
+  --official "points=$streams/points.xf" --contract --kit --stress --sweep --bound-cost --floor "$@" || status=$?
 "$python" "$root/gpu/ci/measure_summary.py" "$out/cases" "$out/measure.json" "$out/measure.md" \
   --part card --runner "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null || echo 'a GPU host'), $(nproc) CPUs, the tool pinned to CPUs 0 and 1" \
   --seconds "$(( $(date +%s) - start ))"
