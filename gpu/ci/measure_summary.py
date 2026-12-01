@@ -134,8 +134,9 @@ def _status(
 
 def _required(c: dict, manifest: dict) -> list[str]:
     """What a drawn case had to measure and did not: a timed lap or the split lap that failed
-    (the frame drew once), the sweep or the conservative reading where asked, the witness's
-    trace; a typed refusal of the workload is none of these.
+    (the frame drew once), the sweep, the conservative reading or the depth probe where asked,
+    the witness's trace, a bound case's timed reported laps and its deep pixel's counted ranks; a
+    typed refusal of the workload is none of these.
     """
     out = []
     name = c["name"]
@@ -157,6 +158,22 @@ def _required(c: dict, manifest: dict) -> list[str]:
                 out.append(
                     f"{name}: the witness's trace failed: {a['cycle_witness']['error']}"
                 )
+        if c["group"] == "bound":
+            out.extend(
+                f"{name} {arm}: a timed reported lap failed: {t['error']}"
+                for t in a.get("reported_timings", [])
+                if "error" in t
+            )
+            deep = a.get("deep_pixel")
+            rank = (deep or {}).get("rank")
+            if deep is None:
+                out.append(f"{name} {arm}: no deep pixel")
+            elif rank is None:
+                out.append(f"{name} {arm}: the deep pixel's ranks were not counted")
+            elif "error" in rank:
+                out.append(
+                    f"{name} {arm}: the deep pixel's trace failed: {rank['error']}"
+                )
     exact_drawn = "reported" in (c.get("arms", {}).get("exact") or {})
     sweep = c.get("sweep")
     if (
@@ -172,6 +189,12 @@ def _required(c: dict, manifest: dict) -> list[str]:
             for row in sweep or []
             if "error" in row
         )
+    if manifest.get("depth_probe") and exact_drawn and c["group"] == "official":
+        probe = c.get("depth_probe")
+        if probe is None:
+            out.append(f"{name}: the depth probe did not run")
+        elif "error" in probe:
+            out.append(f"{name}: the depth probe failed: {probe['error']}")
     triangles = (c.get("core", {}).get("rows") or {}).get("triangles", 0)
     if manifest.get("conservative") and triangles:
         cons = c.get("conservative")
@@ -209,6 +232,13 @@ def _frame_times(chosen: list[dict]) -> dict:
         "timing": "exact arm; per frame the median of its warm laps (draw_data), read-back "
         "waits included; the median over frames",
     }
+
+
+def _timed(arm: dict, key: str) -> float | None:
+    """The median of a stage's time over the arm's timed draws (the same draws as its frame
+    time), never the reported first draw's.
+    """
+    return _median([t["stats"][key] for t in arm.get("timings", []) if "stats" in t])
 
 
 def main() -> int:
@@ -543,6 +573,52 @@ def summarise(root: Path, part: str, runner: str, seconds: float) -> dict:
         "trigger": trigger,
     }
 
+    # The loop bound's price (`--bound-cost`): each case's exact-arm frame (the median of its
+    # timed draws, the read-back's wait included) against the ordinary tile's.
+    bound_rows = {}
+    for c in cases:
+        if c["group"] != "bound":
+            continue
+        exact = c.get("arms", {}).get("exact", {})
+        row: dict = {"case": c["name"]}
+        if "refused" in c.get("core", {}):
+            row["refused"] = c["core"]["refused"]
+        elif "refused" in exact:
+            row["refused"] = exact["refused"]
+        elif "reported" in exact:
+            stats = exact["reported"]["stats"]
+            times = _warm_times(exact)
+            found = (c.get("compare") or {}).get("exact") or {}
+            row.update(
+                {
+                    "frame_s": _median(times),
+                    "frames_s": times,
+                    "draw_s": _timed(exact, "draw_s"),
+                    "counting_s": _timed(exact, "counting_s"),
+                    "reported_frame_s": _median(
+                        [
+                            t["wall_s"]
+                            for t in exact.get("reported_timings", [])
+                            if "wall_s" in t
+                        ]
+                    ),
+                    "deep_pixel": exact.get("deep_pixel"),
+                    "fragments": stats["fragments"],
+                    "deepest": stats["deepest"],
+                    "batches": stats["batches"],
+                    "exact_relations": stats["exact_relations"],
+                    "verdict": found.get("verdict"),
+                    "past_one": (found.get("pixels") or {}).get("past_one"),
+                }
+            )
+        bound_rows[c["source"]] = row
+    if bound_rows:
+        base = bound_rows.get("tile-ordinary", {}).get("frame_s")
+        for row in bound_rows.values():
+            if base and row.get("frame_s") is not None:
+                row["to_ordinary"] = row["frame_s"] / base
+        rules["bound"] = {"loop_bound": device.get("loop_bound"), "rows": bound_rows}
+
     return {
         "part": part,
         "runner": runner,
@@ -612,7 +688,25 @@ def _rule5_row(c: dict) -> dict:
         row.setdefault("refused", {})["approximate"] = approx["refused"]
     if "conservative" in c:
         row["conservative"] = c["conservative"]
+    probe = c.get("depth_probe")
+    if probe is not None and "error" not in probe:
+        row["depth_probe"] = {
+            "depth": probe["depth"],
+            "probe_s": probe["probe"]["median_s"],
+            "reference_s": probe["reference"]["median_s"],
+        }
     return row
+
+
+def _ranks(rank: dict | None) -> str:
+    if not rank:
+        return "-"
+    if "refused" in rank:
+        return f"refused: {rank['refused']}"
+    if "error" in rank:
+        return f"error: {rank['error']}"
+    keys = ("calls", "one_order", "picks", "scans", "fallbacks", "cycle_exits")
+    return ", ".join(str(rank.get(k)) for k in keys)
 
 
 def _fmt(value, digits: int = 3) -> str:
@@ -759,6 +853,30 @@ def _markdown(out: dict) -> str:
         for row in r["4"]["rows"]
     ]
     lines += _rule5_markdown(r["5"])
+    if "bound" in r:
+        lines += [
+            f"## The loop bound's price (N = {r['bound']['loop_bound']}, one 64 x 64 tile)",
+            "",
+            "Every column is the median of the same timed draws (the frame alone; the reported"
+            " draw, which also places the leaves, timed apart).",
+            "",
+            "| case | frame s | x ordinary | reported draw s | draw s | count pass s (its wait included)"
+            " | fragments | deepest | exact relations | deep pixel: resolve, crossing"
+            " | its ranks (traced, untimed): calls, one order, picks, pairs scanned, cycle picks, cycle exits"
+            " | verdict | past one | refused |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        ]
+        for name, row in r["bound"]["rows"].items():
+            deep = row.get("deep_pixel") or {}
+            lines.append(
+                f"| {name} | {_fmt(row.get('frame_s'))} | {_fmt(row.get('to_ordinary'), 2)}"
+                f" | {_fmt(row.get('reported_frame_s'))} | {_fmt(row.get('draw_s'))} | {_fmt(row.get('counting_s'))}"
+                f" | {_fmt(row.get('fragments'))} | {_fmt(row.get('deepest'))} | {_fmt(row.get('exact_relations'))}"
+                f" | {_fmt(deep.get('resolve'))}, {_fmt(deep.get('crossing'))} | {_ranks(deep.get('rank'))}"
+                f" | {_fmt(row.get('verdict'))}"
+                f" | {_fmt(row.get('past_one'))} | {row.get('refused', '-')} |"
+            )
+        lines.append("")
     if out["contract"]:
         lines += [
             "## The official streams against the fixture contract",
@@ -797,10 +915,12 @@ def _rule5_markdown(r5: dict) -> list[str]:
             f"### {name}",
             "",
             "| case | fragments | batches | packed at | count first / warm s "
-            "| setup / pass / read-back s | deepest | exact relations | frame s | refused |",
-            "|---|---|---|---|---|---|---|---|---|---|",
+            "| setup / pass / read-back s | deepest | exact relations | frame s "
+            "| synthetic depth probe s | reference draw s | refused |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|",
         ]
         for row in x["frames"]:
+            probe = row.get("depth_probe") or {}
             packed = ", ".join(
                 f"{k}: {_fmt(v)}"
                 for k, v in (row.get("batches_packed_at") or {}).items()
@@ -812,6 +932,7 @@ def _rule5_markdown(r5: dict) -> list[str]:
                 f" | {_fmt(row.get('count_setup_s'))} / {_fmt(row.get('count_pass_s'))}"
                 f" / {_fmt(row.get('count_readback_s'))} | {_fmt(row.get('deepest'))}"
                 f" | {_fmt(row.get('exact_relations'))} | {_fmt(row.get('frame_s'))}"
+                f" | {_fmt(probe.get('probe_s'))} | {_fmt(probe.get('reference_s'))}"
                 f" | {row.get('refused', '-')} |"
             )
         conservative = [row for row in x["frames"] if "conservative" in row]

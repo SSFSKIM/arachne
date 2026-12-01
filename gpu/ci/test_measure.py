@@ -373,6 +373,146 @@ def test_an_unmatched_only_measures_nothing_and_fails(tmp_path):
     assert any("names no case" in f for f in out["harness"]["failures"])
 
 
+RANK = {
+    "calls": 17,
+    "one_order": 16,
+    "picks": 512,
+    "scans": 23511562,
+    "fallbacks": 0,
+    "cycle_exits": 0,
+    "traced_resolve": 3,
+    "same_frame": True,
+}
+
+
+def bound_case(d: Path, source: str, timings: list[float], rank=RANK) -> str:
+    """A drawn `--bound-cost` case: its timed draws, its timed reported draws, and its deep
+    pixel's ranks counted by an untimed trace.
+    """
+    name = f"bound-{source}"
+    make_case(d, name, group="bound", source=source, control=False)
+
+    def drawn(record):
+        for arm in ("exact", "approximate"):
+            a = record["arms"][arm]
+            a["reported"]["wall_s"] = 9.0
+            a["timings"] = [
+                {"wall_s": t, "stats": STATS | {"draw_s": t / 2}} for t in timings
+            ]
+            a["reported_timings"] = [{"wall_s": 2 * t, "stats": STATS} for t in timings]
+            a["deep_pixel"] = {
+                "x": 32,
+                "y": 32,
+                "core_leaves": 512,
+                "resolve": 3,
+                "crossing": False,
+            }
+            if rank is not None:
+                a["deep_pixel"]["rank"] = rank
+
+    edit_record(d, name, drawn)
+    measure_compare.main(str(d), name)
+    return name
+
+
+def test_a_bound_case_is_summarised_from_its_timed_draws(tmp_path):
+    ordinary = bound_case(tmp_path, "tile-ordinary", [0.2, 0.25, 0.3])
+    weak = bound_case(tmp_path, "pixel-alone-weak-512", [0.5, 0.9, 0.7])
+    manifest(tmp_path, [(ordinary, "bound", False), (weak, "bound", False)])
+    out = summarise(tmp_path)
+    assert out["harness"]["failures"] == []
+    row = out["rules"]["bound"]["rows"]["pixel-alone-weak-512"]
+    # The reported first draw (9 s) is none of the timed draws.
+    assert row["frame_s"] == 0.7
+    assert row["draw_s"] == 0.35
+    assert row["reported_frame_s"] == 1.4
+    assert row["to_ordinary"] == pytest.approx(0.7 / 0.25)
+    assert row["deep_pixel"]["rank"]["picks"] == 512
+    text = measure_summary._markdown(out)
+    assert "## The loop bound's price" in text
+    assert "17, 16, 512, 23511562, 0, 0" in text
+
+
+def test_a_bound_case_without_its_counted_ranks_or_its_reported_laps_fails(tmp_path):
+    name = bound_case(tmp_path, "tile-deep-fan-512", [0.4])
+    manifest(tmp_path, [(name, "bound", False)])
+    assert summarise(tmp_path)["harness"]["failures"] == []
+
+    def no_rank(record):
+        del record["arms"]["exact"]["deep_pixel"]["rank"]
+
+    edit_record(tmp_path, name, no_rank)
+    failures = summarise(tmp_path)["harness"]["failures"]
+    assert any("exact: the deep pixel's ranks were not counted" in f for f in failures)
+
+    def rank_error(record):
+        record["arms"]["exact"]["deep_pixel"]["rank"] = {"error": "lost"}
+
+    edit_record(tmp_path, name, rank_error)
+    failures = summarise(tmp_path)["harness"]["failures"]
+    assert any("the deep pixel's trace failed: lost" in f for f in failures)
+
+    def rank_refused(record):
+        record["arms"]["exact"]["deep_pixel"]["rank"] = {
+            "refused": "render.unsupported: x"
+        }
+
+    edit_record(tmp_path, name, rank_refused)
+    assert summarise(tmp_path)["harness"]["failures"] == []
+
+    def no_deep_pixel(record):
+        record["arms"]["exact"]["deep_pixel"] = None
+
+    edit_record(tmp_path, name, no_deep_pixel)
+    failures = summarise(tmp_path)["harness"]["failures"]
+    assert any("exact: no deep pixel" in f for f in failures)
+
+    def lap_failed(record):
+        record["arms"]["exact"]["deep_pixel"] = {"rank": RANK}
+        record["arms"]["exact"]["reported_timings"] = [{"error": "lost"}]
+
+    edit_record(tmp_path, name, lap_failed)
+    failures = summarise(tmp_path)["harness"]["failures"]
+    assert any("a timed reported lap failed: lost" in f for f in failures)
+
+
+def test_a_bound_case_not_run_fails(tmp_path):
+    manifest(tmp_path, [("bound-tile-ordinary", "bound", False)])
+    failures = summarise(tmp_path)["harness"]["failures"]
+    assert any(f.startswith("bound-tile-ordinary exact: not run") for f in failures)
+
+
+def test_a_depth_probe_asked_for_and_missing_or_failed_is_a_failure(tmp_path):
+    make_case(tmp_path, "official-x-0-300x200", control=False)
+    measure_compare.main(str(tmp_path), "official-x-0-300x200")
+    manifest(tmp_path, [("official-x-0-300x200", "official", False)])
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | {"depth_probe": True}))
+    failures = summarise(tmp_path)["harness"]["failures"]
+    assert any("the depth probe did not run" in f for f in failures)
+
+    def probe(reading):
+        def change(record):
+            record["depth_probe"] = reading
+
+        return change
+
+    edit_record(tmp_path, "official-x-0-300x200", probe({"depth": 2, "error": "lost"}))
+    failures = summarise(tmp_path)["harness"]["failures"]
+    assert any("the depth probe failed: lost" in f for f in failures)
+    measured = {
+        "depth": 2,
+        "probe": {"depth": 2, "median_s": 0.09, "times_s": [0.09]},
+        "reference": {"depth": 1, "median_s": 0.04, "times_s": [0.04]},
+    }
+    edit_record(tmp_path, "official-x-0-300x200", probe(measured))
+    out = summarise(tmp_path)
+    assert out["harness"]["failures"] == []
+    row = out["rules"]["5"]["streams"]["x"]["frames"][0]
+    assert row["depth_probe"] == {"depth": 2, "probe_s": 0.09, "reference_s": 0.04}
+    assert "| 0.090 | 0.040 |" in measure_summary._markdown(out)
+
+
 def test_markdown_renders(tmp_path):
     make_case(tmp_path, "official-x-0-300x200")
     measure_compare.main(str(tmp_path), "official-x-0-300x200")

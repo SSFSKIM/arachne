@@ -265,3 +265,49 @@ gates:
       bash gpu/ci/drawer_measure.sh kit none --kit --kit-sizes own,480x270 --stress
       --arms exact,approximate --reps 3 --control none --conservative
     timeout: 360
+  # The price of the resolve's per-fragment state on a frame that already passes: the official
+  # arrows at 1080p, three instants, the exact arm timed three times each, run unchanged at the
+  # branch's base and once the state is in storage, on the same runner class.
+  - name: drawer-measure-arrows
+    setup: false
+    on: [dispatch]
+    run: >-
+      bash gpu/ci/drawer_measure.sh arrows arrows --frames 0,50,100 --sizes 1920x1080
+      --arms exact --reps 3 --control none
+    timeout: 240
+  # The loop bound's price against the rule that sets it (drawer_measure --bound-cost): one tile
+  # with every pixel at the ordinary depth, the same with one pixel at the bound, that pixel alone.
+  - name: drawer-measure-bound
+    setup: false
+    on: [dispatch]
+    run: >-
+      bash gpu/ci/drawer_measure.sh bound none --bound-cost --arms exact --reps 5 --control none
+    timeout: 180
+  # The official spheres at the loop bound of 512, as the official job draws the other streams
+  # (the exact arm), in two jobs that run side by side: the draft size with the negative control
+  # and the fixture contract, and 1080p with the batch sweep. Each frame also gives a synthetic
+  # depth probe: a see-through pixel of its deepest count drawn alone (drawer_measure --depth-probe).
+  - name: drawer-measure-spheres-draft
+    setup: false
+    on: [dispatch]
+    run: >-
+      bash gpu/ci/drawer_measure.sh spheres-draft spheres --frames 0,50,100 --sizes 854x480
+      --control 50:854x480 --arms exact --reps 1 --contract --depth-probe
+    timeout: 360
+  - name: drawer-measure-spheres-1080
+    setup: false
+    on: [dispatch]
+    run: >-
+      bash gpu/ci/drawer_measure.sh spheres-1080 spheres --frames 0,50,100 --sizes 1920x1080
+      --control none --arms exact --reps 1 --sweep --depth-probe
+    timeout: 360
+  # The resolve's state in storage priced on one runner: the official arrows at 1080p drawn by the
+  # base revision (b81c67265, the state in private memory) and by the checkout in alternation
+  # (gpu/ci/measure_ab.sh), each its own process.
+  - name: drawer-measure-arrows-ab
+    setup: false
+    on: [dispatch]
+    run: >-
+      bash gpu/ci/measure_ab.sh arrows-ab b81c67265fc005502f901352a84f7e44b1d88f72 arrows
+      --frames 0,50,100 --sizes 1920x1080 --arms exact --reps 1 --control none
+    timeout: 300

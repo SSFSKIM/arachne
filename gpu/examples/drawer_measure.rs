@@ -6,8 +6,9 @@
 //!         [--official <name>=<file.xf>]... [--frames 0,50,100] [--sizes 854x480,1920x1080]
 //!         [--control <frame>:<width>x<height>] [--kit] [--kit-sizes own,480x270] [--stress]
 //!         [--arms exact,approximate] [--threads 2] [--reps 3] [--only <prefix>]...
-//!         [--contract] [--sweep] [--conservative] [--pin-only] [--expect-revision <sha>]
-//!         [--expect-pin <json>] [--expect-affinity <cpus>]
+//!         [--contract] [--sweep] [--conservative] [--bound-cost] [--bound-depths 118,228,512]
+//!         [--depth-probe] [--pin-only] [--expect-revision <sha>] [--expect-pin <json>]
+//!         [--expect-affinity <cpus>]
 //!
 //! It prints first the pin it observes and the revision it was built at, then the device's report
 //! (adapter, driver, features, limits, downlevel flags) and the CPUs it may run on, and refuses
@@ -47,6 +48,19 @@
 //! draws each frame's mesh triangles as the drawer's boxes and with native conservative
 //! rasterisation on a bench device of their own (`arachne_gpu::bench::conservative`), or records
 //! the reading unavailable by name.
+//! `--bound-cost` prices the resolve's loop bound against the rule that sets it
+//! (`arachne_gpu::drawer::LOOP_BOUND`): one tile drawn whole with every pixel at the ordinary
+//! depth, and for each of `--bound-depths` the same tile with one pixel at that depth and that
+//! pixel alone; at the bound also the pixel's planes a few steps of the plane grid apart, fanned
+//! about its centre so that its leaves meet a crossing (the leaves' rank through cycles), and laid
+//! over one order point each so that its orders are weak and no one order (the rank's pick loop run
+//! to its end, in the colour and the leaves, and the leaves' placement). Each bound case also times
+//! the reported draw (the leaves), and reports what its deep pixel's ranks did, counted from a
+//! traced draw outside the timed ones: only a trace draws with the resolve that counts, whose frame
+//! must equal the timed draws'. `--depth-probe` gives each official frame the exact arm drew a
+//! synthetic depth probe: one see-through pixel of the frame's deepest count drawn alone in a tile,
+//! beside the same draw of one fragment (a reference draw). It is not the frame's own deepest
+//! pixel, whose resolve is not timed apart.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -55,6 +69,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use arachne_core::composite::SAMPLE_OFFSETS;
 use arachne_core::depth::PLANE_GRID;
 use arachne_core::prepared::PreparedData;
 use arachne_core::probes;
@@ -68,7 +83,8 @@ const USAGE: &str = "usage: drawer_measure --door software|gpu --out <dir> [--co
                      [--sizes 854x480,1920x1080] [--control <frame>:<w>x<h>] [--kit] \
                      [--kit-sizes own,480x270] [--stress] [--arms exact,approximate] \
                      [--threads 2] [--reps 3] [--only <prefix>]... [--contract] [--sweep] \
-                     [--conservative] [--pin-only] [--expect-revision <sha>] \
+                     [--conservative] [--bound-cost] [--bound-depths 118,228,512] \
+                     [--depth-probe] [--pin-only] [--expect-revision <sha>] \
                      [--expect-pin <json>] [--expect-affinity <cpus>]";
 
 /// The bindings the frame's batches are packed again at (`Tuning::probe_bindings`).
@@ -108,6 +124,9 @@ struct Options {
     only: Vec<String>,
     contract: bool,
     sweep: bool,
+    bound_cost: bool,
+    bound_depths: Vec<u32>,
+    depth_probe: bool,
     pin_only: bool,
     expect_revision: Option<String>,
     expect_pin: Option<String>,
@@ -142,6 +161,9 @@ fn options() -> Result<Options, String> {
         only: Vec::new(),
         contract: false,
         sweep: false,
+        bound_cost: false,
+        bound_depths: vec![118, 228, arachne_gpu::drawer::LOOP_BOUND],
+        depth_probe: false,
         pin_only: false,
         expect_revision: None,
         expect_pin: None,
@@ -226,6 +248,14 @@ fn options() -> Result<Options, String> {
             "--only" => o.only.push(value()?),
             "--contract" => o.contract = true,
             "--sweep" => o.sweep = true,
+            "--bound-cost" => o.bound_cost = true,
+            "--bound-depths" => {
+                o.bound_depths = value()?
+                    .split(',')
+                    .map(|d| d.parse::<u32>().map_err(|e| format!("--bound-depths {d}: {e}")))
+                    .collect::<Result<_, _>>()?
+            }
+            "--depth-probe" => o.depth_probe = true,
             "--pin-only" => o.pin_only = true,
             "--expect-revision" => o.expect_revision = Some(value()?),
             "--expect-pin" => o.expect_pin = Some(value()?),
@@ -858,6 +888,22 @@ impl Run {
                 }
             };
             let ours = drawer_leaves(&reported.leaves);
+            // A bound case also times the reported draw (its leaves' placement runs only there).
+            // The frame drew once: a lap of it that does not is the harness's failure.
+            let mut reported_timings = Vec::new();
+            if case.group == "bound" {
+                for _ in 0..reps {
+                    let t = Instant::now();
+                    match drawer.draw_reported(&data) {
+                        Ok(r) => reported_timings
+                            .push(json!({"wall_s": secs(t.elapsed()), "stats": stats_json(&r.drawn.stats)})),
+                        Err(e) => {
+                            failed.push(format!("{} {name}: a timed reported lap: {e}", case.name));
+                            reported_timings.push(json!({"error": e.to_string()}))
+                        }
+                    }
+                }
+            }
             let mut timings = Vec::new();
             for _ in 0..reps {
                 let t = Instant::now();
@@ -916,6 +962,68 @@ impl Run {
                 }
             }
             let (compared, apart, first) = leaves_apart(core, &ours, &drawn.flags, w);
+            // A bound case's deepest pixel by the core's leaves: how many, how the drawer resolved
+            // it (1 fast, 2 coverage, 3 sample), and whether its leaves meet a crossing.
+            let deep_pixel = (case.group == "bound").then(|| {
+                let mut per: HashMap<(u32, u32), u32> = HashMap::new();
+                for row in core {
+                    *per.entry((row[0], row[1])).or_default() += 1;
+                }
+                let (&(x, y), &leaves) = per.iter().max_by_key(|(at, n)| (**n, std::cmp::Reverse(**at)))?;
+                let p = (y * w + x) as usize;
+                let crossing = ours.iter().any(|r| r[0] == x && r[1] == y && r[4] & CROSSING != 0);
+                Some(json!({"x": x, "y": y, "core_leaves": leaves, "resolve": drawn.resolves[p],
+                            "crossing": crossing}))
+            }).flatten();
+            // What the deep pixel's own resolve did in its ranks, from a traced draw outside the
+            // timed ones: which of the rank's paths the case reaches, counted. Only the trace's
+            // resolve counts (the timed draws' does not), so its frame must be theirs.
+            let mut deep_pixel = deep_pixel;
+            if let Some(deep) = deep_pixel.as_mut()
+                && let (Some(x), Some(y)) = (deep["x"].as_u64(), deep["y"].as_u64())
+            {
+                let (x, y) = (x as u32, y as u32);
+                match drawer.draw_resolve_traced(&data, [x, y, x + 1, y + 1]) {
+                    Ok((counted, traced)) => {
+                        if counted.rgba != drawn.rgba
+                            || counted.resolves != drawn.resolves
+                            || counted.flags != drawn.flags
+                        {
+                            return Err(format!(
+                                "{}: the trace's counting resolve drew another frame than the \
+                                 drawer's own",
+                                case.name
+                            ));
+                        }
+                        let Some(t) = traced.get(&(x, y)) else {
+                            return Err(format!(
+                                "{}: the trace did not trace its deep pixel ({x}, {y})",
+                                case.name
+                            ));
+                        };
+                        let r = t.rank;
+                        if r.calls == 0 {
+                            return Err(format!(
+                                "{}: the trace counted no rank at its deep pixel",
+                                case.name
+                            ));
+                        }
+                        deep["rank"] = json!({"calls": r.calls, "one_order": r.one_order,
+                                              "picks": r.picks, "scans": r.scans,
+                                              "fallbacks": r.fallbacks,
+                                              "cycle_exits": r.cycle_exits,
+                                              "traced_resolve": t.resolve,
+                                              "same_frame": true});
+                    }
+                    Err(e) if refused_by_drawer(&e) => {
+                        deep["rank"] = json!({"refused": e.to_string()})
+                    }
+                    Err(e) => {
+                        failed.push(format!("{} {name}: the deep pixel's trace: {e}", case.name));
+                        deep["rank"] = json!({"error": e.to_string()})
+                    }
+                }
+            }
             write_bytes(&file(format!("{name}.rgba").as_str()), &drawn.rgba)?;
             write_bytes(&file(format!("{name}.flags").as_str()), &drawn.flags)?;
             write_leaves(&file(format!("{name}.leaves").as_str()), &ours)?;
@@ -924,6 +1032,8 @@ impl Run {
                 json!({
                     "reported": {"wall_s": secs(wall), "stats": stats_json(&drawn.stats)},
                     "timings": timings,
+                    "reported_timings": reported_timings,
+                    "deep_pixel": deep_pixel,
                     "resolves_apart": resolves_apart,
                     "leaves": ours.len(),
                     "leaf_pixels_compared": compared,
@@ -998,6 +1108,20 @@ impl Run {
             };
         }
 
+        // The synthetic depth probe: a see-through pixel of the frame's deepest count resolved
+        // alone, beside a reference draw of one fragment. The exact arm drew the frame, so a probe
+        // that does not draw is the harness's failure.
+        let deepest = record["arms"]["exact"]["reported"]["stats"]["deepest"].as_u64();
+        if self.o.depth_probe && case.group == "official" && let Some(depth) = deepest {
+            record["depth_probe"] = match self.depth_probe(depth as u32) {
+                Ok(row) => row,
+                Err(e) => {
+                    failed.push(format!("{} the depth probe: {e}", case.name));
+                    json!({"depth": depth, "error": e})
+                }
+            };
+        }
+
         let cluster = 0.0002 * f64::from(w) * f64::from(h);
         let control = match (&core, case.control) {
             (Some(core), true) => control_object(core, &objects, cluster),
@@ -1032,6 +1156,37 @@ impl Run {
         let drawn = core.is_some();
         self.failures.extend(failed);
         self.finish(&case.name, record, started, drawn)
+    }
+
+    /// One see-through pixel of `depth` fragments alone in a tile (`deep_pixel`), and the same
+    /// draw of a single fragment (the reference): each the exact arm's median of `--reps` draws (at
+    /// least three) after one untimed draw, the read-back's wait included.
+    fn depth_probe(&mut self, depth: u32) -> Result<Value, String> {
+        let reps = self.o.reps.max(3);
+        let mut row = json!({"depth": depth});
+        for (key, d) in [("probe", depth), ("reference", 1)] {
+            let data = deep_pixel(0, d, Deep::Apart)?
+                .prepared(BOUND_TILE, BOUND_TILE)
+                .map_err(|e| format!("the depth probe's pixel of {d}: {e}"))?
+                .export();
+            let drawer = self.drawer(BOUND_TILE, BOUND_TILE)?;
+            drawer.set_arm(Arm::Exact);
+            let mut times = Vec::new();
+            for _ in 0..=reps {
+                let t = Instant::now();
+                let drawn = drawer.draw_data(&data).map_err(|e| format!("the depth probe's pixel of {d}: {e}"))?;
+                if drawn.stats.deepest != d {
+                    return Err(format!("the depth probe's pixel holds {}, not {d}", drawn.stats.deepest));
+                }
+                times.push(secs(t.elapsed()));
+            }
+            // The first draw of a drawer pays its lazy compiles; it is not one of the reps.
+            times.remove(0);
+            let mut sorted = times.clone();
+            sorted.sort_by(f64::total_cmp);
+            row[key] = json!({"depth": d, "median_s": sorted[sorted.len() / 2], "times_s": times});
+        }
+        Ok(row)
     }
 
     /// Writes the case's record, runs the comparison, deletes the frames and leaves.
@@ -1748,6 +1903,134 @@ fn stress() -> Result<Vec<(String, u32, u32, Stream)>, String> {
     Ok(out)
 }
 
+/// The side of the drawer's tile, which the loop bound's rule is stated against
+/// (`LOOP_BOUND = TILE * ORDINARY_DEPTH`).
+const BOUND_TILE: u32 = arachne_gpu::drawer::LOOP_BOUND / arachne_gpu::drawer::ORDINARY_DEPTH;
+
+/// How a deep pixel's own triangles lie.
+#[derive(Clone, Copy, PartialEq)]
+enum Deep {
+    /// On parallel planes well apart: one order, read in the 32-bit tier.
+    Apart,
+    /// On parallel planes a few steps of the plane grid apart: the exact tier decides the pairs
+    /// the 32-bit tier leaves open (some of them, not every one).
+    Near,
+    /// Each through the pixel's centre at one depth, tilted toward its own direction of a full
+    /// turn: at each order point one order, but the order points each pair is in front at
+    /// disagree, so its leaves meet a crossing (and their placement loop is skipped); the pixel's
+    /// rank in the colour stops at its first strong cycle.
+    Fan,
+    /// Each over one order point alone, in runs of consecutive draw order per point, nearer the
+    /// later drawn, but for one triple whose depth goes against the draw order: two fragments
+    /// share no order point, so their order is weak (the later drawn in front), and the triple
+    /// makes the pixel's orders no one order, with no strong cycle. The rank's pick loop then runs
+    /// to the end, each candidate's scan finding its blocker (a later fragment of its own point)
+    /// late in what is left: cubic, without the early exit of a strong cycle; the leaves' rank and
+    /// placement likewise, with no crossing.
+    Weak,
+}
+
+/// One tile's frame, seen from straight above: `ordinary` see-through triangles at parallel
+/// planes well apart, each covering the whole tile (each pixel then holds `ordinary` fragments),
+/// and `deep` see-through triangles inside one pixel alone, each covering some of its order
+/// points, laid as `kind` says. The deep pixel holds `ordinary + deep`.
+fn deep_pixel(ordinary: u32, deep: u32, kind: Deep) -> Result<Stream, String> {
+    let side = BOUND_TILE;
+    let view = probes::view(side, side, 0.0, -90f64.to_radians());
+    let focal = 20.0;
+    // The world's units of one pixel at the plane through the origin, and the centre of the pixel
+    // right of and below the frame's centre (which lies on a pixel corner).
+    let unit = view.frame_width / f64::from(side);
+    let centre = [0.5 * unit, -0.5 * unit];
+    let tri = |slot: u32, corners: [[f64; 3]; 3]| {
+        let shape = Shape::new(ShapeData::Mesh {
+            positions: corners.to_vec(),
+            triangles: vec![[0, 1, 2]],
+            normals: None,
+        });
+        let c = f64::from(slot % 7) / 7.0;
+        let record = probes::mesh_record(slot, &shape, [c, 1.0 - c, 0.5, 0.3], false);
+        (shape, record)
+    };
+    let mut items = Vec::new();
+    for k in 0..ordinary {
+        let z = -0.95 + 1.9 * f64::from(k) / f64::from(ordinary.max(2) - 1);
+        let slot = items.len() as u32 + 1;
+        items.push(tri(slot, [[-8.0, -8.0, z], [24.0, -8.0, z], [-8.0, 24.0, z]]));
+    }
+    // Each small triangle's corners lie at most 0.48 of a pixel from the pixel's centre once
+    // projected (each corner scaled back by the projection's factor at its own depth).
+    let step = match kind {
+        Deep::Near => 3.0 * PLANE_GRID,
+        _ => 1.8 / f64::from(deep.max(1)),
+    };
+    for i in 0..deep {
+        let turn = std::f64::consts::TAU * f64::from(i) / f64::from(deep.max(1));
+        let (c, s) = (libm::cos(turn), libm::sin(turn));
+        let depth = |dx: f64, dy: f64| match kind {
+            // A slope of 0.05 world units a pixel, toward the triangle's own direction.
+            Deep::Fan => 0.05 * (c * dx + s * dy),
+            // Nearer the later drawn (the camera looks down from +z), but the first of the triple
+            // nearer than its third.
+            Deep::Weak => -0.4 + 0.8 * if i == 0 { 2.5 } else { f64::from(i) } / f64::from(deep.max(1)),
+            _ => -0.9 + step * f64::from(i),
+        };
+        let at = |dx: f64, dy: f64| {
+            let z = depth(dx, dy);
+            let k = unit * (focal - z) / focal;
+            [(centre[0] / unit + dx) * k, (centre[1] / unit + dy) * k, z]
+        };
+        let corners = match kind {
+            Deep::Fan => [at(-0.48, -0.48), at(0.48, -0.48), at(0.0, 0.48)],
+            Deep::Weak => {
+                // Order point `p` at (offset + 1/2) / 16 of a pixel from its centre, y down
+                // (`composite::SAMPLE_OFFSETS`); `at` takes y up.
+                let p = weak_point(i, deep);
+                let o = SAMPLE_OFFSETS[p];
+                let (ox, oy) = ((f64::from(o[0]) + 0.5) / 16.0, -(f64::from(o[1]) + 0.5) / 16.0);
+                [at(ox - 0.04, oy - 0.03), at(ox + 0.04, oy - 0.03), at(ox, oy + 0.04)]
+            }
+            _ => [at(-0.4, -0.35), at(0.4, -0.35), at(0.0, 0.45)],
+        };
+        let slot = items.len() as u32 + 1;
+        items.push(tri(slot, corners));
+    }
+    stream_of(view, &items)
+}
+
+/// `Deep::Weak`'s order point for its `i`-th of `count` fragments: the triple first (points 15,
+/// 14, 15), then runs of consecutive fragments, one run a point.
+fn weak_point(i: u32, count: u32) -> usize {
+    match i {
+        0 | 2 => 15,
+        1 => 14,
+        _ => ((i - 3) as usize * 16) / (count.max(4) - 3) as usize,
+    }
+}
+
+/// The loop bound's price: the ordinary tile (every pixel at [`ORDINARY_DEPTH`]); for each depth
+/// of `--bound-depths`, the same tile with one pixel at that depth (`tile-deep-<d>`) and that
+/// pixel alone (`pixel-alone-<d>`); and at the bound, the deep pixel's planes a few steps of the
+/// plane grid apart (`tile-deep-near-<N>`), fanned (`tile-deep-fan-<N>`, `pixel-alone-fan-<N>`)
+/// and weak (`tile-deep-weak-<N>`, `pixel-alone-weak-<N>`): see [`Deep`].
+fn bound_cost(depths: &[u32]) -> Result<Vec<(String, Stream)>, String> {
+    use arachne_gpu::drawer::{LOOP_BOUND, ORDINARY_DEPTH};
+    let mut out = vec![("tile-ordinary".to_string(), deep_pixel(ORDINARY_DEPTH, 0, Deep::Apart)?)];
+    for &d in depths {
+        let extra = d.saturating_sub(ORDINARY_DEPTH);
+        out.push((format!("tile-deep-{d}"), deep_pixel(ORDINARY_DEPTH, extra, Deep::Apart)?));
+        out.push((format!("pixel-alone-{d}"), deep_pixel(0, d, Deep::Apart)?));
+    }
+    let n = LOOP_BOUND;
+    let extra = n - ORDINARY_DEPTH;
+    out.push((format!("tile-deep-near-{n}"), deep_pixel(ORDINARY_DEPTH, extra, Deep::Near)?));
+    out.push((format!("tile-deep-fan-{n}"), deep_pixel(ORDINARY_DEPTH, extra, Deep::Fan)?));
+    out.push((format!("pixel-alone-fan-{n}"), deep_pixel(0, n, Deep::Fan)?));
+    out.push((format!("tile-deep-weak-{n}"), deep_pixel(ORDINARY_DEPTH, extra, Deep::Weak)?));
+    out.push((format!("pixel-alone-weak-{n}"), deep_pixel(0, n, Deep::Weak)?));
+    Ok(out)
+}
+
 fn square_points(half: f64) -> Vec<[f64; 3]> {
     let c = [
         [-half, -half, 0.0],
@@ -1981,6 +2264,11 @@ fn run() -> Result<(), String> {
 
     // Every case this run is to draw, before any is drawn.
     let stressed = if run.o.stress { stress()? } else { Vec::new() };
+    let bounded = if run.o.bound_cost {
+        bound_cost(&run.o.bound_depths)?
+    } else {
+        Vec::new()
+    };
     let mut expected: Vec<Value> = Vec::new();
     let mut expect = |run: &Run, name: String, group: &str, control: bool| {
         if run.wanted(&name) {
@@ -2001,6 +2289,9 @@ fn run() -> Result<(), String> {
     }
     for (name, ..) in &stressed {
         expect(&run, format!("stress-{name}"), "stress", false);
+    }
+    for (name, _) in &bounded {
+        expect(&run, format!("bound-{name}"), "bound", false);
     }
     if run.o.kit {
         for probe in probes::all() {
@@ -2037,6 +2328,7 @@ fn run() -> Result<(), String> {
         "only": run.o.only,
         "sweep": run.o.sweep,
         "conservative": run.o.conservative,
+        "depth_probe": run.o.depth_probe,
         "cases": expected,
     });
     write_bytes(
@@ -2072,6 +2364,18 @@ fn run() -> Result<(), String> {
     }
     if run.o.kit {
         kit(&mut run)?;
+    }
+    for (name, stream) in bounded {
+        run.case(Case {
+            name: format!("bound-{name}"),
+            group: "bound",
+            source: name.clone(),
+            frame: 0,
+            stream,
+            width: BOUND_TILE,
+            height: BOUND_TILE,
+            control: false,
+        })?;
     }
     eprintln!("drawer_measure: {} cases", run.written.len());
     if !run.failures.is_empty() {

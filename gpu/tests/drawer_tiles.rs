@@ -35,8 +35,9 @@ fn a_frame_draws_the_same_bytes_in_one_batch_or_many_in_any_arrival_order_and_tw
         for arm in [Arm::Exact, Arm::Approximate] {
             let mut d = drawer(w, h);
             d.set_arm(arm);
+            // At the pool one binding holds: as few batches as the frame's fragments take (one or
+            // two, as the pool record's scratch grows with the loop bound).
             let one = d.draw_data(&core.data).unwrap();
-            assert_eq!(one.stats.batches, 1, "{name} {arm:?}");
             assert_eq!(one.stats.discarded_batches, 0, "{name} {arm:?}");
             let again = d.draw_data(&core.data).unwrap();
             same(&one, &again, &format!("{name} {arm:?}: two calls"));
@@ -52,7 +53,12 @@ fn a_frame_draws_the_same_bytes_in_one_batch_or_many_in_any_arrival_order_and_tw
                 "{name} {arm:?}: {} fragments; {} batches of at most {pool}, {} chunks",
                 one.stats.fragments, many.stats.batches, many.stats.chunks
             );
-            assert!(many.stats.batches > 3, "{name} {arm:?}: {:?}", many.stats);
+            assert!(
+                many.stats.batches > 3 && many.stats.batches > one.stats.batches,
+                "{name} {arm:?}: {:?} against {:?}",
+                many.stats,
+                one.stats
+            );
             if name.starts_with("mesh") {
                 assert!(many.stats.chunks > 1, "{name} {arm:?}: {:?}", many.stats);
             }

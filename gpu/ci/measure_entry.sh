@@ -25,7 +25,8 @@
 # `--only kit-orbit-0` (a kit fixture of meshes: it reaches the raster pipeline, gives the
 # conservative reading or its named absence, and its drawn boxes reconcile with their pixel sum
 # or the summary fails); the arrows pilot `--only official-arrows-50-1920x1080` (no triangles);
-# then the full run with no `--only`.
+# then the full run with no `--only` (the loop bound's price and each official frame's synthetic
+# depth probe included: `--bound-cost --depth-probe`).
 #
 # `<streams dir>` holds spheres.xf, arrows.xf and points.xf with their counts (spheres.json, ...),
 # as gpu/ci/official_streams.sh writes them. Exits nonzero when the tool or the summary found a
@@ -89,6 +90,7 @@ taskset -c 0,1 "$tool" --door gpu --out "$out/cases" \
   --compare "$python $root/gpu/ci/measure_compare.py" \
   --official "spheres=$streams/spheres.xf" --official "arrows=$streams/arrows.xf" \
   --official "points=$streams/points.xf" --contract --kit --stress --sweep --conservative \
+  --bound-cost --depth-probe \
   --threads 2 --expect-revision "$revision" --expect-pin "$pin" --expect-affinity 0-1 "$@" || status=$?
 summary=0
 if [ -f "$out/cases/manifest.json" ]; then
