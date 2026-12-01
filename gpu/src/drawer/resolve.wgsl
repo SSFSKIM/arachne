@@ -71,7 +71,9 @@ override STRIDE: u32 = 12u;
 
 // The most fragments one pixel's resolve holds, N, is the drawer's constant (`LOOP_BOUND`), set
 // at the top of this module when the drawer builds it. A shader's running time must be bounded,
-// so a pixel holding more is refused by name, with its count. N bounds no memory of the
+// so a pixel holding more is refused by name, with its count: a ruled budget of pair work (the
+// pairs are ordered once each), not a bound on the whole resolve, whose rank and leaves' placement
+// are cubic at worst, as the core's are (the drawer's `LOOP_BOUND`). N bounds no memory of the
 // invocation's own: every per-fragment value lives in storage, in regions sized per pool record
 // (the scratch, the rows, the fragment slots), and the resolve's private and function memory is
 // the same at any N (the drawer's unit test measures it as naga lays it out). N is even (a trace

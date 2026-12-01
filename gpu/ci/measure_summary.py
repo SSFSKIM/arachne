@@ -68,6 +68,13 @@ def _sweep(rows: list[dict], batches: int | None) -> dict:
     }
 
 
+def _timed(arm: dict, key: str) -> float | None:
+    """The median of a stage's time over the arm's timed draws (the same draws as its frame
+    time), never the reported first draw's.
+    """
+    return _median([t["stats"][key] for t in arm.get("timings", []) if "stats" in t])
+
+
 def _drawer_frame_times(arm: dict) -> list[float]:
     times = [t["wall_s"] for t in arm.get("timings", []) if "wall_s" in t]
     if not times and "reported" in arm:
@@ -308,20 +315,20 @@ def main() -> int:
                     "binding_for_1_batch_computed_mib": math.ceil(
                         stats["fragments"] * record / MIB
                     ),
-                    "counting_s": stats["counting_s"],
+                    "counting_s": _timed(exact, "counting_s"),
                     "deepest": stats["deepest"],
                     "exact_relations": stats["exact_relations"],
                     "table_bytes": stats["table_bytes"],
                     "frame_s": _median(_drawer_frame_times(exact)),
-                    "upload_s": stats["upload_s"],
-                    "draw_s": stats["draw_s"],
+                    "upload_s": _timed(exact, "upload_s"),
+                    "draw_s": _timed(exact, "draw_s"),
                 }
             )
-        if "floor" in c:
-            row["floor"] = {
-                "depth": c["floor"]["depth"],
-                "deepest_alone_s": c["floor"]["deepest"]["median_s"],
-                "one_alone_s": c["floor"]["one"]["median_s"],
+        if "depth_probe" in c:
+            row["depth_probe"] = {
+                "depth": c["depth_probe"]["depth"],
+                "probe_s": c["depth_probe"]["probe"]["median_s"],
+                "reference_s": c["depth_probe"]["reference"]["median_s"],
             }
         sweep = [x for x in c.get("sweep", []) if "wall_s" in x]
         if len(sweep) >= 2:
@@ -371,14 +378,16 @@ def main() -> int:
                 {
                     "frame_s": _median(times),
                     "frames_s": times,
-                    "draw_s": _median(
+                    "draw_s": _timed(exact, "draw_s"),
+                    "counting_s": _timed(exact, "counting_s"),
+                    "reported_frame_s": _median(
                         [
-                            t["stats"]["draw_s"]
-                            for t in exact.get("timings", [])
-                            if "stats" in t
+                            t["wall_s"]
+                            for t in exact.get("reported_timings", [])
+                            if "wall_s" in t
                         ]
                     ),
-                    "counting_s": stats["counting_s"],
+                    "deep_pixel": exact.get("deep_pixel"),
                     "fragments": stats["fragments"],
                     "deepest": stats["deepest"],
                     "batches": stats["batches"],
@@ -512,24 +521,25 @@ def _markdown(out: dict) -> str:
         lines.append(f"### {name}")
         lines.append("")
         lines.append(
-            "| case | fragments | batches @128 MiB | counting s | deepest | exact relations | frame s"
-            " | floor: deepest alone s | floor: depth 1 alone s | refused |"
+            "| case | fragments | batches @128 MiB | count pass s (its wait included) | deepest | exact relations | frame s"
+            " | synthetic depth probe s | reference draw s | refused |"
         )
         lines.append("|---|---|---|---|---|---|---|---|---|---|")
         for row in x["frames"]:
             lines.append(
                 f"| {row['case']} | {_fmt(row.get('fragments'))} | {_fmt(row.get('batches_at_128_mib'))}"
                 f" | {_fmt(row.get('counting_s'))} | {_fmt(row.get('deepest'))} | {_fmt(row.get('exact_relations'))}"
-                f" | {_fmt(row.get('frame_s'))} | {_fmt(row.get('floor', {}).get('deepest_alone_s'))}"
-                f" | {_fmt(row.get('floor', {}).get('one_alone_s'))} | {row.get('refused', '-')} |"
+                f" | {_fmt(row.get('frame_s'))} | {_fmt(row.get('depth_probe', {}).get('probe_s'))}"
+                f" | {_fmt(row.get('depth_probe', {}).get('reference_s'))} | {row.get('refused', '-')} |"
             )
         if "densest_1080p" in x:
             d = x["densest_1080p"]
             lines.append("")
             lines.append(
                 f"Densest 1080p frame: {d['case']}, {d['fragments']} fragments, {d['batches_at_128_mib']} batches"
-                f" at 128 MiB; a binding of {d['binding_avoiding_extra_batches_mib']} MiB would give 8 or"
-                f" fewer, {d['binding_for_1_batch_mib']} MiB one (computed from the counts, not requested)."
+                f" at 128 MiB; 8 or fewer batches need at least {d['binding_avoiding_extra_batches_mib']} MiB,"
+                f" one at least {d['binding_for_1_batch_mib']} MiB (lower bounds computed from the counts,"
+                f" tile packing ignored; not requested)."
             )
             if d.get("sweep"):
                 lines.append(
@@ -541,15 +551,20 @@ def _markdown(out: dict) -> str:
         lines += [
             f"## The loop bound's price (N = {r['bound']['loop_bound']}, one 64 x 64 tile)",
             "",
-            "| case | frame s (median) | x ordinary | draw s | counting s | fragments | deepest |"
-            " exact relations | verdict | past one | refused |",
-            "|---|---|---|---|---|---|---|---|---|---|---|",
+            "Every column is the median of the same timed draws (the frame alone; the reported"
+            " draw, which also places the leaves, timed apart).",
+            "",
+            "| case | frame s | x ordinary | reported draw s | draw s | count pass s (its wait included)"
+            " | fragments | deepest | exact relations | deep pixel: resolve, crossing | verdict | past one | refused |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
         ]
         for name, row in r["bound"]["rows"].items():
+            deep = row.get("deep_pixel") or {}
             lines.append(
                 f"| {name} | {_fmt(row.get('frame_s'))} | {_fmt(row.get('to_ordinary'), 2)}"
-                f" | {_fmt(row.get('draw_s'))} | {_fmt(row.get('counting_s'))} | {_fmt(row.get('fragments'))}"
-                f" | {_fmt(row.get('deepest'))} | {_fmt(row.get('exact_relations'))} | {_fmt(row.get('verdict'))}"
+                f" | {_fmt(row.get('reported_frame_s'))} | {_fmt(row.get('draw_s'))} | {_fmt(row.get('counting_s'))}"
+                f" | {_fmt(row.get('fragments'))} | {_fmt(row.get('deepest'))} | {_fmt(row.get('exact_relations'))}"
+                f" | {_fmt(deep.get('resolve'))}, {_fmt(deep.get('crossing'))} | {_fmt(row.get('verdict'))}"
                 f" | {_fmt(row.get('past_one'))} | {row.get('refused', '-')} |"
             )
         lines.append("")

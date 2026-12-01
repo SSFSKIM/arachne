@@ -72,14 +72,17 @@ fn resolve_source(n: u32) -> String {
 
 /// The most fragments one pixel's resolve holds (`resolve.wgsl`'s `N`, which the drawer sets
 /// from this constant when it builds the resolve). A shader's running time must be bounded, so a
-/// pixel holding more is refused by name, with its count. The bound is a running time, not a
-/// device limit and not a scene's number: a pixel's worst-case resolve costs no more than the
-/// ordinary resolve of its tile. The resolve's work at a pixel grows with the square of its
-/// fragments (every pair is ordered), so a pixel of `N` costs what a tile of `TILE x TILE` pixels
-/// of [`ORDINARY_DEPTH`] costs when `N^2 <= TILE^2 * ORDINARY_DEPTH^2`, that is
-/// `N = TILE * ORDINARY_DEPTH`. Nothing the resolve keeps per fragment is in its private or function
-/// memory (it is all in storage, per pool record), so the bound sizes no invocation's memory; it
-/// sizes the pool record's scratch ([`SCRATCH_WORDS`]), which a larger bound makes fewer.
+/// pixel holding more is refused by name, with its count. The bound is a ruled budget of pair
+/// work, not a device limit and not a scene's number: one pixel of `N` fragments has as many
+/// pairs to order as a tile of `TILE x TILE` pixels of [`ORDINARY_DEPTH`] has in all, `N^2 =
+/// TILE^2 * ORDINARY_DEPTH^2`, that is `N = TILE * ORDINARY_DEPTH`. It does not bound the
+/// resolve's whole work by a square: the rank (`order::ranked` where weak orders yield or a strong
+/// cycle is broken) rescans what is left at each pick, and the reported draw's placement of leaves
+/// rescans the unplaced at each placement, so both are cubic at worst, as the core's are; the
+/// measurement times a pixel that takes those paths (`drawer_measure --bound-cost`, the fan).
+/// Nothing the resolve keeps per fragment is in its private or function memory (it is all in
+/// storage, per pool record), so the bound sizes no invocation's memory; it sizes the pool
+/// record's scratch ([`SCRATCH_WORDS`]), which a larger bound makes fewer.
 pub const LOOP_BOUND: u32 = tiles::TILE * ORDINARY_DEPTH;
 /// The depth of a pixel of an ordinary frame that [`LOOP_BOUND`] is measured against: 8 covers
 /// the deep tail of ordinary scenes, where 4 is only the average the batches are sized by.
