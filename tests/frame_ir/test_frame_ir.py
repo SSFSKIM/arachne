@@ -435,8 +435,11 @@ def test_drawing_restores_the_shown_states_when_settling_fails():
 
 
 #: Names the read scan finds in extraction's source that are no mobject's:
-#: dictionaries' and deltas' methods, and locals that are arrays or fields.
-_NOT_MOBJECT_READS = frozenset({"set", "update", "remove", "base", "pixel_array"})
+#: dictionaries' and deltas' methods and fields (a delta's ``source``, which
+#: a fluid's source shares a name with), and locals that are arrays or fields.
+_NOT_MOBJECT_READS = frozenset(
+    {"set", "update", "remove", "base", "pixel_array", "source"}
+)
 
 
 def test_every_mobject_read_in_extraction_is_declared():

@@ -19,7 +19,7 @@ from arachne.fields import BakeSource, ChannelSpec, Grid  # noqa: E402
 from arachne.mobject.fields.drawing import _point_value  # noqa: E402
 from arachne.mobject.three_d.coloring import to_bytes  # noqa: E402
 from arachne.quantities import At, PointProbe, value_at  # noqa: E402
-from arachne.routing import route  # noqa: E402
+from arachne.routing.route import capabilities  # noqa: E402
 from arachne.session import Session  # noqa: E402
 from arachne.timeline import admission  # noqa: E402
 
@@ -279,7 +279,7 @@ def test_an_instant_two_frame_rates_share_draws_the_same_bytes(opened):
 def test_a_scene_showing_a_fluid_is_a_cpu_frame(opened):
     session = opened("Shown")
     assert session.route == "cpu"
-    assert route.capabilities(session.record) == {}
+    assert capabilities(session.record) == {}
 
 
 # Drawn by workers
