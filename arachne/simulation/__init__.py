@@ -16,12 +16,17 @@ prefix ``sim.``, which this package owns, in the units it registers here:
 ``u`` (a scene unit), ``u/s``, ``rad``, ``rad/s`` and ``s``. A
 :class:`BodyReadout` (:meth:`World.readout`, :mod:`.readout`) shows one of a
 body's quantities at every frame, and declares which.
+
+A :class:`~.fluid.Fluid` (:mod:`.fluid`) is a small flow in the plane,
+computed whole as it enters the scene and kept as a bake; its summaries are
+named under the prefix ``fluid.``, which that module owns.
 """
 
 from __future__ import annotations
 
 from arachne import quantities
 
+from . import fluid
 from .declaration import (
     Attraction,
     BallJoint,

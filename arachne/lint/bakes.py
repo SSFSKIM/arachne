@@ -64,6 +64,24 @@ _FIXES = {
         " fast, raise the world's angular_speed_limit, strictly below the"
         " solver's cap of 45 degrees a tick."
     ),
+    "flow_non_finite": (
+        "Slow the flow (an inflow's or a wall's speed, the start in motion), raise"
+        " its viscosity or make its cells finer, so that the solver resolves it; a"
+        " flow it does not hold is computed by another program and imported as a"
+        " simulation (a cache)."
+    ),
+    "flow_speed": (
+        "If the flow is meant to reach {value}, declare the fluid's"
+        " speed_limit above that (it is twice the declared reference speed unless"
+        " declared, and a tick's substeps follow it); otherwise slow what drives"
+        " the flow: an inflow's or a wall's speed, or the start in motion."
+    ),
+    "flow_divergence": (
+        "The solver's fixed pressure work did not take this flow's divergence"
+        " under its tolerance, so its picture is not vouched for there: slow the"
+        " flow, raise its viscosity or make its cells finer; or compute it in"
+        " another program and import it as a simulation (a cache)."
+    ),
 }
 
 
@@ -200,10 +218,10 @@ def bake_findings(
                 each.t,
                 each.t,
                 objects=things,
-                message=_message(found, things),
+                message=_message(found, things, each.t),
                 line=play.source_line if play is not None else None,
                 detail=detail,
-                fix=_FIXES.get(str(detail.get("signal")), ""),
+                fix=_fix(detail),
             )
         )
     return out
@@ -253,8 +271,48 @@ def _computing(record: Record, t: Fraction, *, initial: bool) -> PlayRecord | No
     return record.play_at(t)
 
 
-def _message(found: BakeFinding, things: Sequence[FindingObject]) -> str:
+def _fix(detail: Mapping[str, object]) -> str:
+    """The fix line of a finding's signal: a flow's speed names the speed."""
+    signal = str(detail.get("signal"))
+    line = _FIXES.get(signal, "")
+    if signal == "flow_speed":
+        value = detail.get("value")
+        line = line.format(value="that speed" if value is None else f"{value:.6g} u/s")
+    return line
+
+
+def _flow_message(found: BakeFinding, fluid: str, t: Fraction) -> str:
+    """What a flow's finding says: its signal, its value and limit, and
+    when, a finding of the flow's lead before the first row it is kept at.
+    """
     detail = found.detail
+    tick = detail.get("tick")
+    shown = math.floor(t * TICK_RATE)
+    if isinstance(tick, int) and tick < shown:
+        at = (
+            f"in its lead, {shown - tick} ticks before its first row (tick"
+            f" {shown}), the largest the lead saw"
+        )
+    else:
+        at = f"at tick {tick}"
+    signal = detail.get("signal")
+    value, limit = detail.get("value"), detail.get("limit")
+    if signal == "flow_non_finite":
+        return f"{fluid}'s flow went non-finite {at}"
+    if signal == "flow_speed":
+        rose = "rose" if value is None else f"rose to {value:.6g} u/s"
+        return f"{fluid}'s flow {rose} {at}, above its speed_limit of {limit:.6g} u/s"
+    left = "a divergence" if value is None else f"a divergence of {value:.3g}"
+    return (
+        f"{fluid}'s flow kept {left} {at} (its largest, times the cell over the"
+        f" reference speed), above the solver's tolerance of {limit:.3g}"
+    )
+
+
+def _message(found: BakeFinding, things: Sequence[FindingObject], t: Fraction) -> str:
+    detail = found.detail
+    if str(detail.get("signal")).startswith("flow_"):
+        return _flow_message(found, things[0].id, t)
     at = f"at tick {detail.get('tick')}"
     if found.code == "sim.tunnelled":
         a, b = (thing.id for thing in things)
