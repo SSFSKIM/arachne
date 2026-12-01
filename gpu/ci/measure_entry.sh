@@ -39,7 +39,10 @@
 # conservative reading or its named absence, and its drawn boxes reconcile with their pixel sum
 # or the summary fails); the arrows pilot `--only official-arrows-50-1920x1080` (no triangles);
 # then the full run with no `--only` (the loop bound's price and each official frame's synthetic
-# depth probe included: `--bound-cost --depth-probe`).
+# depth probe included: `--bound-cost --depth-probe`). Other streams (a mounted directory of their
+# own) are forwarded as `--stream <name>=<file>` with `--stream-frames <n>` and drawn alone with
+# `--only official-<name>`: outside the scale scenes' contract, their frames spread over each
+# stream, each file's sha256 printed here and kept in the manifest.
 #
 # `<streams dir>` holds spheres.xf, arrows.xf and points.xf with their counts (spheres.json, ...),
 # as gpu/ci/official_streams.sh writes them. Exits nonzero when the tool or the summary found a
@@ -70,12 +73,20 @@ if [ "${1:-}" = --diag ]; then
 fi
 # The checked provenance is this wrapper's to set: a forwarded argument may not replace the
 # revision, the admitted pin, the door, the CPUs, the core's two threads, or where the run writes.
+# A forwarded `--stream <name>=<file>` (a stream outside the scale scenes' contract) is hashed below
+# beside the scale streams.
+extra=()
+previous=
 for arg in "$@"; do
   case $arg in
     --expect-revision|--expect-pin|--expect-affinity|--admitted|--door|--threads|--out|--compare)
       echo "measure_entry: $arg is set by this wrapper and may not be forwarded" >&2
       exit 2 ;;
   esac
+  if [ "$previous" = --stream ]; then
+    extra+=("${arg#*=}")
+  fi
+  previous=$arg
 done
 if [ -e "$out" ] && [ -n "$(ls -A "$out")" ]; then
   echo "measure_entry: $out is not empty; each run writes into a directory of its own" >&2
@@ -102,7 +113,7 @@ nproc --all
 lscpu || cat /proc/cpuinfo
 cpu_model=$(awk -F': *' '/^model name/ { print $2; exit }' /proc/cpuinfo || true)
 echo "CPU: ${cpu_model:-unknown}, $(nproc --all) CPUs"
-sha256sum "$streams"/*.xf
+sha256sum "$streams"/*.xf ${extra[@]+"${extra[@]}"}
 status=0
 # One compile's reading as a JSON line: the tool's, with its exit and the driver's cache bytes.
 merge='

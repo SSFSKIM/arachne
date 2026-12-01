@@ -4,6 +4,7 @@
 //!
 //!     drawer_measure --door software|gpu --out <dir> [--compare <command>] [--keep]
 //!         [--official <name>=<file.xf>]... [--frames 0,50,100] [--sizes 854x480,1920x1080]
+//!         [--stream <name>=<file.xf>]... [--stream-frames 20]
 //!         [--control <frame>:<width>x<height>] [--kit] [--kit-sizes own,480x270] [--stress]
 //!         [--arms exact,approximate] [--threads 2] [--reps 3] [--only <prefix>]...
 //!         [--contract] [--sweep] [--conservative] [--bound-cost] [--bound-depths 118,228,512]
@@ -39,7 +40,11 @@
 //!
 //! `--official <name>=<file>` reads an XF file of a scale scene (`benchmarks/scale/run.py --save`)
 //! and its counts beside it (`<name>.json`); `--contract` checks each against the fixture contract
-//! of the scale scenes and writes `contract.json`. `--kit` draws every frame of every fixture of
+//! of the scale scenes and writes `contract.json`. `--stream <name>=<file>` reads any other XF
+//! stream, outside that contract and without counts, drawn as an official stream is (its cases
+//! `official-<name>-<frame>-<w>x<h>`, no control) at `--stream-frames` frames spread evenly over
+//! its own frames, the first and the last among them; the manifest records each such stream's
+//! frames and its file's sha256. `--kit` draws every frame of every fixture of
 //! the parity kit (`arachne_core::probes::all`) at its own size and at the `--kit-sizes` given;
 //! `--stress` the stress streams. `--sweep` draws each official 1080p frame again with the pool
 //! at a half and a quarter of the binding, for the cost of a batch. Every case drawn by the exact
@@ -80,6 +85,7 @@ use serde_json::{Value, json};
 
 const USAGE: &str = "usage: drawer_measure --door software|gpu --out <dir> [--compare <command>] \
                      [--keep] [--official <name>=<file.xf>]... [--frames 0,50,100] \
+                     [--stream <name>=<file.xf>]... [--stream-frames 20] \
                      [--sizes 854x480,1920x1080] [--control <frame>:<w>x<h>] [--kit] \
                      [--kit-sizes own,480x270] [--stress] [--arms exact,approximate] \
                      [--threads 2] [--reps 3] [--only <prefix>]... [--contract] [--sweep] \
@@ -113,6 +119,9 @@ struct Options {
     keep: bool,
     official: Vec<(String, PathBuf)>,
     frames: Vec<usize>,
+    /// Streams outside the scale scenes' contract, and the frames drawn of each.
+    streams: Vec<(String, PathBuf)>,
+    stream_frames: usize,
     sizes: Vec<(u32, u32)>,
     control: Option<(usize, (u32, u32))>,
     kit: bool,
@@ -150,6 +159,8 @@ fn options() -> Result<Options, String> {
         keep: false,
         official: Vec::new(),
         frames: vec![0, 50, 100],
+        streams: Vec::new(),
+        stream_frames: 20,
         sizes: vec![(854, 480), (1920, 1080)],
         control: Some((50, (854, 480))),
         kit: false,
@@ -195,6 +206,18 @@ fn options() -> Result<Options, String> {
                     .split_once('=')
                     .ok_or_else(|| format!("--official {v}: not <name>=<file>"))?;
                 o.official.push((name.to_string(), PathBuf::from(file)));
+            }
+            "--stream" => {
+                let v = value()?;
+                let (name, file) = v
+                    .split_once('=')
+                    .ok_or_else(|| format!("--stream {v}: not <name>=<file>"))?;
+                o.streams.push((name.to_string(), PathBuf::from(file)));
+            }
+            "--stream-frames" => {
+                o.stream_frames = value()?
+                    .parse()
+                    .map_err(|e| format!("--stream-frames: {e}"))?
             }
             "--frames" => {
                 o.frames = value()?
@@ -268,6 +291,19 @@ fn options() -> Result<Options, String> {
     o.out = out.ok_or(USAGE)?;
     if o.threads == 0 {
         return Err("--threads must be at least 1".into());
+    }
+    if !o.streams.is_empty() && o.stream_frames == 0 {
+        return Err("--stream-frames must be at least 1".into());
+    }
+    let mut names: Vec<&str> = o
+        .official
+        .iter()
+        .chain(&o.streams)
+        .map(|(n, _)| n.as_str())
+        .collect();
+    names.sort_unstable();
+    if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
+        return Err(format!("the stream name {} is given twice", w[0]));
     }
     Ok(o)
 }
@@ -1586,6 +1622,75 @@ fn official(run: &mut Run, name: &str, file: &Path) -> Result<Value, String> {
     Ok(checked)
 }
 
+/// `count` frames of a stream of `total`, spread evenly, its first and last among them (every
+/// frame when it has no more than `count`).
+pub(crate) fn spread(total: usize, count: usize) -> Vec<usize> {
+    if total <= count {
+        return (0..total).collect();
+    }
+    if count == 1 {
+        return vec![0];
+    }
+    let mut out: Vec<usize> = (0..count).map(|k| k * (total - 1) / (count - 1)).collect();
+    out.dedup();
+    out
+}
+
+/// A stream outside the scale scenes' contract (`--stream`), read before any case is drawn: its
+/// deltas, the frames drawn of it, and its file's sha256.
+struct Extra {
+    name: String,
+    deltas: Vec<Delta>,
+    frames: Vec<usize>,
+    sha256: String,
+}
+
+fn extra(name: &str, file: &Path, count: usize) -> Result<Extra, String> {
+    let bytes = fs::read(file).map_err(|e| format!("--stream {name}: {e}"))?;
+    let deltas = wire::read_file(file).map_err(|e| format!("--stream {name}: {e}"))?;
+    if deltas.is_empty() {
+        return Err(format!("--stream {name}: no frame"));
+    }
+    Ok(Extra {
+        name: name.to_string(),
+        frames: spread(deltas.len(), count),
+        deltas,
+        sha256: arachne_gpu::bench::hex_digest(&bytes),
+    })
+}
+
+/// An `--stream`'s frames drawn at each size, as an official stream's are (no control).
+fn extra_cases(run: &mut Run, s: &Extra) -> Result<(), String> {
+    let mut stream = Stream::new();
+    let mut next = 0;
+    for &frame in &s.frames {
+        while next <= frame {
+            stream
+                .apply(&s.deltas[next])
+                .map_err(|e| format!("{}: frame {next}: {e}", s.name))?;
+            next += 1;
+        }
+        for &(w, h) in &run.o.sizes.clone() {
+            let name = format!("official-{}-{frame}-{w}x{h}", s.name);
+            if !run.wanted(&name) {
+                continue;
+            }
+            let at = resized(&stream, w, h)?;
+            run.case(Case {
+                name,
+                group: "official",
+                source: s.name.clone(),
+                frame,
+                stream: at,
+                width: w,
+                height: h,
+                control: false,
+            })?;
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // The parity kit's fixtures.
 
@@ -2263,6 +2368,12 @@ fn run() -> Result<(), String> {
     }
 
     // Every case this run is to draw, before any is drawn.
+    let extras: Vec<Extra> = run
+        .o
+        .streams
+        .iter()
+        .map(|(name, file)| extra(name, file, run.o.stream_frames))
+        .collect::<Result<_, _>>()?;
     let stressed = if run.o.stress { stress()? } else { Vec::new() };
     let bounded = if run.o.bound_cost {
         bound_cost(&run.o.bound_depths)?
@@ -2284,6 +2395,13 @@ fn run() -> Result<(), String> {
                     "official",
                     run.o.control == Some((frame, (w, h))),
                 );
+            }
+        }
+    }
+    for s in &extras {
+        for &frame in &s.frames {
+            for &(w, h) in &run.o.sizes {
+                expect(&run, format!("official-{}-{frame}-{w}x{h}", s.name), "official", false);
             }
         }
     }
@@ -2329,6 +2447,10 @@ fn run() -> Result<(), String> {
         "sweep": run.o.sweep,
         "conservative": run.o.conservative,
         "depth_probe": run.o.depth_probe,
+        "streams": extras.iter()
+            .map(|s| json!({"name": s.name, "frames_total": s.deltas.len(), "frames": s.frames,
+                            "sha256": s.sha256}))
+            .collect::<Vec<_>>(),
         "cases": expected,
     });
     write_bytes(
@@ -2341,6 +2463,9 @@ fn run() -> Result<(), String> {
     let mut contracts = Vec::new();
     for (name, file) in run.o.official.clone() {
         contracts.push(official(&mut run, &name, &file)?);
+    }
+    for s in &extras {
+        extra_cases(&mut run, s)?;
     }
     if run.o.contract {
         write_bytes(

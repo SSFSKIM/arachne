@@ -1916,6 +1916,16 @@ fn fs() -> @location(0) vec4<u32> {
     }
 
     #[test]
+    fn a_stream_s_frames_are_spread_over_it_first_and_last_among_them() {
+        let f = measure::spread(667, 20);
+        assert_eq!(f.len(), 20);
+        assert_eq!((f[0], f[19]), (0, 666));
+        assert!(f.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(measure::spread(10, 20), (0..10).collect::<Vec<_>>());
+        assert_eq!(measure::spread(475, 1), vec![0]);
+    }
+
+    #[test]
     fn a_split_draw_s_passes_fall_into_their_steps() {
         for (name, step) in [
             ("upload (CPU: the tables packed, buffers made and written)", "upload"),
