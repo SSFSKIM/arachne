@@ -68,10 +68,14 @@ FLOW: dict[tuple[str, str], str] = {
         "2db5493e7ba636f4e2e7602ea1f66b77a4c48ae242a9083ee2c1cd2a123b6bab"
     ),
 }
-#: What the committed scene's bake finds, each ``[signal, row, tick]``: a
-#: flow judged as a world's is, at the rise of each value over its limit.
+#: What the committed scene's bake finds, each ``[signal, row, tick, value,
+#: limit]``: a flow judged as a world's is, at the rise of each value over its
+#: limit. Both are of the lead, the first two ticks of its start from rest.
 FOUND: dict[tuple[str, str], list[list[object]]] = {
-    ("LiteralFlow", NAME): [["flow_speed", 0, -15], ["flow_divergence", 0, -14]],
+    ("LiteralFlow", NAME): [
+        ["flow_speed", 0, -15, None, 2.0],
+        ["flow_divergence", 0, -14, None, 0.0],
+    ],
 }
 
 
@@ -154,7 +158,14 @@ def _fluid(session: Session, scene: str) -> dict[str, Any]:
         },
         "findings": len(occurrence.findings),
         "found": [
-            [f.detail["signal"], f.row, f.detail["tick"]] for f in occurrence.findings
+            [
+                f.detail["signal"],
+                f.row,
+                f.detail["tick"],
+                f.detail["value"],
+                f.detail["limit"],
+            ]
+            for f in occurrence.findings
         ],
         "detail": {
             "fields": [[name, repr(value)] for name, value in _fields(made)],
