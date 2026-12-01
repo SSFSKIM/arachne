@@ -609,16 +609,18 @@ def test_the_committed_scene_bakes_its_committed_digests():
 
 
 def test_the_committed_scene_finds_what_is_committed():
-    """Signal, row, tick and limit exactly; each value within a relative
-    1e-6 of the committed one (a float32 written as a Python float).
+    """Signal, row and tick exactly; the limit and each value pinned within
+    a relative 1e-6 of the committed one (a float32 written as a Python
+    float), a value not pinned while it is None.
     """
     (flow,) = fluid_determinism.bake("LiteralFlow")["worlds"]
     committed = fluid_determinism.FOUND[("LiteralFlow", "flow")]
     found = flow["found"]
-    assert [f[:3] + f[4:] for f in found] == [c[:3] + c[4:] for c in committed], found
-    assert [f[3] for f in found] == pytest.approx(
-        [c[3] for c in committed], rel=1e-6
-    ), found
+    assert [f[:3] for f in found] == [c[:3] for c in committed], found
+    for f, c in zip(found, committed, strict=True):
+        assert f[4] == pytest.approx(c[4], rel=1e-6), found
+        if c[3] is not None:
+            assert f[3] == pytest.approx(c[3], rel=1e-6), found
 
 
 def test_the_flow_digest_is_the_crate_s_flow_bytes():

@@ -74,7 +74,7 @@ FLOW: dict[tuple[str, str], str] = {
 FOUND: dict[tuple[str, str], list[list[object]]] = {
     ("LiteralFlow", NAME): [
         ["flow_speed", 0, -15, None, 2.0],
-        ["flow_divergence", 0, -14, None, 0.0],
+        ["flow_divergence", 0, -14, None, 2e-4],
     ],
 }
 

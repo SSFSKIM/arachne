@@ -344,6 +344,27 @@ class Measured(Scene):
         self.wait(2)
 
 
+def literal_flow() -> Fluid:
+    """The fluid of :class:`LiteralFlow`."""
+    flow = Fluid(
+        (-4, 4),
+        (-2, 2),
+        cell=0.0625,
+        viscosity=0.00390625,
+        speed=1.0,
+        length=0.5,
+        duration=5,
+        lead=0.25,
+        left=Inflow(1.0, dye=[(-0.5, 0.0, 1.0), (0.0, 0.5, 0.5)]),
+        right=Outflow(),
+        bottom=Slip(),
+        top=Wall(0.25),
+    )
+    flow.obstacle(BoxShape(0.5, 0.75, at=(-2.0, 0.125), angle=0.25))
+    flow.dye(HullShape([(0.5, -1.5), (1.5, -1.5), (1.0, -0.75)]), value=0.25)
+    return flow
+
+
 class LiteralFlow(Scene):
     """The committed scene of the fluid's determinism: a stream past a box,
     dye in bands and in a triangle, a lead of a quarter second and 5 s of
@@ -352,22 +373,6 @@ class LiteralFlow(Scene):
     """
 
     def construct(self):
-        flow = Fluid(
-            (-4, 4),
-            (-2, 2),
-            cell=0.0625,
-            viscosity=0.00390625,
-            speed=1.0,
-            length=0.5,
-            duration=5,
-            lead=0.25,
-            left=Inflow(1.0, dye=[(-0.5, 0.0, 1.0), (0.0, 0.5, 0.5)]),
-            right=Outflow(),
-            bottom=Slip(),
-            top=Wall(0.25),
-        )
-        flow.obstacle(BoxShape(0.5, 0.75, at=(-2.0, 0.125), angle=0.25))
-        flow.dye(HullShape([(0.5, -1.5), (1.5, -1.5), (1.0, -0.75)]), value=0.25)
-        MADE["flow"] = flow
+        MADE["flow"] = flow = literal_flow()
         self.add(flow)
         self.wait(5)
