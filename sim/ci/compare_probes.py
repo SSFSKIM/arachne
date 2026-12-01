@@ -62,8 +62,10 @@ def main() -> None:
         values = {s: outputs[s].get(fluid) for s in SYSTEMS}
         if None in values.values() or len(set(values.values())) != 1:
             missing = [s for s, v in values.items() if v is None]
-            print(f"probe: {fluid} is not the same on all three systems"
-                  + (f" (missing on {', '.join(missing)})" if missing else ""))
+            print(
+                f"probe: {fluid} is not the same on all three systems"
+                + (f" (missing on {', '.join(missing)})" if missing else "")
+            )
             failed = True
         else:
             print(f"probe: {fluid} is identical on all three systems")
