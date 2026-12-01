@@ -957,9 +957,8 @@ fn lid(limit: f32, tolerance: f32, lead: u32) -> Spec {
     }
 }
 
-/// The lid's speed and divergence at each tick, from the declaration, read as it steps.
-/// The largest speed and the divergence at the declaration and after each of `ticks` ticks,
-/// stepped by hand: with `lead`, a lead's start ramp, without, none.
+/// The lid's speed and divergence at each tick, from the declaration, read as it steps; with
+/// `lead`, the lead's start ramp.
 fn readings(ticks: usize, limit: f32, tolerance: f32, lead: u32) -> Vec<(f32, f32)> {
     let mut fl = fluid(lid(limit, tolerance, lead));
     let mut out = vec![(fl.max_speed(), fl.divergence())];
@@ -1319,6 +1318,16 @@ fn a_start_from_rest_brings_its_sides_up_by_a_half_cosine_over_the_lead() {
     for (what, fl) in unramped {
         assert_eq!(fl.ramp_fraction(), 1.0, "{what}");
     }
+
+    // The probe's ramped case starts from rest with a lead past the ramp, so every system
+    // compares the ramp's numbers.
+    let spec = probe::ramped_spec();
+    assert!(spec.velocity.is_none() && spec.lead > START_RAMP);
+    assert_eq!(fluid(spec).ramp_fraction(), 0.0);
+    let n = 32 * 16;
+    // "dye", its row's shape, "velocity", its row's shape, then the numbers.
+    let head = 3 + 2 * 4 + 8 + 3 * 4;
+    assert_eq!(probe::ramped().len(), head + 4 * probe::RAMPED_ROWS * n * 3);
 }
 
 /// A stream switched on from rest at 1 u/s past a box turned 0.25 rad, at a Reynolds number of
@@ -1379,8 +1388,9 @@ fn peak(xs: &[f32], first: i64) -> (f32, i64) {
 
 #[test]
 fn a_stream_switched_on_from_rest_past_a_turned_box_finds_nothing_with_the_start_ramp() {
-    // Its lead and 300 rows (5 s of stay); a ramp of 0 is the impulsive start, the control.
-    let stay = 300;
+    // Its lead and the 301 rows of 5 s of stay (ticks 0 to 300); a ramp of 0 is the impulsive
+    // start, the control.
+    let stay = 5 * 60 + 1;
     let mut found_at = Vec::new();
     for ramp in [0, 8, 15] {
         let mut fl = fluid(switched_on(ramp));
@@ -1423,9 +1433,35 @@ fn a_stream_switched_on_from_rest_past_a_turned_box_finds_nothing_with_the_start
             .1
     };
     assert!(!of(0).is_empty(), "the impulsive start found nothing");
-    assert!(
-        of(START_RAMP).is_empty(),
-        "a ramp of {START_RAMP} found {:?}",
-        of(START_RAMP)
+    // The default is the shorter of the two candidates that finds nothing.
+    let clean = [8, 15].into_iter().find(|&r| of(r).is_empty());
+    assert_eq!(
+        clean,
+        Some(START_RAMP),
+        "the first clean ramp of 8 and 15 is {clean:?}; 8 found {:?}, 15 found {:?}",
+        of(8),
+        of(15)
     );
+}
+
+#[test]
+fn a_ramped_start_s_first_step_moves_its_momentum_at_the_start_s_speeds() {
+    // A lid cavity from rest whose tick is one step: the step's momentum sees the lid at rest,
+    // the start's speed, so nothing moves until the next; a lid that already moved in it would
+    // drive the flow below it at once.
+    let mut spec = lid(0.5, 1.0, START_RAMP);
+    spec.viscosity = 0.001;
+    let mut fl = fluid(spec);
+    assert_eq!(fl.substeps(), 1, "a tick of one step");
+    fl.step();
+    let first = fl.max_speed();
+    fl.step();
+    let second = fl.max_speed();
+    println!(
+        "a ramped lid, one step a tick: largest speed {first} after the first, {second} after \
+         the second, the lid at {} of its speed",
+        fl.ramp_fraction()
+    );
+    assert_eq!(first, 0.0, "the first step moved the flow");
+    assert!(second > 0.0, "the lid never moved the flow");
 }

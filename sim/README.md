@@ -140,9 +140,11 @@ count from row 0).
   set of cells that fluid could enter and not leave, or the reverse, is refused.
 - **A start ramp.** A flow that starts at rest with a lead does not meet its sides at their
   declared speeds at once: every inflow's and wall's speed (and so the outflow's balancing
-  velocity) is brought up from 0 by `(1 - cos(pi t / R')) / 2`, `t` the ticks into the lead,
-  evaluated at each step's end, with `libm`'s pure-Rust `cos` so that every system gets the same
-  bits; `R'` is `START_RAMP` (the settings' `ramp`, 8 ticks) cut to the lead. It is 1 from tick
+  velocity) is brought up from 0 by `(1 - cos(pi t / R')) / 2`, `t` the ticks into the lead at a
+  step's end: a step's momentum is computed at its start's speeds, and its new faces are set and
+  projected at its end's. `libm`'s pure-Rust `cos` gives every system the same bits. `R'` is
+  `START_RAMP` (the settings' `ramp`, 15 ticks, the shorter of 8 and 15 with which the flow below
+  finds nothing) cut to the lead. It is 1 from tick
   `R'` on, so every row of the stay is at the declared speeds. An impulsive start puts potential
   flow round an obstacle's convex corner, where the speed is unbounded: a stream switched on at
   1 u/s past a box turned 0.25 rad found a speed over twice the reference at its projected start,
@@ -330,11 +332,12 @@ their inputs reach none of the calls with a value at which the platform's functi
 differently. That is why two agreeing runs prove
 nothing, and why the audit reads the import list.
 
-Its last line, `fluid 2d`, is the SHA-256 of a fluid's flow bytes: 120 rows of a 32 by 16 flow
-from literal numbers that uses every part a fluid is given (each kind of side, obstacles of each
-shape kind turned, painted dye, a start in motion, a lead). The flow bytes hold no build stamp, so
-the line compares across the two builds `sim-identity` makes and the three systems
+Its line `fluid 2d` is the SHA-256 of a fluid's flow bytes: 120 rows of a 32 by 16 flow from
+literal numbers that uses every part a fluid is given (each kind of side, obstacles of each shape
+kind turned, painted dye, a start in motion, a lead). Its last, `fluid ramp`, is the same flow's
+40 rows started from rest, its lead four ticks past the start ramp, so that the ramp's numbers are
+compared too. The flow bytes hold no build stamp, so the lines compare across the two builds `sim-identity` makes and the three systems
 `sim-probe.yml` runs; the fluid's arithmetic is plain loops of exact operations in one thread,
-with `libm` for the one cosine and sine of a turned shape.
+with `libm` for the cosine and sine of a turned shape and the start ramp's cosine.
 
 Run it with `cargo run --release --locked --example probe` from `sim/`.

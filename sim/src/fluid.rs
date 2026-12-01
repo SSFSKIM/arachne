@@ -44,7 +44,7 @@ pub const CYCLES: u32 = 2;
 pub const DIV_TOL: f32 = 2e-4;
 /// The ticks a start from rest takes to bring its sides' motions up to their declared speeds
 /// (a half-cosine over the lead's first ticks, never past it).
-pub const START_RAMP: u32 = 8;
+pub const START_RAMP: u32 = 15;
 /// The units of the rows: the velocity's and the dye's.
 pub const UNITS: (&str, &str) = ("u/s", "1");
 /// The toolchain, target and target features this crate was compiled with (build.rs).
@@ -776,7 +776,8 @@ pub struct Fluid {
     /// The ticks the sides' motions take to reach their declared speeds: the settings' ramp
     /// cut to the lead for a start from rest, 0 for a start in motion or with no lead.
     ramp: u32,
-    /// The fraction of the declared side speeds the current step is at.
+    /// The fraction of the declared side speeds at the end of the last step, which the next
+    /// step's momentum starts from.
     scale: f32,
 
     u: Vec<f32>,
@@ -1468,7 +1469,7 @@ impl Fluid {
         self.divergence
     }
 
-    /// The fraction of the declared side speeds the last step was at: 0 at a ramped start, 1
+    /// The fraction of the declared side speeds the last step ended at: 0 at a ramped start, 1
     /// once its ramp is over and throughout a flow that is not ramped.
     pub fn ramp_fraction(&self) -> f32 {
         self.scale
@@ -1521,10 +1522,12 @@ impl Fluid {
     pub fn step(&mut self) {
         if !self.broken {
             for m in 0..self.substeps {
-                self.scale = self.ramp_at(m);
+                // The momentum at the step's start, its sides at the start's speeds; the new
+                // faces set and projected at its end's.
                 self.fill_ghosts();
                 self.tendencies();
                 self.predict();
+                self.scale = self.ramp_at(m);
                 self.set_sides();
                 self.project(self.settings.cycles);
                 self.carry_dye();
@@ -1658,8 +1661,8 @@ impl Fluid {
     /// The declaration bytes: everything the fluid was given, in a fixed order (layout
     /// [`DECLARATION_LAYOUT`]): the layout; the cell counts, the cell, the origin; the viscosity,
     /// the reference speed and length, the speed limit; the settings (the substeps, `cfl`,
-    /// `diff`, the cycles, the tolerance); the four sides; each obstacle; each dye region and
-    /// its value; the start in motion, if any; the lead.
+    /// `diff`, the cycles, the tolerance, the start ramp); the four sides; each obstacle; each dye
+    /// region and its value; the start in motion, if any; the lead.
     pub fn declaration_bytes(&self) -> &[u8] {
         &self.declaration
     }
