@@ -465,6 +465,8 @@ def test_an_adopted_channel_is_a_channel_made_the_landed_way():
         ("f32", "1", bytes(12), (), ValueError, "row axis"),
         ("f32", "1", bytes(12), (3, -1), ValueError, "shape"),
         ("f32", "1", bytes(12), (3.0,), TypeError, "shape"),
+        ("f32", "1", bytes(4), (1,) * 65, ValueError, "not an array's"),
+        ("f32", "1", b"", (0, 2**63), ValueError, "not an array's"),
     ],
     ids=[
         "too short",
@@ -478,6 +480,8 @@ def test_an_adopted_channel_is_a_channel_made_the_landed_way():
         "no row axis",
         "a negative length",
         "a float length",
+        "more axes than an array has",
+        "an empty shape too large for an array",
     ],
 )
 def test_an_adoption_refuses_what_is_not_a_channel_s_bytes(
@@ -485,6 +489,12 @@ def test_an_adoption_refuses_what_is_not_a_channel_s_bytes(
 ):
     with pytest.raises(error, match=words):
         Channel.adopt(dtype, unit, data, shape)
+
+
+def test_an_adopted_channel_may_hold_no_rows():
+    channel = Channel.adopt("f32", "u", b"", (0, 2))
+    assert (channel.rows, channel.shape) == (0, (2,))
+    assert channel.values.shape == (0, 2)
 
 
 @pytest.mark.parametrize(
@@ -522,5 +532,5 @@ def test_adopting_32_mib_copies_none_of_it():
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    assert peak < 20 * 2**20
+    assert peak < 12 * 2**20
     assert channel._data is data

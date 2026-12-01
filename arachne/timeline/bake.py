@@ -223,8 +223,15 @@ class Channel(_Frozen):
                 f"{dtype} values of shape {kept} are {size} bytes; "
                 f"these are {len(data)} bytes."
             )
-        bits, nan = _NAN_BITS[dtype]
         values = np.frombuffer(data, dtype=stored)
+        try:
+            # The view :attr:`values` will make; some shapes no array can take.
+            values.reshape(kept)
+        except ValueError as error:
+            raise ValueError(
+                f"A channel's shape {kept} is not an array's: {error}"
+            ) from None
+        bits, nan = _NAN_BITS[dtype]
         words = np.frombuffer(data, dtype=bits)
         for start in range(0, values.size, _ADOPT_PIECE):
             end = start + _ADOPT_PIECE
