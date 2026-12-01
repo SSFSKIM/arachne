@@ -2,9 +2,12 @@ version = 1
 revision = 3
 requires-python = ">=3.12"
 resolution-markers = [
-    "python_full_version >= '3.14'",
-    "python_full_version == '3.13.*'",
-    "python_full_version < '3.13'",
+    "(python_full_version >= '3.14' and platform_machine == 'AMD64') or (python_full_version >= '3.14' and platform_machine == 'x86_64')",
+    "python_full_version >= '3.14' and platform_machine != 'AMD64' and platform_machine != 'x86_64'",
+    "(python_full_version == '3.13.*' and platform_machine == 'AMD64') or (python_full_version == '3.13.*' and platform_machine == 'x86_64')",
+    "python_full_version == '3.13.*' and platform_machine != 'AMD64' and platform_machine != 'x86_64'",
+    "(python_full_version < '3.13' and platform_machine == 'AMD64') or (python_full_version < '3.13' and platform_machine == 'x86_64')",
+    "python_full_version < '3.13' and platform_machine != 'AMD64' and platform_machine != 'x86_64'",
 ]
 
 [[package]]
@@ -141,6 +144,7 @@ requires-dist = [
     { name = "networkx", specifier = ">=2.6" },
     { name = "notebook", marker = "extra == 'jupyterlab'", specifier = ">=7.3.2" },
     { name = "numpy", specifier = ">=2.1" },
+    { name = "numpy", marker = "platform_machine == 'AMD64' or platform_machine == 'x86_64'", specifier = ">=2.4" },
     { name = "pillow", specifier = ">=11.0" },
     { name = "pycairo", specifier = ">=1.14,<2.0.0" },
     { name = "pydub", specifier = ">=0.22.0" },

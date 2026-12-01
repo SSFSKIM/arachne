@@ -31,6 +31,8 @@ dependencies = [
     "mapbox-earcut>=1.0.0",
     "networkx>=2.6",
     "numpy>=2.1",
+    # The numeric policy's CPU-feature names are 2.4's (arachne/numeric_policy.py).
+    "numpy>=2.4 ; platform_machine == 'x86_64' or platform_machine == 'AMD64'",
     "pillow>=11.0",
     "pycairo>=1.14,<2.0.0",
     "pydub>=0.22.0",
