@@ -37,7 +37,7 @@ from arachne.timeline.keys import value_key
 from arachne.timeline.record import IDENTITY_FIELDS, STRUCTURE_FIELDS, _omitted_fields
 
 from . import field_scenes
-from .field_scenes import WAVE
+from .field_scenes import SWEEP, WAVE
 from .fixtures import PLANE, SPACE, array_grid, bake_grid_rows, sealed_bakes
 
 SCENES = Path(field_scenes.__file__)
@@ -337,6 +337,17 @@ def test_what_arrows_admit_is_what_they_read():
         FieldVectors(source, "flow", (-1.25, 0.75), (0.375, 1.0), step=0.5)
     arrows = FieldVectors(source, "flow", (-1.25, 0.5), (0.375, 0.875), step=0.5)
     assert arrows._field_samples == (4, 2)
+
+
+def test_a_copy_holds_its_placement_read_only_as_a_drawn_frame_needs():
+    # A frame reads the placement; the record holds it by reference, so a
+    # copy left where it is must not hold a writable array.
+    picture = FieldPicture(WAVE, "height", (-1, 1), (-1, 1), resolution=(4, 4))
+    arrows = FieldVectors(SWEEP, "flow", (0, 1), (0, 1), bands=2)
+    for drawing in (picture, arrows, *arrows.submobjects):
+        twin = copy.deepcopy(drawing)
+        assert not np.asarray(twin._field_place).flags.writeable
+        assert twin._field_place is drawing._field_place
 
 
 def test_a_change_that_is_not_affine_is_refused_and_affine_ones_compose():

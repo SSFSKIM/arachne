@@ -95,19 +95,21 @@ quantities.register(
     PREFIX, owner="arachne.mobject.fields", units=("s", "u", "1", "u/s", "1/s")
 )
 
-#: The placement that leaves a source's coordinates as the scene's.
-IDENTITY = np.array(
-    [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-)
-IDENTITY.flags.writeable = False
-
 _NO_POINTS = adopt(np.zeros((0, 3)), FrozenPoints)
 
 
-def _read_only(array: Any) -> np.ndarray:
-    found = np.array(array, dtype=np.float64)
-    found.flags.writeable = False
-    return found
+def _read_only(array: Any) -> FrozenPoints:
+    """A copy of ``array``, read-only, and read-only in every copy of the
+    drawing too (a copy shares it), as the record needs of what a frame
+    reads.
+    """
+    return adopt(np.array(array, dtype=np.float64), FrozenPoints)
+
+
+#: The placement that leaves a source's coordinates as the scene's.
+IDENTITY = _read_only(
+    [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+)
 
 
 def place_points(
