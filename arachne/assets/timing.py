@@ -702,6 +702,7 @@ def _exact_content() -> tuple[type, ...]:
     from ..mobject import marks
     from ..mobject.annotation.attach import Annotation, LeaderLine
     from ..mobject.diagram import Diagram, Flow, _StraightConnector
+    from ..mobject.fields.drawing import FieldDrawing
     from ..mobject.graphing.coordinate_systems import CoordinateSystem
     from ..mobject.graphing.functions import ImplicitFunction, ParametricFunction
     from ..mobject.graphing.number_line import NumberLine
@@ -731,6 +732,7 @@ def _exact_content() -> tuple[type, ...]:
         Flow,
         _StraightConnector,
         *(getattr(marks, name) for name in marks.__all__),
+        FieldDrawing,
     )
 
 

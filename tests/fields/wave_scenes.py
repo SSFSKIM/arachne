@@ -36,7 +36,7 @@ class Speeds(Scene):
 
     def construct(self):
         def picture(source):
-            return FieldPicture(source, "h", (-1, 1), (-0.5, 0.5), resolution=(8, 4))
+            return FieldPicture(source, "h", (-1, 1), (-0.5, 0.5), resolution=(16, 8))
 
         travelling = picture(_height(PlaneWave(wavelength=2, speed=1.5)))
         standing = picture(_height(StandingWave(wavelength=2, frequency=0.75)))

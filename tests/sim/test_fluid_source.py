@@ -16,6 +16,7 @@ import pytest
 arachne_sim = pytest.importorskip("arachne_sim")
 
 from arachne.fields import BakeSource, ChannelSpec, Grid  # noqa: E402
+from arachne.lint.raised import RaisedFinding  # noqa: E402
 from arachne.mobject.fields.drawing import _point_value  # noqa: E402
 from arachne.mobject.three_d.coloring import to_bytes  # noqa: E402
 from arachne.quantities import At, PointProbe, value_at  # noqa: E402
@@ -207,8 +208,24 @@ def test_a_query_is_outside_past_the_grid_and_past_the_stay(opened):
 
 
 def test_a_drawing_that_outlasts_the_stay_is_refused_naming_its_range(opened):
-    with pytest.raises(ValueError, match=r"outside the source's range 0 s to 1 s"):
-        opened("Outlasting")
+    # Shown past its stay, the picture's finding is recorded, the record kept
+    # whole, and no frame of the scene drawn.
+    session = opened("Outlasting")
+    (finding,) = (
+        found
+        for call in session.record.bridge.calls
+        if call.kind == "found"
+        for reading in call.readings
+        for found in (reading.values or {}).get("findings", ())
+        if found.code == "field.outside"
+    )
+    assert finding.severity == "error"
+    assert finding.detail["why"] == "time"
+    assert finding.detail["span"] == [0.0, 1.0]
+    assert "outside the source's time, from 0 s to 1 s" in finding.message
+    with pytest.raises(RaisedFinding) as raised:
+        session.frame(F(3, 2))
+    assert raised.value.code == "field.outside"
 
 
 # What is drawn

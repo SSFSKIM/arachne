@@ -17,16 +17,22 @@ from arachne import (
     ComplexPlot,
     ContourPlot,
     DensityPlot,
+    Displaced,
+    Dot,
     ErrorBars,
     FadeIn,
+    FieldContours,
+    FieldLines,
     FieldPicture,
     FieldVectors,
     Fluid,
     Formula,
     Histogram,
     Inflow,
+    Line,
     ListLinePlot,
     Outflow,
+    PlaneWave,
     RegionPlot,
     ScaleColoring,
     ScatterPlot,
@@ -34,6 +40,7 @@ from arachne import (
     Slip,
     Still,
     T,
+    VGroup,
     X,
     Y,
     sin,
@@ -161,4 +168,38 @@ class FluidDrawings(Scene):
         self.wait(1)
 
 
-SCENES = (ManifestStill, PlotFamilies, FieldDrawings, CacheDrawings, FluidDrawings)
+class PlaneFieldDrawings(Scene):
+    """Level curves of a breathing bowl, field lines of a pulsing swirl, and a
+    wave on a line and on a row of dots, on the scene's clock, moved: paths
+    Cairo draws, derived from their sources at each frame.
+    """
+
+    def construct(self):
+        bowl = Formula(dimension=2, h=(X * X + Y * Y) * (1 + 0.5 * sin(2 * T)))
+        swirl = Formula(dimension=2, v=vec(-Y, X) * (1 + 0.5 * sin(T)))
+        wave = Formula(dimension=2, h=PlaneWave(wavelength=2, speed=1.5, amplitude=0.4))
+        contours = FieldContours(bowl, "h", (-1.5, 1.5), (-1.5, 1.5), levels=5)
+        lines = FieldLines(swirl, "v", [(0.5, 0), (1.0, 0), (1.5, 0)], step=0.05)
+        shown = Displaced(Line(3 * LEFT, 3 * RIGHT).insert_n_curves(59), wave, "h")
+        beads = Displaced(
+            VGroup(*(Dot(0.5 * x * RIGHT, radius=0.06) for x in range(-6, 7))),
+            wave,
+            "h",
+        )
+        contours.shift(4 * LEFT + UP)
+        lines.shift(4 * RIGHT + UP)
+        shown.shift(1.5 * DOWN)
+        beads.shift(3 * DOWN)
+        self.add(contours, lines, shown, beads)
+        self.wait(0.5)
+        self.play(contours.animate.shift(DOWN).scale(0.75), run_time=0.5)
+
+
+SCENES = (
+    ManifestStill,
+    PlotFamilies,
+    FieldDrawings,
+    CacheDrawings,
+    FluidDrawings,
+    PlaneFieldDrawings,
+)

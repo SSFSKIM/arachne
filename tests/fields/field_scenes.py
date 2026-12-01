@@ -168,7 +168,7 @@ class SharedRows(Scene):
     def construct(self):
         source = bake_pair(PLANE)
         region = ((-1.0, 0.5), (0.5, 1.0))
-        arrows = FieldVectors(source, "flow", *region, step=0.5)
+        arrows = FieldVectors(source, "flow", *region, step=0.5, bands=128)
         picture = FieldPicture(source, "level", *region, resolution=(4, 3))
         self.add(arrows, picture)
         self.drawings = (arrows, picture)

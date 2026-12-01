@@ -50,6 +50,8 @@ import numpy as np
 from .. import quantities
 
 if TYPE_CHECKING:
+    from ..lint.raised import RaisedFinding
+    from ..quantities import Quantity
     from ..timeline.bake import Bakes
     from .gridded import Grid
 
@@ -183,6 +185,65 @@ class Source:
         wavelength, an envelope's width), or ``None`` when it declares none.
         """
         return None
+
+    def shortest_period(self, channel: str) -> float | None:
+        """The shortest period, in source seconds, the source declares for
+        ``channel`` (a wave's), or ``None`` when it declares none.
+        """
+        return None
+
+    def plain_waves(self, channel: str) -> tuple[tuple[float, float], ...] | None:
+        """The amplitude and wavelength of each plain wave (travelling or
+        standing) of which ``channel`` is a sum, constant terms allowed, or
+        ``None`` when it is anything else: what a drawing that joins its
+        samples by straight lines states its bound by.
+        """
+        return None
+
+    # What a drawing of it reports and refuses: the two hooks a drawing
+    # calls, and the only questions it asks of a source's kind.
+
+    def summaries(self, time: Fraction, channel: str) -> tuple[Quantity, ...]:
+        """The quantities a drawing showing ``channel`` at source time
+        ``time`` reports for the source, besides its own: none, unless the
+        source declares some (a formula's waves, a cache's own time).
+        """
+        return ()
+
+    def span_finding(
+        self,
+        time: Fraction,
+        *,
+        t: Fraction | None,
+        subject: Any,
+        bakes: Bakes | None = None,
+    ) -> RaisedFinding | None:
+        """The finding that refuses the drawing ``subject``, which would show
+        the source at source time ``time`` at the scene time ``t`` (``None``
+        outside a scene): ``None`` when the source has values then; else
+        ``field.outside``, unless the source refuses in its own words.
+        """
+        span = self.span(bakes)
+        if span is None or span[0] <= time <= span[1]:
+            return None
+        from ..lint.raised import RaisedFinding
+        from ..timeline.origins import origin_of
+
+        at = "" if t is None else f" at the scene's {float(t):g} s"
+        return RaisedFinding(
+            "field.outside",
+            f"a {type(subject).__name__} would show its source at source time"
+            f" {float(time):g} s{at}, outside the source's time, from"
+            f" {float(span[0]):g} s to {float(span[1]):g} s (a source brought in"
+            " later takes start=, the scene time at which its time is 0)",
+            detail={
+                "subject": origin_of(subject).id,
+                "why": "time",
+                "t": None if t is None else float(t),
+                "source_time": float(time),
+                "span": [float(span[0]), float(span[1])],
+            },
+        )
 
     def needs_bakes(self) -> bool:
         """Whether reading it needs the record's bakes."""

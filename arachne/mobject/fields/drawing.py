@@ -37,18 +37,28 @@ position in the source's own grid (a source with no grid answers
 ``unknown``), and the source is read at the source time of the request's
 tick, or, for a drawing held still or one its driver has not yet run on, at
 the time its capture shows. Its quantities, under the prefix ``field.``,
-are ``field.time`` (``s``), the source time the picture is of, and
-``field.samples`` (``1``) and ``field.spacing`` (``u``), its sampling; for
-a formula whose channel holds waves (:mod:`arachne.fields.waves`), each
-wave's declared ``phase_speed``, ``group_speed`` and ``peak_speed``
-(``u/s``), ``wavelength`` (``u``) and ``frequency`` (``1/s``): as they
-stand for one wave, and as ``field.<wave>.phase_speed`` and so on for
-several, a wave named as it was given or ``w`` and its place among the
-channel's waves. A sum has no speed of its own.
+are ``field.time`` (``s``), the source time the picture is of,
+``field.samples`` (``1``) and ``field.spacing`` (``u``), its sampling, and,
+for level curves, ``field.level``, their values; then whatever its source
+reports for the channel it shows (:meth:`~arachne.fields.source.Source.summaries`:
+a formula's waves' speeds, a cache's own time).
 
-A drawing of a cache (:class:`~arachne.fields.cache.CacheSource`) also
-reports the cache's own ``cache.`` quantities, and one that would show the
-cache at a time its steps do not cover is refused as ``cache.too_short``.
+**What it refuses**, as findings of the lint's table: a channel it cannot
+show (``field.unshowable``), sampling where its source has no value
+(``field.outside``: a position outside the domain, raised where it is made;
+a source time outside the source's range, raised where it is made and, once
+it is shown in a scene, recorded at the instant it would show it, while it
+holds the nearest end of the source's time and every frame is refused; in
+the source's own words where it has some,
+:meth:`~arachne.fields.source.Source.span_finding`), and sampling too coarse
+for a length or a period its source declares (``field.undersampled``, where
+it is made and where its clock changes). A value that is not finite where
+it samples is refused before it is drawn. In a scene it warns of a wave its
+render's frames sample too coarsely in time (``field.frame_aliased``, where
+it is first shown and where its shown clock starts or changes rate) and of
+an entry inside a play, through a group, that leaves it held until the
+play's end (``field.late_join``). The drawing asks nothing else of its
+source's kind.
 """
 
 from __future__ import annotations
@@ -65,9 +75,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import numpy as np
 
 from ... import quantities
-from ...fields.cache import CacheSource
 from ...fields.clock import hold_field, tick_time
-from ...fields.expr import Formula
 from ...fields.gridded import BakeSource
 from ...fields.source import GriddedSource, Source, checked_source, plain_value
 from ...quantities import At, PointRead, Quantity
@@ -169,6 +177,49 @@ def positive_number(value: Any, name: str) -> float:
     if not (math.isfinite(found) and found > 0):
         raise ValueError(f"{name} is a finite number above 0, not {value!r}.")
     return found
+
+
+def straight_curves(polyline: np.ndarray) -> np.ndarray:
+    """The polyline ``polyline`` (``(n, 2)`` or ``(n, 3)``) as cubic curves
+    of straight lines, handles at their thirds, ``(4 * (n - 1), 3)``: none
+    for fewer than two points (each drawing decides what such a path holds).
+    """
+    points = np.zeros((len(polyline), 3))
+    given = np.asarray(polyline, dtype=np.float64)
+    points[:, : given.shape[1]] = given[:, :3]
+    starts, ends = points[:-1], points[1:]
+    thirds = np.stack(
+        [starts, starts + (ends - starts) / 3, starts + 2 * (ends - starts) / 3, ends],
+        axis=1,
+    )
+    return thirds.reshape(-1, 3)
+
+
+def finite_values(
+    values: np.ndarray,
+    positions: np.ndarray,
+    *,
+    drawing: str,
+    channel: str,
+    time: Fraction,
+) -> np.ndarray:
+    """``values``, ``channel`` read at ``positions`` at source time
+    ``time``, when every one is finite; else a ``ValueError`` naming where
+    it is not, before anything of it is drawn.
+    """
+    found = np.asarray(values, dtype=np.float64)
+    finite = np.isfinite(found.reshape(len(found), -1)).all(axis=1)
+    if finite.all():
+        return found
+    first = np.asarray(positions)[int(np.flatnonzero(~finite)[0])]
+    raise ValueError(
+        f"{drawing} reads {channel!r} of its source as no finite number at"
+        f" {int((~finite).sum())} of its samples, the first at"
+        f" ({float(first[0]):g}, {float(first[1]):g}), source time"
+        f" {float(time):g} s: the channel is undefined there (a root or a"
+        " logarithm of a negative number, a division by zero). Keep the drawing"
+        " where the channel has a value, or define the channel there."
+    )
 
 
 #: Per record's bakes, the rows resolved for a drawing, by the source's key
@@ -280,6 +331,10 @@ class FieldDrawing:
     #: The ranks a drawing of this class shows, and the dimension of source.
     shows_ranks: ClassVar[tuple[str, ...]] = ("scalar", "vector")
     shows_dimension: ClassVar[int] = 2
+    #: Whether a drawing of this class is a member of another (an arrows'
+    #: colour band, a level of level curves): the drawing it is a member of
+    #: answers for it in findings.
+    _field_part: ClassVar[bool] = False
 
     # The recorded state, set in each instance's own attributes.
     _field_source: Source
@@ -324,22 +379,7 @@ class FieldDrawing:
             raise ValueError(
                 "A drawing of a bake runs on scene time: its start is 0 and its rate 1."
             )
-        spec = source.channels().get(channel)
-        if spec is None:
-            raise ValueError(
-                f"The source has no channel {channel!r}; its channels are"
-                f" {', '.join(map(repr, source.channels()))}."
-            )
-        if spec.rank not in self.shows_ranks:
-            raise ValueError(
-                f"A {type(self).__name__} shows a {' or '.join(self.shows_ranks)}"
-                f" channel; {channel!r} is a {spec.rank}."
-            )
-        if source.dimension != self.shows_dimension:
-            raise ValueError(
-                f"A {type(self).__name__} shows a source in the plane; this one is"
-                f" in space (dimension {source.dimension})."
-            )
+        self._field_showable(source, channel)
         now = _present()
         own = self.__dict__
         own["_field_source"] = source
@@ -361,7 +401,147 @@ class FieldDrawing:
         self._field_within_span(own["_field_time"], bakes)
         self._field_resolve(bakes)
         own["_field_made"] = True
+        if not self._field_part:
+            self._field_check_sampling()
         _notice(self)
+
+    def _field_showable(self, source: Source, channel: str) -> None:
+        """Refuse, as ``field.unshowable``, a channel the source does not
+        have, or one of a rank or a dimension this drawing does not show.
+        """
+        spec = source.channels().get(channel)
+        name = type(self).__name__
+        if spec is None:
+            what = (
+                f"the source has no channel {channel!r}; its channels are"
+                f" {', '.join(map(repr, source.channels()))}"
+            )
+        elif spec.rank not in self.shows_ranks:
+            what = (
+                f"a {name} shows a {' or '.join(self.shows_ranks)} channel;"
+                f" {channel!r} is a {spec.rank}"
+            )
+        elif source.dimension != self.shows_dimension:
+            what = (
+                f"a {name} shows a source in the plane; this one is in space"
+                f" (dimension {source.dimension})"
+            )
+        else:
+            return
+        raise _finding(
+            "field.unshowable",
+            what,
+            self,
+            channel=str(channel),
+            rank=None if spec is None else spec.rank,
+            dimension=source.dimension,
+            shows=list(self.shows_ranks),
+        )
+
+    def _field_admit(self, positions: np.ndarray) -> None:
+        """Refuse, as ``field.outside``, sampling the shown source at
+        ``positions`` (in its coordinates) where it has no value: a
+        drawing's sample positions are fixed when it is made, so this is
+        asked once, there.
+        """
+        shown = self._field_shows()
+        inside = shown.contains(positions)
+        if inside.all():
+            return
+        domain = shown.domain()
+        assert domain is not None
+        raise _finding(
+            "field.outside",
+            f"a {type(self).__name__} samples its source at"
+            f" {int((~inside).sum())} positions outside the source's domain"
+            f" ({list(domain.low)} to {list(domain.high)}): keep its region"
+            " inside it",
+            self,
+            why="domain",
+            positions=int((~inside).sum()),
+            domain=[list(map(float, domain.low)), list(map(float, domain.high))],
+        )
+
+    def _field_check_sampling(self) -> None:
+        """Refuse, as ``field.undersampled``, a drawing whose spacing along
+        an axis is more than half the shortest length its source declares
+        for the channel, or whose clock shows a wave of it repeating in under
+        two ticks.
+        """
+        source = self._field_source
+        channel = self._field_channel
+        spacing = self._field_spacing
+        length = source.shortest_length(channel)
+        if length is not None and spacing and max(spacing) > length / 2:
+            raise _finding(
+                "field.undersampled",
+                f"a {type(self).__name__} samples its source {max(spacing):g} u"
+                f" apart, more than half the shortest length it declares,"
+                f" {length:g} u",
+                self,
+                fix=(
+                    f"Sample it at most {length / 2:g} u apart (its samples are"
+                    f" {max(spacing):g} u apart now: a higher resolution, a smaller"
+                    " step, a base object with more points), or show a longer wave."
+                ),
+                spacing=list(spacing),
+                shortest_length=length,
+            )
+        period = self._field_period()
+        if period is None:
+            return
+        if period < 2 / TICK_RATE:
+            slowest = abs(float(self._field_rate)) * period * TICK_RATE / 2
+            raise _finding(
+                "field.undersampled",
+                f"a {type(self).__name__} shows a wave that repeats every"
+                f" {period:g} s of the scene, under two ticks of its clock"
+                f" ({2 / TICK_RATE:g} s)",
+                self,
+                fix=(
+                    f"Slow the drawing's clock to a rate of {slowest:g} or less"
+                    f" (it is {float(self._field_rate):g}), or show a slower wave."
+                ),
+                spacing=list(spacing),
+                shortest_length=length,
+                period=period,
+            )
+
+    def _field_check_frames(self) -> None:
+        """Warn, as ``field.frame_aliased``, that the drawing, now shown in
+        a scene, shows a wave its render's frames sample in under two frames
+        a period. Asked where it is exposed: where it first becomes a shown
+        member of the scene, and where its clock, shown, starts running or
+        changes rate; never for a member of another drawing.
+        """
+        if self._field_part or not self._field_running:
+            return
+        period = self._field_period()
+        rate = _frame_rate()
+        if period is not None and rate is not None and period < 2 / rate:
+            from ...lint.raised import found
+
+            found(
+                "field.frame_aliased",
+                f"a {type(self).__name__} shows a wave that repeats every"
+                f" {period:g} s of the scene, under two frames at"
+                f" {float(rate):g} frames a second",
+                detail={
+                    "subject": _subject(self),
+                    "period": period,
+                    "frame_rate": float(rate),
+                },
+                objects=(self,),
+            )
+
+    def _field_period(self) -> float | None:
+        """The shortest period, in scene seconds, of a wave the drawing shows
+        at its clock's rate, or ``None``.
+        """
+        period = self._field_source.shortest_period(self._field_channel)
+        if period is None:
+            return None
+        return period / abs(float(self._field_rate))
 
     # What it holds
 
@@ -451,6 +631,8 @@ class FieldDrawing:
                 "A drawing of a bake runs on scene time: its start is 0 and its rate 1."
             )
         own = self.__dict__
+        shown = tick is not None and self._field_driven
+        exposed = False
         if running is not None and running != self._field_running:
             if not running:
                 if tick is not None and self._field_driven:
@@ -461,12 +643,19 @@ class FieldDrawing:
                     # Continue from the time it stopped at.
                     own["_field_start"] = tick - self._field_time / self._field_rate
                 own["_field_running"] = True
+                exposed = True
         if start is not None:
             own["_field_start"] = start
         if rate is not None:
+            exposed = exposed or rate != self._field_rate
             own["_field_rate"] = rate
-        if tick is not None and self._field_driven:
+            if not self._field_part:
+                self._field_check_sampling()
+        if shown:
+            assert tick is not None
             self._field_follow(tick)
+            if exposed:
+                self._field_check_frames()
 
     def _field_source_time(self, tick: Fraction) -> Fraction:
         """The source time at the scene tick ``tick`` while running."""
@@ -482,7 +671,7 @@ class FieldDrawing:
         running = self._field_running
         shown = self._field_source_time(tick) if running else self._field_time
         bakes = _running_bakes() if source.needs_bakes() else None
-        self._field_within_span(shown, bakes)
+        shown = self._field_within_span(shown, bakes, shown_in_scene=True)
         if shown != self._field_time:
             own["_field_time"] = shown
         if not self._field_driven:
@@ -490,22 +679,35 @@ class FieldDrawing:
         self._field_resolve(bakes)
         self._field_settle()
 
-    def _field_within_span(self, shown: Fraction, bakes: Bakes | None) -> None:
-        """Refuse to show the source at a source time outside its range."""
+    def _field_within_span(
+        self, shown: Fraction, bakes: Bakes | None, *, shown_in_scene: bool = False
+    ) -> Fraction:
+        """The source time the drawing shows for ``shown``: ``shown`` itself
+        where the source has values then. Where it has none, the finding its
+        :meth:`~.Source.span_finding` gives: raised where the drawing is made,
+        and in the source's own words (a cache's); a ``field.outside`` of a
+        drawing shown in a scene is recorded on the running recorder instead,
+        once as it goes outside, and the drawing holds the nearest end of the
+        source's time, so the record stays whole for the lint and
+        ``state_at`` while every frame of it is refused.
+        """
         source = self._field_source
         if source.needs_bakes() and bakes is None:
-            return
+            return shown
+        refusal = source.span_finding(shown, t=_present(), subject=self, bakes=bakes)
+        if refusal is None:
+            _OUTSIDE.pop(self, None)
+            return shown
+        if not shown_in_scene or refusal.code != "field.outside":
+            raise refusal
         span = source.span(bakes)
-        if span is not None and not span[0] <= shown <= span[1]:
-            if isinstance(source, CacheSource):
-                raise source.too_short(shown, _present(), self)
-            raise ValueError(
-                f"A {type(self).__name__} shows its source at source time"
-                f" {float(shown):g} s, outside the source's range"
-                f" {float(span[0]):g} s to {float(span[1]):g} s: a source"
-                " brought in later takes start=, the scene time at which its"
-                " source time is 0."
-            )
+        if span is None:
+            raise refusal
+        if not self._field_part and not _seen(_OUTSIDE, self):
+            from ...lint.raised import found
+
+            found(refusal.code, refusal.what, detail=refusal.detail, objects=(self,))
+        return min(max(shown, span[0]), span[1])
 
     def _field_resolve(self, bakes: Bakes | None) -> None:
         """Put the shown tick's rows on the drawing, for a source that reads
@@ -548,6 +750,12 @@ class FieldDrawing:
         if present:
             hold_field(scene, self)
             self._field_follow(tick_time(scene.time))
+            if self._field_part:
+                return
+            if at is None:
+                _late_join(self, scene)
+            if not _seen(_EXPOSED, self):
+                self._field_check_frames()
             return
         from ...fields.clock import field_driver
 
@@ -584,6 +792,111 @@ def _notice(drawing: Any) -> None:
     from ...scene.scene import _take_membership_notice
 
     _take_membership_notice(drawing)
+
+
+def _subject(drawing: Any) -> str:
+    """The stable id a finding names ``drawing`` by."""
+    from ...timeline.origins import origin_of
+
+    return origin_of(drawing).id
+
+
+def _finding(
+    code: str, what: str, drawing: Any, *, fix: str | None = None, **detail: Any
+) -> Exception:
+    """The ``field.`` finding ``code`` about ``drawing``, to raise, with this
+    case's ``fix`` where one is given.
+    """
+    from ...lint.raised import RaisedFinding
+
+    return RaisedFinding(
+        code, what, fix=fix, detail={"subject": _subject(drawing), **detail}
+    )
+
+
+#: Per drawing, the recorder (weakly) of the scene it was first exposed in
+#: (shown, its frame rate checked), and of the one it went outside its
+#: source's time in, until it is back inside: each warned of or recorded
+#: once, not at every tick; a drawing made outside a scene and shown in
+#: several is asked in each.
+_EXPOSED: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+_OUTSIDE: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+
+
+def _seen(table: weakref.WeakKeyDictionary[Any, Any], drawing: Any) -> bool:
+    """Whether ``table`` holds ``drawing`` for the running recorder; from
+    now on it does.
+    """
+    from ...timeline.recorder import running
+
+    recorder = running()
+    held = table.get(drawing)
+    if held is not None and held() is recorder:
+        return True
+    table[drawing] = weakref.ref(recorder) if recorder is not None else lambda: None
+    return False
+
+
+def _frame_rate() -> Fraction | None:
+    """The running scene's render frame rate, or ``None`` outside a scene
+    or for a renderer with none.
+    """
+    from ...timeline.recorder import running
+
+    recorder = running()
+    if recorder is None:
+        return None
+    camera = getattr(getattr(recorder.scene, "renderer", None), "camera", None)
+    rate = getattr(camera, "frame_rate", None)
+    return None if rate is None else exact(rate)
+
+
+def _late_join(drawing: FieldDrawing, scene: Scene) -> None:
+    """Warn, as ``field.late_join``, that ``drawing`` entered the scene
+    inside a play (put into a group the scene holds), so it runs only from
+    the play's end, ``scene.time`` (``runs_from``): ``joined_at`` is the
+    instant of the first capture the record kept that holds it in this stay
+    (:func:`_first_held`), ``None`` when the record kept none before the
+    play's end.
+    """
+    from ...lint.raised import found
+    from ...timeline.recorder import running
+
+    recorder = running()
+    if recorder is None:
+        return
+    runs_from = scene.time
+    joined = _first_held(recorder.ensure_record(), drawing)
+    found(
+        "field.late_join",
+        f"the {type(drawing).__name__} entered the scene inside a play, put into"
+        f" a group, and runs with the scene's clock only from the play's end, at"
+        f" {float(runs_from):g} s",
+        detail={
+            "subject": _subject(drawing),
+            "joined_at": None if joined is None else float(joined),
+            "runs_from": float(runs_from),
+        },
+        objects=(drawing,),
+    )
+
+
+def _first_held(record: Any, drawing: Any) -> Fraction | None:
+    """The instant of the first capture ``record`` kept that holds
+    ``drawing`` in its present stay (the earliest of the latest captures
+    whose scene holds it, unbroken), or ``None`` when the last capture kept
+    holds none. A play's record keeps only the ticks its frames read, so a
+    drawing that entered between two frames is first held at the next.
+    """
+    joined = None
+    for capture in reversed(record._captures):
+        held = any(
+            mob is drawing for mob, _ in record._walk(capture, capture.draw_list())
+        )
+        if not held:
+            break
+        joined = capture.instant
+    return joined
 
 
 def _drawings(mobject: Any) -> list[FieldDrawing]:
@@ -785,18 +1098,9 @@ def _field_quantities(held: Mapping[str, Any], at: At) -> Iterable[Quantity]:
         Quantity("field.spacing", held["_field_spacing"], "u"),
     ]
     source: Source = held["_field_source"]
-    if isinstance(source, CacheSource):
-        found += source.summaries(held["_field_time"])
-    if isinstance(source, Formula):
-        waves = source.waves(held["_field_channel"])
-        for name, wave in waves:
-            # One wave's names stand as they are; several are each named.
-            prefix = PREFIX if len(waves) == 1 else f"{PREFIX}{name}."
-            found += [
-                Quantity(prefix + "phase_speed", wave.phase_speed, "u/s"),
-                Quantity(prefix + "group_speed", wave.group_speed, "u/s"),
-                Quantity(prefix + "peak_speed", wave.peak_speed, "u/s"),
-                Quantity(prefix + "wavelength", wave.wavelength, "u"),
-                Quantity(prefix + "frequency", wave.frequency, "1/s"),
-            ]
+    levels = held.get("_field_levels")
+    if levels is not None:
+        unit = source.channels()[held["_field_channel"]].unit
+        found.append(Quantity("field.level", levels, unit))
+    found += source.summaries(held["_field_time"], held["_field_channel"])
     return found

@@ -58,6 +58,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
+from ..quantities import Quantity
 from .source import (
     Box,
     ChannelSpec,
@@ -612,6 +613,37 @@ def _waves(node: Expr) -> list[Wave]:
     return found
 
 
+def _plain_waves(node: Expr) -> tuple[tuple[float, float], ...] | None:
+    """The amplitude and wavelength of each plain wave ``node`` is a sum of
+    (with constant terms and constant factors), or ``None``.
+    """
+    from .waves import PlaneWave, StandingWave
+
+    if type(node) in (PlaneWave, StandingWave):
+        wave = cast(Any, node)
+        return ((abs(wave.amplitude), wave.wavelength),)
+    if type(node) is Const:
+        return ()
+    if type(node) is not Op:
+        return None
+    if node.name in ("add", "sub"):
+        left, right = (_plain_waves(arg) for arg in node.args)
+        return None if left is None or right is None else left + right
+    if node.name == "neg":
+        return _plain_waves(node.args[0])
+    if node.name == "mul":
+        a, b = node.args
+        factor, other = (a, b) if type(a) is Const else (b, a)
+        if type(factor) is not Const:
+            return None
+        found = _plain_waves(other)
+        scale = abs(cast(Const, factor).value)
+        return (
+            None if found is None else tuple((scale * amp, lam) for amp, lam in found)
+        )
+    return None
+
+
 def _named(channel: str, node: Expr) -> tuple[tuple[str, Wave], ...]:
     """``node``'s waves with their names: the producer's, or ``w`` and the
     wave's place in the order they are written (``w0``, ``w1``, ...). Two
@@ -755,6 +787,33 @@ class Formula(Source):
     def shortest_length(self, channel: str) -> float | None:
         found = [wave.shortest_length for _, wave in self.waves(channel)]
         return min(found) if found else None
+
+    def shortest_period(self, channel: str) -> float | None:
+        found = [1 / wave.frequency for _, wave in self.waves(channel)]
+        return min(found) if found else None
+
+    def plain_waves(self, channel: str) -> tuple[tuple[float, float], ...] | None:
+        return _plain_waves(self.expression(channel))
+
+    def summaries(self, time: Fraction, channel: str) -> tuple[Quantity, ...]:
+        """Each wave of ``channel``: its declared ``phase_speed``,
+        ``group_speed`` and ``peak_speed`` (``u/s``), ``wavelength`` (``u``)
+        and ``frequency`` (``1/s``), under ``field.``: as they stand for one
+        wave, and as ``field.<wave>.phase_speed`` and so on for several, each
+        wave by its name (:meth:`waves`). A sum has no speed of its own.
+        """
+        waves = self.waves(channel)
+        found: list[Quantity] = []
+        for name, wave in waves:
+            prefix = "field." if len(waves) == 1 else f"field.{name}."
+            found += [
+                Quantity(prefix + "phase_speed", wave.phase_speed, "u/s"),
+                Quantity(prefix + "group_speed", wave.group_speed, "u/s"),
+                Quantity(prefix + "peak_speed", wave.peak_speed, "u/s"),
+                Quantity(prefix + "wavelength", wave.wavelength, "u"),
+                Quantity(prefix + "frequency", wave.frequency, "1/s"),
+            ]
+        return tuple(found)
 
     def channels(self) -> Mapping[str, ChannelSpec]:
         return MappingProxyType(dict(self._specs))
