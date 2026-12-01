@@ -219,6 +219,13 @@ IMMUTABLE_TYPES: dict[str, str] = {
             "gridded._BakeTick",
         )
     },
+    "arachne.fields.cache.CacheSource": (
+        "A cache a drawing holds and reads as it is drawn: an immutable value of "
+        "an engine class, its fields (the asset's name, digest and directory, its "
+        "grid and time, and each channel's file, digest and shape) set once when "
+        "it is made, and no values of its own: those are read from its files "
+        "through a checked read (CHECKED_READS)."
+    ),
 }
 
 #: A value of a recorded state whose drawing inputs the record keeps apart.
@@ -348,6 +355,17 @@ CHECKED_READS: dict[str, str] = {
         "``_asset_digest``, ``_file`` and ``_digest``, which fix that file and "
         "its pixels: the pixels drawn are the pixels the digest fixed, or "
         "nothing is drawn."
+    ),
+    "arachne.assets.caches:mapped": (
+        "A cache's channel file, mapped read-only and read where a drawing samples "
+        "it. It is opened during a draw only by a process that has not mapped it, "
+        "or when the file's identity, size or times have changed since it was "
+        "mapped; it is then digested through the descriptor it is mapped from and "
+        "refused (``cache.changed``) unless it has the digest the source holds, "
+        "which its manifest lists and the asset's digest, the source's key, "
+        "fixes. The values drawn are those the digest fixed, or nothing is drawn. "
+        "A cache's steps are not copied into the record, which would hold every "
+        "step of every channel."
     ),
 }
 

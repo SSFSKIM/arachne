@@ -14,8 +14,12 @@ boil, the same at every frame rate (:func:`set_timing`, :mod:`.timing`). The eng
 own fixture assets, drawn by its own code for its tests, are named
 ``fixture:<name>``. A 3D model is an asset of the kind ``model``, one
 binary glTF file read whole as it loads (:mod:`.gltf`); its fixtures are
-generated, never committed (:mod:`.fixtures.models`). Importing this package reads no asset and builds no
-object.
+generated, never committed (:mod:`.fixtures.models`). A simulation computed
+by another program is an asset of the kind ``cache``, its files read through
+once as it loads and mapped to be read, never held whole (:mod:`.caches`),
+and shown through :class:`~arachne.fields.CacheSource`; its fixtures are
+generated too (:mod:`.fixtures.caches`). Importing this package reads no asset
+and builds no object.
 """
 
 from __future__ import annotations

@@ -63,6 +63,22 @@ file's own coordinates, without drawing:
 Where the file cannot be parsed at all, the other two are not measured,
 and fail.
 
+A cache (the kind ``cache``) is admitted by its files, each read through
+once, in bounded chunks, never held whole (:mod:`.caches`), with three
+checks:
+
+- ``cache_reads``: every channel's file is a ``.npy`` file in the admitted
+  form (:data:`.caches.ADMITTED`), holding its array's values whole, and its
+  bytes have the digest its channel lists;
+- ``cache_shapes``: every file's array is of the shape its channel declares:
+  the steps by the grid, by two components in the plane or three in space
+  for a vector;
+- ``cache_finite``: every value is finite.
+
+A file that ``cache_reads`` fails on is not measured by the other two, which
+fail. A check's ``worst`` is how many files fail it, and its ``pose`` the
+first failing file.
+
 The tool writes nothing but, asked to, the record of what it found into the
 asset's manifest (:func:`write_checks`): the tool version
 :data:`~.reader.TOOL`, the asset's digest, and each check's result by name.
@@ -101,6 +117,7 @@ __all__ = [
     "AdmissionReport",
     "CheckResult",
     "admit",
+    "cache_results",
     "model_results",
     "write_checks",
 ]
@@ -135,6 +152,7 @@ from .gltf import (
 )
 from .joins import ENGINE_LIMIT
 from .manifest import (
+    CACHE_KIND,
     MANIFEST,
     MEDIA_KINDS,
     MODEL_KIND,
@@ -148,6 +166,7 @@ from .reader import (
     CHECKS,
     TOOL,
     Asset,
+    _CacheSnapshot,
     _ModelSnapshot,
     _read_for_admission,
     checks_for,
@@ -277,17 +296,26 @@ def admit(asset: Asset | str | os.PathLike[str]) -> AdmissionReport:
     of: a loaded model is read again from its directory for that, so the
     report attests the bytes it measured, whatever they are now.
     """
-    if isinstance(asset, Asset) and asset.kind == MODEL_KIND:
+    if isinstance(asset, Asset) and asset.kind in (MODEL_KIND, CACHE_KIND):
         return _check(_read_for_admission(asset.directory))
     if not isinstance(asset, Asset):
         return _check(_read_for_admission(asset))
     return _check(asset)
 
 
-def _check(asset: Asset | _ModelSnapshot) -> AdmissionReport:
+def _check(asset: Asset | _ModelSnapshot | _CacheSnapshot) -> AdmissionReport:
     """:func:`admit` of what the admission tool read once: an asset, or a
-    model's snapshot, whose own bytes are checked.
+    model's or a cache's snapshot, whose own bytes are checked.
     """
+    if isinstance(asset, _CacheSnapshot):
+        manifest = asset.manifest
+        return AdmissionReport(
+            manifest.name,
+            manifest.version,
+            manifest.kind,
+            asset.digest,
+            cache_results(manifest, asset.measures),
+        )
     if isinstance(asset, _ModelSnapshot):
         manifest = asset.manifest
         return AdmissionReport(
@@ -789,6 +817,71 @@ class _Anchors:
             self.where,
             self.failure,
         )
+
+
+# The cache checks
+
+
+def cache_results(
+    manifest: Manifest, measures: Mapping[str, Any]
+) -> tuple[CheckResult, ...]:
+    """``cache_reads``, ``cache_shapes`` and ``cache_finite`` of the cache
+    whose manifest is ``manifest`` and whose files were read as ``measures``
+    (:class:`.caches.Measure`, by normalised path, every value's finiteness
+    measured).
+    """
+    from .caches import expected_shape
+
+    cache = manifest.cache
+    assert cache is not None
+    reads: list[tuple[str, str]] = []
+    shapes: list[tuple[str, str]] = []
+    finite: list[tuple[str, str]] = []
+    for channel in cache.channels:
+        file = channel.file
+        found = measures[normalised(file)]
+        if found.header is None or found.form is not None:
+            why = f"{file} is not read: {found.form}"
+            reads.append((file, why))
+            shapes.append((file, f"not measured: {why}"))
+            finite.append((file, f"not measured: {why}"))
+            continue
+        if found.digest != channel.digest:
+            reads.append(
+                (
+                    file,
+                    f"{file} has the digest {found.digest}, and its channel"
+                    f" {channel.name!r} lists {channel.digest}",
+                )
+            )
+        expected = expected_shape(cache, channel)
+        if found.header.shape != expected:
+            shapes.append(
+                (
+                    file,
+                    f"{file} holds an array of shape {found.header.shape}, and the"
+                    f" {channel.rank} channel {channel.name!r} is of shape {expected}"
+                    " (steps by grid"
+                    + (", by components" if channel.rank == "vector" else "")
+                    + ")",
+                )
+            )
+        if found.finite is False:
+            finite.append((file, f"{file} holds a value that is not finite"))
+    total = len(cache.channels)
+    return (
+        _files_result("cache_reads", reads, total),
+        _files_result("cache_shapes", shapes, total),
+        _files_result("cache_finite", finite, total),
+    )
+
+
+def _files_result(name: str, failing: list[tuple[str, str]], files: int) -> CheckResult:
+    if not failing:
+        return CheckResult(name, True, 0, None)
+    first_file, first = failing[0]
+    more = f" ({len(failing)} of {files} files fail)" if len(failing) > 1 else ""
+    return CheckResult(name, False, len(failing), first_file, first + more)
 
 
 # The model checks

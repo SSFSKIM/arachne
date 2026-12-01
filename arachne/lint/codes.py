@@ -531,6 +531,44 @@ _TABLE = (
         " ThreeDCamera, under draw_path auto or core.",
         ("subject", "path", "cause"),
     ),
+    Code(
+        "cache.metadata_missing",
+        "error",
+        "CacheMetadataMissing",
+        "a cache's manifest leaves out what every cache declares: its grid (shape,"
+        " origin and spacing), its time (the step and the number of steps), or"
+        " its channels, each with a name, a rank, a unit, a file and that file's"
+        " digest; raised as the asset loads, and nothing of it is read",
+        "Declare the member the finding names in the cache's manifest, then admit"
+        " the cache again; a simulation whose output lacks it (its time step, a"
+        " channel's unit) is described when the cache is prepared, not guessed.",
+        ("asset", "member"),
+    ),
+    Code(
+        "cache.too_short",
+        "error",
+        "CacheTooShort",
+        "a drawing shows a cache at a time of the cache's own that its steps do"
+        " not cover: the cache is shorter than the play that reads it, or the"
+        " drawing starts before its first step; raised at the instant the drawing"
+        " would show it, so no step is held or repeated past the cache's range",
+        "End the drawing's stay before the cache ends, slow its clock (rate=),"
+        " start it where its steps cover every instant it runs (start=), or stop"
+        " it on a step the cache holds (running = False).",
+        ("asset", "object", "t", "cache_time", "duration"),
+    ),
+    Code(
+        "cache.changed",
+        "error",
+        "CacheChanged",
+        "a file of a cache no longer has the digest its manifest lists: it was"
+        " changed after the cache was loaded; checked when a process maps the"
+        " file, and again before a read whenever the file's size, time or"
+        " identity has changed since, and nothing is read from it",
+        "Leave a cache's files as they are while a scene reads them; to change a"
+        " cache, write it as a new version of the asset and admit it again.",
+        ("asset", "file", "expected", "found"),
+    ),
 )
 
 #: Every code, by its string, in the order they were added.

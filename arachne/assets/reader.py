@@ -55,11 +55,19 @@ the scene's code loaded it (outside a scene, logged). ``fixture:<name>``
 names one of the engine's model fixtures too: a generated asset, written by
 :mod:`.fixtures.models` into a directory of the process's own when it is
 asked for, and then loaded as any asset is.
+
+A cache (the kind ``cache``) is never read whole: its files may be larger
+than memory. Loading reads each through once, in bounded chunks, for the
+asset's digest and each file's own (:func:`.caches.streamed_digest`), and
+parses none of its values; a :class:`~arachne.fields.CacheSource` maps
+them to read them. It holds the three checks of :data:`CACHE_CHECKS`. Its
+fixtures are generated as the models' are (:mod:`.fixtures.caches`).
 """
 
 from __future__ import annotations
 
 __all__ = [
+    "CACHE_CHECKS",
     "CHECKS",
     "FIXTURES",
     "MEDIA_CHECKS",
@@ -86,6 +94,7 @@ from ..mobject.types.vectorized_mobject import VMobject
 from .gltf import GltfScene, parse_glb, part_problems
 from .gltf import Unreadable as ModelUnreadable
 from .manifest import (
+    CACHE_KIND,
     MANIFEST,
     MEDIA_KINDS,
     MODEL_KIND,
@@ -126,6 +135,11 @@ RASTER_CHECKS = (*CHECKS, "frames_exact")
 #: order its record lists them: its file reads as a model, its named parts
 #: are there, and its anchors lie on their parts.
 MODEL_CHECKS = ("model_reads", "parts_found", "anchor_off_part")
+#: The checks of :data:`TOOL` an asset of the kind ``cache`` holds, in the
+#: order its record lists them: its files read, in the admitted form and
+#: with the digests their channels list; their arrays are of the shapes
+#: declared; and every value is finite (:mod:`.caches`).
+CACHE_CHECKS = ("cache_reads", "cache_shapes", "cache_finite")
 #: The engine's own fixture assets, each a directory named as it is asked
 #: for: ``fixture:<name>``.
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -162,7 +176,7 @@ class Asset:
 
     @property
     def kind(self) -> str:
-        """The asset's kind: ``parts``, a media kind, or ``model``."""
+        """The asset's kind: ``parts``, a media kind, ``model`` or ``cache``."""
         return self.manifest.kind
 
     @property
@@ -242,12 +256,14 @@ def checks_for(manifest: Manifest) -> tuple[str, ...]:
     must hold, by its kind and its ``requires``: :data:`CHECKS` for the
     kind ``parts``, :data:`RASTER_CHECKS` for one that requires ``raster``,
     :data:`MEDIA_CHECKS` for a media kind, :data:`MODEL_CHECKS` for the
-    kind ``model``.
+    kind ``model``, :data:`CACHE_CHECKS` for the kind ``cache``.
     """
     if manifest.kind in MEDIA_KINDS:
         return MEDIA_CHECKS
     if manifest.kind == MODEL_KIND:
         return MODEL_CHECKS
+    if manifest.kind == CACHE_KIND:
+        return CACHE_CHECKS
     return RASTER_CHECKS if "raster" in manifest.requires else CHECKS
 
 
@@ -270,6 +286,25 @@ class _ModelSnapshot:
         return self.manifest.name
 
 
+@dataclass(frozen=True, eq=False)
+class _CacheSnapshot:
+    """A cache as the admission tool reads it: its manifest, and each of its
+    files read through once (:class:`.caches.Measure`, by normalised path)
+    in the pass that took the asset's ``digest``, so that a record attests
+    what was measured. It is not an asset: nothing loads or draws it.
+    """
+
+    directory: Path
+    manifest: Manifest
+    digest: str
+    measures: Mapping[str, Any]
+
+    @property
+    def name(self) -> str:
+        """The asset's name."""
+        return self.manifest.name
+
+
 def read_asset(ref: str | os.PathLike[str]) -> Asset:
     """The asset ``ref`` names, checked and read whole as :func:`load_asset`
     reads it, its admission left unasked. An asset it gives loads, and makes
@@ -279,13 +314,23 @@ def read_asset(ref: str | os.PathLike[str]) -> Asset:
     return _asset(label, directory, manifest, contents)
 
 
-def _read_for_admission(ref: str | os.PathLike[str]) -> Asset | _ModelSnapshot:
+def _read_for_admission(
+    ref: str | os.PathLike[str],
+) -> Asset | _ModelSnapshot | _CacheSnapshot:
     """The asset ``ref`` names, read once for the admission tool
     (:mod:`.admission`): a model as a :class:`_ModelSnapshot`, its file
-    unparsed (``model_reads`` parses those bytes); any other kind as
-    :func:`read_asset` reads it.
+    unparsed (``model_reads`` parses those bytes); a cache as a
+    :class:`_CacheSnapshot`, each file measured in one pass, its values
+    included; any other kind as :func:`read_asset` reads it.
     """
     label, directory, manifest, contents = _read_whole(ref)
+    if manifest.cache is not None:
+        from .caches import streamed_digest
+
+        found, measures = streamed_digest(
+            manifest.document, directory, manifest.files(), label, finite=True
+        )
+        return _CacheSnapshot(directory, manifest, found, MappingProxyType(measures))
     if manifest.model is not None:
         return _ModelSnapshot(
             directory,
@@ -300,7 +345,8 @@ def _read_whole(
     ref: str | os.PathLike[str],
 ) -> tuple[str, Path, Manifest, dict[str, bytes]]:
     """The asset ``ref`` names, as asked for, its directory, its manifest
-    checked, and every file it names, read once.
+    checked, and every file it names, read once; a cache's files, which may
+    be larger than memory, are checked to be there and are not read.
     """
     label = os.fspath(ref)
     directory = _directory(label)
@@ -320,7 +366,8 @@ def _read_whole(
                 asset=label,
                 file=file,
             )
-        contents[key] = _bytes(directory, key, label)
+        if manifest.cache is None:
+            contents[key] = _bytes(directory, key, label)
     return label, directory, manifest, contents
 
 
@@ -328,8 +375,16 @@ def _asset(
     label: str, directory: Path, manifest: Manifest, contents: dict[str, bytes]
 ) -> Asset:
     """The asset read as ``contents`` (its files' bytes, by normalised
-    path), whole: a model's file parsed from those bytes.
+    path), whole: a model's file parsed from those bytes; a cache's files
+    read through once for its digest, none of them held.
     """
+    if manifest.cache is not None:
+        from .caches import streamed_digest
+
+        found, _ = streamed_digest(
+            manifest.document, directory, manifest.files(), label
+        )
+        return Asset(directory, manifest, found, None, MappingProxyType({}))
     if manifest.model is not None:
         model = manifest.model
         return Asset(
@@ -611,14 +666,18 @@ def _directory(label: str) -> Path:
         name = label[len(_FIXTURE) :]
         directory = FIXTURES / name
         plain = "/" not in name and "\\" not in name
-        from .fixtures import models
+        from .fixtures import caches, models
 
         if plain and (directory / MANIFEST).is_file():
             return directory
         if name in models.NAMES:
             return models.provision(name)
+        if name in caches.NAMES:
+            return caches.provision(name)
         known = sorted(
-            [p.parent.name for p in FIXTURES.glob(f"*/{MANIFEST}")] + list(models.NAMES)
+            [p.parent.name for p in FIXTURES.glob(f"*/{MANIFEST}")]
+            + list(models.NAMES)
+            + list(caches.NAMES)
         )
         refuse(
             "asset.manifest_missing",
