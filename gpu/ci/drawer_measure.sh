@@ -30,6 +30,9 @@ if [ "$scenes" != none ]; then
 fi
 echo "--- the runner"
 nproc
+lscpu || cat /proc/cpuinfo
+cpu_model=$( (lscpu 2>/dev/null | sed -n 's/^Model name: *//p'; sed -n 's/^model name[[:space:]]*: *//p' /proc/cpuinfo 2>/dev/null) | head -1)
+echo "CPU: ${cpu_model:-unknown}, $(nproc) CPUs"
 free -g
 df -h "${RUNNER_TEMP:-/tmp}" | tail -1
 dpkg-query -W libvulkan1 mesa-vulkan-drivers
@@ -61,7 +64,8 @@ status=0
 echo "--- the summary, $(( $(date +%s) - start ))s in (the tool exited $status)"
 summary=0
 "$python" "$root/gpu/ci/measure_summary.py" "$out/cases" "$out/measure.json" "$out/measure.md" \
-  --part "$part" --runner "github-hosted ubuntu, $(nproc) CPUs" --seconds "$(( $(date +%s) - start ))" \
+  --part "$part" --runner "github-hosted ubuntu, $(nproc) CPUs" --cpu-model "${cpu_model:-unknown}" \
+  --cpu-count "$(nproc)" --seconds "$(( $(date +%s) - start ))" \
   || summary=$?
 echo "=== BEGIN measure.md ($part)"
 cat "$out/measure.md"; echo

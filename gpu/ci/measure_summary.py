@@ -156,8 +156,11 @@ def main() -> int:
     parser.add_argument("--part", default="")
     parser.add_argument("--runner", default="")
     parser.add_argument("--seconds", type=float, default=0.0)
+    parser.add_argument("--cpu-model", default=None)
+    parser.add_argument("--cpu-count", type=int, default=None)
     args = parser.parse_args()
     out = summarise(args.cases, args.part, args.runner, args.seconds)
+    out["runner_cpu"] = {"model": args.cpu_model, "count": args.cpu_count}
     args.json_out.write_text(json.dumps(out, indent=1) + "\n")
     args.md_out.write_text(_markdown(out))
     return 1 if out["harness"]["failures"] else 0
@@ -555,7 +558,9 @@ def _markdown(out: dict) -> str:
     lines = [
         f"# The drawer's measurement ({out['part']})",
         "",
-        f"Runner: {out['runner']}; {out['seconds']:.0f} s in all; run {out['run']}. Every "
+        f"Runner: {out['runner']}; CPU {out.get('runner_cpu', {}).get('model')}"
+        f" x {out.get('runner_cpu', {}).get('count')}; {out['seconds']:.0f} s in all;"
+        f" run {out['run']}. Every "
         "drawer time is a wall time that includes the read-back's wait; a case's first draw is "
         "apart from its warm laps.",
         "",

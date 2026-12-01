@@ -63,6 +63,9 @@ echo "--- the CPUs"
 command -v taskset >/dev/null || { echo "measure_entry: no taskset; cannot pin to CPUs 0 and 1" >&2; exit 4; }
 taskset -c 0,1 true || { echo "measure_entry: cannot pin to CPUs 0 and 1" >&2; exit 4; }
 nproc --all
+lscpu || cat /proc/cpuinfo
+cpu_model=$( (lscpu 2>/dev/null | sed -n 's/^Model name: *//p'; sed -n 's/^model name[[:space:]]*: *//p' /proc/cpuinfo 2>/dev/null) | head -1)
+echo "CPU: ${cpu_model:-unknown}, $(nproc --all) CPUs"
 sha256sum "$streams"/*.xf
 status=0
 taskset -c 0,1 "$tool" --door gpu --out "$out/cases" \
@@ -74,6 +77,7 @@ summary=0
 if [ -f "$out/cases/manifest.json" ]; then
   "$python" "$root/gpu/ci/measure_summary.py" "$out/cases" "$out/measure.json" "$out/measure.md" \
     --part card --runner "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null || echo 'a GPU host'), $(nproc --all) CPUs, the tool pinned to CPUs 0 and 1" \
+    --cpu-model "${cpu_model:-unknown}" --cpu-count "$(nproc --all)" \
     --seconds "$(( $(date +%s) - start ))" || summary=$?
   echo "=== BEGIN measure.md (card)"
   cat "$out/measure.md"; echo
