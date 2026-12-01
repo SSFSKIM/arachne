@@ -1,0 +1,1147 @@
+//! The fluid: its scheme conserves dye, decays at the viscous rate and sheds eddies past a round
+//! obstacle at the frequency the physics gives; its bytes are the same however it is stepped;
+//! what it finds is put at the row it happened; and what it cannot compute it refuses by name.
+//!
+//! Each measured case prints its criterion and what it measured.
+
+#![allow(clippy::needless_range_loop)]
+
+mod common;
+#[path = "../examples/probe/fluid.rs"]
+mod probe;
+
+use std::f64::consts::PI;
+
+use arachne_sim::ShapeKind;
+use arachne_sim::fluid::{
+    CELL_LIMIT, CFL, DECLARATION_LAYOUT, DIFF, DIV_TOL, Fluid, MAX_SUBSTEPS, Region, Settings,
+    Side, Spec, finding,
+};
+use common::{TICK, f, report};
+
+const NAN_BITS: u32 = 0x7fc0_0000;
+
+fn region(kind: ShapeKind, x: f64, y: f64) -> Region {
+    Region {
+        kind,
+        position: [f(x), f(y)],
+        angle: 0.0,
+    }
+}
+
+fn ball(radius: f64) -> ShapeKind {
+    ShapeKind::Ball { radius: f(radius) }
+}
+
+fn cuboid(hx: f64, hy: f64) -> ShapeKind {
+    ShapeKind::Cuboid {
+        half_extents: vec![f(hx), f(hy)],
+    }
+}
+
+fn slip() -> [Side; 4] {
+    [Side::Slip, Side::Slip, Side::Slip, Side::Slip]
+}
+
+fn base(
+    cells: [u32; 2],
+    cell: f64,
+    viscosity: f64,
+    speed: f64,
+    limit: f64,
+    sides: [Side; 4],
+) -> Spec {
+    Spec {
+        cells,
+        cell: f(cell),
+        origin: [0.0, 0.0],
+        viscosity: f(viscosity),
+        speed: f(speed),
+        length: 1.0,
+        speed_limit: f(limit),
+        sides,
+        obstacles: Vec::new(),
+        dye: Vec::new(),
+        velocity: None,
+        lead: 0,
+        settings: Settings::default(),
+    }
+}
+
+fn fluid(spec: Spec) -> Fluid {
+    Fluid::new(spec).expect("a fluid")
+}
+
+fn refusal(spec: Spec) -> String {
+    match Fluid::new(spec) {
+        Err(e) => e.0,
+        Ok(_) => panic!("the declaration was accepted"),
+    }
+}
+
+/// `u = U sin(kx) cos(ky)`, `v = -U cos(kx) sin(ky)`, `k = pi / side`, on the faces of an `n` by
+/// `n` square of side `side`: divergence-free, and tangent to slip walls on its sides.
+fn cellular(n: usize, side: f64, speed: f64) -> (Vec<f32>, Vec<f32>) {
+    let h = side / n as f64;
+    let k = PI / side;
+    let mut us = vec![0.0f32; (n + 1) * n];
+    let mut vs = vec![0.0f32; n * (n + 1)];
+    for i in 0..=n {
+        for j in 0..n {
+            let (x, y) = (i as f64 * h, (j as f64 + 0.5) * h);
+            us[i * n + j] = f(speed * libm::sin(k * x) * libm::cos(k * y));
+        }
+    }
+    for i in 0..n {
+        for j in 0..=n {
+            let (x, y) = ((i as f64 + 0.5) * h, j as f64 * h);
+            vs[i * (n + 1) + j] = f(-speed * libm::cos(k * x) * libm::sin(k * y));
+        }
+    }
+    (us, vs)
+}
+
+/// What a run of ticks saw: the dye's smallest and largest values and the largest divergence
+/// measure, over every tick from the declaration on.
+struct Seen {
+    low: f32,
+    high: f32,
+    divergence: f32,
+}
+
+fn run(fl: &mut Fluid, ticks: usize) -> Seen {
+    let (mut low, mut high) = fl.dye_extremes();
+    let mut divergence = fl.divergence();
+    for _ in 0..ticks {
+        fl.step();
+        let (a, b) = fl.dye_extremes();
+        low = low.min(a);
+        high = high.max(b);
+        divergence = divergence.max(fl.divergence());
+    }
+    Seen {
+        low,
+        high,
+        divergence,
+    }
+}
+
+/// A closed square of slip walls stirred by one cell of rotation, its dye a disc a quarter of
+/// the region wide, or one cell.
+fn dye_closed(one_cell: bool) {
+    let n = 64;
+    let h = 1.0 / n as f64;
+    let dye = if one_cell {
+        vec![(region(cuboid(h / 4.0, h / 4.0), 40.5 * h, 46.5 * h), 1.0)]
+    } else {
+        vec![(region(ball(0.125), 0.5, 0.72), 1.0)]
+    };
+    let mut fl = fluid(Spec {
+        dye,
+        velocity: Some(cellular(n, 1.0, 0.5)),
+        ..base([64, 64], h, 0.001, 0.5, 1.0, slip())
+    });
+    let total = fl.dye_total();
+    let seen = run(&mut fl, 600);
+    let residual = fl.dye_residual();
+    let drift = fl.dye_drift() / total;
+    let what = if one_cell { "one cell" } else { "a blob" };
+    let (low, high) = (seen.low, seen.high);
+    println!(
+        "dye closed, {what}: residual {residual:.2e} a step (bound 1e-6); drift {drift:.2e} of \
+         the total; range [{low}, {high}] (declared [0, 1], margin 0.01); divergence {:.2e} \
+         (tolerance {DIV_TOL})",
+        seen.divergence
+    );
+    assert!(residual <= 1e-6, "the dye's residual {residual}");
+    assert!(
+        low >= -0.01 && high <= 1.01,
+        "the dye left [0, 1]: {low}, {high}"
+    );
+    assert!(seen.divergence <= DIV_TOL);
+    assert!(fl.findings().is_empty(), "found {:?}", fl.findings());
+}
+
+#[test]
+fn dye_is_conserved_in_a_closed_region() {
+    dye_closed(false);
+}
+
+#[test]
+fn one_cell_of_dye_is_conserved_in_a_closed_region() {
+    dye_closed(true);
+}
+
+/// A channel with a banded inflow on the left, an outflow on the right and slip walls, started
+/// at rest, past `obstacle`.
+fn channel(obstacle: Region) -> Spec {
+    let sides = [
+        Side::Inflow {
+            speed: 1.0,
+            dye: vec![[0.375, 0.625, 1.0]],
+        },
+        Side::Outflow,
+        Side::Slip,
+        Side::Slip,
+    ];
+    Spec {
+        obstacles: vec![obstacle],
+        ..base([128, 32], 1.0 / 32.0, 0.005, 1.0, 2.0, sides)
+    }
+}
+
+#[test]
+fn dye_is_conserved_with_the_sides_counted_and_the_sides_balance_from_rest() {
+    let mut fl = fluid(channel(region(cuboid(0.125, 0.125), 1.0, 0.5)));
+    let seen = run(&mut fl, 600);
+    let residual = fl.dye_residual();
+    let balance = fl.side_balance();
+    let left = fl.dye_left();
+    let entered = fl.dye_crossed() + left;
+    let (low, high) = (seen.low, seen.high);
+    println!(
+        "dye channel: residual {residual:.2e} a step (bound 1e-6); entered {entered:.4}, left \
+         {left:.4}; range [{low}, {high}] (margin 0.01); outflow against inflow, largest \
+         relative difference {balance:.2e} over every step (bound 1e-6); divergence {:.2e}",
+        seen.divergence
+    );
+    assert!(residual <= 1e-6, "the dye's residual {residual}");
+    assert!(
+        low >= -0.01 && high <= 1.01,
+        "the dye left [0, 1]: {low}, {high}"
+    );
+    assert!(
+        balance <= 1e-6,
+        "the outflow is off the inflow by {balance}"
+    );
+    assert!(left > 0.0, "no dye reached the outflow");
+    assert!(seen.divergence <= DIV_TOL);
+    assert!(fl.findings().is_empty(), "found {:?}", fl.findings());
+}
+
+#[test]
+fn an_obstacle_across_the_channel_is_refused() {
+    let message = refusal(channel(region(cuboid(0.125, 0.6), 2.0, 0.5)));
+    println!("an obstacle across the channel: {message}");
+    assert!(
+        message.contains("inflow faces and 0 outflow faces"),
+        "{message}"
+    );
+}
+
+/// The divergence-free mode of two cells' wavelength, from a checkerboard stream function, in a
+/// closed square whose viscosity sets the step count; the energy after each of 20 ticks.
+fn grid_scale(diff: f64) -> (Fluid, Vec<f64>) {
+    let n = 32usize;
+    let h = 1.0 / n as f64;
+    let a = 0.01 * h;
+    let psi = |i: usize, j: usize| {
+        if i == 0 || j == 0 || i == n || j == n {
+            0.0
+        } else if (i + j).is_multiple_of(2) {
+            a
+        } else {
+            -a
+        }
+    };
+    let mut us = vec![0.0f32; (n + 1) * n];
+    let mut vs = vec![0.0f32; n * (n + 1)];
+    for i in 0..=n {
+        for j in 0..n {
+            us[i * n + j] = f((psi(i, j + 1) - psi(i, j)) / h);
+        }
+    }
+    for i in 0..n {
+        for j in 0..=n {
+            vs[i * (n + 1) + j] = f(-(psi(i + 1, j) - psi(i, j)) / h);
+        }
+    }
+    let mut fl = fluid(Spec {
+        velocity: Some((us, vs)),
+        settings: Settings {
+            diff: f(diff),
+            ..Settings::default()
+        },
+        ..base([32, 32], h, 0.01, 0.02, 0.08, slip())
+    });
+    let mut energies = vec![fl.kinetic_energy()];
+    for _ in 0..20 {
+        fl.step();
+        energies.push(fl.kinetic_energy());
+    }
+    (fl, energies)
+}
+
+fn rises(energies: &[f64]) -> usize {
+    energies.windows(2).filter(|e| e[1] >= e[0]).count()
+}
+
+#[test]
+fn the_grid_scale_mode_decays_at_every_tick() {
+    let (fl, energies) = grid_scale(DIFF as f64);
+    let rose = rises(&energies);
+    let steps = fl.substeps();
+    println!(
+        "grid scale, diff {DIFF}: {steps} steps a tick; ticks whose energy did not fall {rose} \
+         of 20; energy after 20 ticks {:.2e} of its start",
+        energies[20] / energies[0]
+    );
+    // The diffusion term sets the count: 0.01 / (diff h^2) against 0.08 / (cfl h), a tick each.
+    assert_eq!(steps, 2);
+    assert_eq!(
+        rose, 0,
+        "the energy did not fall at every tick: {energies:?}"
+    );
+}
+
+#[test]
+fn a_diffusion_constant_past_the_time_scheme_s_limit_lets_the_same_mode_grow() {
+    // The control: the case above is one a looser rule fails.
+    let (fl, energies) = grid_scale(0.2);
+    let rose = rises(&energies);
+    println!(
+        "grid scale, diff 0.2: {} step a tick; ticks whose energy grew {rose} of 20",
+        fl.substeps()
+    );
+    assert!(rose >= 15, "the control did not grow: {energies:?}");
+}
+
+#[test]
+fn a_taylor_green_vortex_decays_at_the_viscous_rate() {
+    // A square of side 2 with slip walls, U = 1, nu = 0.01: its kinetic energy falls as
+    // exp(-4 nu k^2 t), k = pi / 2, fitted over 1,200 ticks.
+    let (n, side, nu) = (64, 2.0, 0.01);
+    let mut fl = fluid(Spec {
+        velocity: Some(cellular(n, side, 1.0)),
+        ..base([n as u32, n as u32], side / n as f64, nu, 1.0, 2.0, slip())
+    });
+    let mut energies = vec![fl.kinetic_energy()];
+    for _ in 0..1200 {
+        fl.step();
+        energies.push(fl.kinetic_energy());
+    }
+    let m = energies.len() as f64;
+    let (mut st, mut sl, mut stt, mut stl) = (0.0, 0.0, 0.0, 0.0);
+    for (i, e) in energies.iter().enumerate() {
+        let t = i as f64 * TICK;
+        let l = libm::log(*e);
+        st += t;
+        sl += l;
+        stt += t * t;
+        stl += t * l;
+    }
+    let slope = (m * stl - st * sl) / (m * stt - st * st);
+    let k = PI / side;
+    let expected = 4.0 * nu * k * k;
+    let ratio = -slope / expected;
+    let ok = (ratio - 1.0).abs() <= 0.02;
+    report(
+        "taylor-green 64",
+        &format!("4 nu k^2 = {expected:.5}/s"),
+        "measured rate over closed form",
+        ratio,
+        "0.98 to 1.02",
+        ok,
+    );
+    assert!(ok, "the decay rate is {ratio} of the closed form's");
+    assert!(fl.findings().is_empty(), "found {:?}", fl.findings());
+}
+
+/// The rule, from the same stored numbers: `max(1, ceil((limit / (cfl cell) + nu / (diff
+/// cell^2)) / 60))`.
+fn rule(spec: &Spec) -> u32 {
+    let h = spec.cell as f64;
+    let s = &spec.settings;
+    let terms = spec.speed_limit as f64 / (s.cfl as f64 * h)
+        + spec.viscosity as f64 / (s.diff as f64 * h * h);
+    (terms / 60.0).ceil().max(1.0) as u32
+}
+
+#[test]
+fn the_substep_count_follows_the_rule_from_the_declaration() {
+    let closed = |cell: f64, nu: f64, limit: f64| base([32, 32], cell, nu, 1.0, limit, slip());
+    for (what, spec, expected) in [
+        ("slow and thin", closed(0.1, 1e-4, 0.1), 1),
+        // The advection term the larger: 160 against 43.
+        ("set by its speed", closed(0.025, 0.4 / 150.0, 2.0), 4),
+        // The diffusion term the larger: 102.4 against 5.12.
+        ("set by its viscosity", closed(1.0 / 32.0, 0.01, 0.08), 2),
+    ] {
+        let steps = fluid(spec.clone()).substeps();
+        println!("substeps, {what}: {steps}, the rule's {}", rule(&spec));
+        assert_eq!(steps, rule(&spec), "{what}");
+        assert_eq!(steps, expected, "{what}");
+    }
+    let message = refusal(closed(0.001, 1e-4, 10.0));
+    println!("substeps over {MAX_SUBSTEPS}: {message}");
+    assert!(
+        message.contains(&format!("more than {MAX_SUBSTEPS}")),
+        "{message}"
+    );
+    assert!(message.contains("speed limit 10"), "{message}");
+    assert_eq!((CFL, DIFF), (0.5, 0.1));
+}
+
+#[test]
+fn what_a_fluid_cannot_compute_is_refused_with_its_numbers() {
+    let closed = || base([32, 32], 1.0 / 32.0, 0.01, 1.0, 2.0, slip());
+    let cases: Vec<(&str, Spec, &str)> = vec![
+        (
+            "cell counts",
+            Spec {
+                cells: [100, 30],
+                ..closed()
+            },
+            "not 100 by 30; the nearest: 96 or 104 along x, 24 or 32 along y",
+        ),
+        (
+            "a cell",
+            Spec {
+                cell: 0.0,
+                ..closed()
+            },
+            "cell is positive and finite, not 0",
+        ),
+        (
+            "a viscosity",
+            Spec {
+                viscosity: -1.0,
+                ..closed()
+            },
+            "viscosity is positive and finite, not -1",
+        ),
+        (
+            "a speed",
+            Spec {
+                speed: f32::NAN,
+                ..closed()
+            },
+            "speed is positive and finite, not NaN",
+        ),
+        (
+            "an inflow without an outflow",
+            Spec {
+                sides: [
+                    Side::Inflow {
+                        speed: 1.0,
+                        dye: Vec::new(),
+                    },
+                    Side::Slip,
+                    Side::Slip,
+                    Side::Slip,
+                ],
+                ..closed()
+            },
+            "1 inflow sides and 0 outflow sides",
+        ),
+        (
+            "an obstacle on an open side",
+            Spec {
+                obstacles: vec![region(ball(0.1), 4.0, 0.5)],
+                ..channel(region(ball(0.1), 2.0, 0.5))
+            },
+            "on the right side",
+        ),
+        (
+            "no fluid cell",
+            Spec {
+                obstacles: vec![region(cuboid(2.0, 2.0), 0.5, 0.5)],
+                ..closed()
+            },
+            "cover every one of the fluid's 32 by 32 cells",
+        ),
+        (
+            "a start in motion of the wrong size",
+            Spec {
+                velocity: Some((vec![0.0; 10], vec![0.0; 10])),
+                ..closed()
+            },
+            "has 10 x velocities and 10 y velocities; a fluid of 32 by 32 cells takes 1056 and \
+             1056",
+        ),
+        (
+            "a hull on one line",
+            Spec {
+                obstacles: vec![Region {
+                    kind: ShapeKind::ConvexHull {
+                        points: vec![0.0, 0.0, 0.1, 0.1, 0.2, 0.2],
+                    },
+                    position: [0.5, 0.5],
+                    angle: 0.0,
+                }],
+                ..closed()
+            },
+            "a hull of three corners or more",
+        ),
+    ];
+    for (what, spec, words) in cases {
+        let message = refusal(spec);
+        println!("refused, {what}: {message}");
+        assert!(message.contains(words), "{what}: {message}");
+    }
+}
+
+#[test]
+fn a_grid_at_the_cell_limit_is_accepted_and_one_more_cell_is_refused() {
+    let nx = (CELL_LIMIT / 128) as u32;
+    let spec = |cells: [u32; 2]| base(cells, 0.025, 0.01, 1.0, 2.0, slip());
+    let fl = fluid(spec([nx, 128]));
+    assert_eq!(fl.cells()[0] * fl.cells()[1], CELL_LIMIT);
+    for cells in [[CELL_LIMIT as u32 + 1, 1], [nx + 8, 128]] {
+        let message = refusal(spec(cells));
+        println!("over the limit: {message}");
+        assert!(
+            message.contains(&format!("more than the limit of {CELL_LIMIT}")),
+            "{message}"
+        );
+    }
+}
+
+/// A declaration that uses every part (the probe's): each kind of side, obstacles of each
+/// shape, turned, dye, a start in motion and a lead.
+fn everything() -> Spec {
+    probe::spec()
+}
+
+#[test]
+fn the_declaration_bytes_hold_every_number_given() {
+    let a = fluid(everything());
+    let b = fluid(everything());
+    assert_eq!(a.declaration_bytes(), b.declaration_bytes());
+    assert_eq!(
+        a.declaration_bytes()[..4],
+        DECLARATION_LAYOUT.to_le_bytes(),
+        "the layout leads"
+    );
+    type Change = fn(&mut Spec);
+    let changes: [(&str, Change); 20] = [
+        ("cells", |s| {
+            s.cells = [40, 16];
+            s.velocity = Some((vec![1.0; 41 * 16], vec![0.0; 40 * 17]));
+        }),
+        ("cell", |s| s.cell = 0.06),
+        ("origin", |s| s.origin[1] = -0.4),
+        ("viscosity", |s| s.viscosity = 0.02),
+        ("speed", |s| s.speed = 1.5),
+        ("length", |s| s.length = 0.3),
+        ("speed limit", |s| s.speed_limit = 3.0),
+        ("cfl", |s| s.settings.cfl = 0.4),
+        ("diff", |s| s.settings.diff = 0.09),
+        ("cycles", |s| s.settings.cycles = 3),
+        ("tolerance", |s| s.settings.tolerance = 1e-3),
+        ("a wall's speed", |s| s.sides[2] = Side::Wall { speed: 0.5 }),
+        ("a side's kind", |s| s.sides[3] = Side::Wall { speed: 0.0 }),
+        ("a band", |s| {
+            s.sides[0] = Side::Inflow {
+                speed: 1.0,
+                dye: vec![[-0.25, 0.0, 1.0], [0.0, 0.25, 0.25]],
+            }
+        }),
+        ("an obstacle's size", |s| s.obstacles[0].kind = ball(0.13)),
+        ("an obstacle's angle", |s| s.obstacles[1].angle = 0.31),
+        ("a hull's point", |s| {
+            s.obstacles[3].kind = ShapeKind::ConvexHull {
+                points: vec![-0.08, -0.06, 0.08, -0.06, 0.0, 0.09],
+            }
+        }),
+        ("a dye value", |s| s.dye[0].1 = 0.5),
+        ("a start in motion", |s| {
+            if let Some((us, _)) = &mut s.velocity {
+                us[3] = 0.9;
+            }
+        }),
+        ("the lead", |s| s.lead = 7),
+    ];
+    for (what, change) in changes {
+        let mut spec = everything();
+        change(&mut spec);
+        let c = fluid(spec);
+        assert_ne!(a.declaration_bytes(), c.declaration_bytes(), "{what}");
+    }
+}
+
+fn bits(xs: &[f32]) -> Vec<u32> {
+    xs.iter().map(|x| x.to_bits()).collect()
+}
+
+#[test]
+fn baking_at_once_is_stepping_tick_by_tick() {
+    let rows = 30;
+    let mut whole = fluid(everything());
+    let [nx, ny] = whole.cells();
+    let n = nx * ny;
+    let (mut velocity, mut dye) = (vec![0.0f32; rows * n * 2], vec![0.0f32; rows * n]);
+    whole.bake(rows, &mut velocity, &mut dye).expect("a bake");
+    assert_eq!(whole.ticks(), (whole.lead() as usize + rows - 1) as u64);
+
+    let mut stepped = fluid(everything());
+    let (mut v2, mut d2) = (vec![0.0f32; rows * n * 2], vec![0.0f32; rows * n]);
+    for _ in 0..stepped.lead() {
+        stepped.step();
+    }
+    for r in 0..rows {
+        if r > 0 {
+            stepped.step();
+        }
+        stepped.write_row(
+            &mut v2[2 * n * r..2 * n * (r + 1)],
+            &mut d2[n * r..n * (r + 1)],
+        );
+    }
+    assert!(
+        bits(&velocity) == bits(&v2),
+        "stepping changed the velocity"
+    );
+    assert!(bits(&dye) == bits(&d2), "stepping changed the dye");
+    assert_eq!(whole.findings(), stepped.findings());
+
+    let mut bytes = fluid(everything());
+    let (mut vb, mut db) = (vec![0u8; rows * n * 8], vec![0u8; rows * n * 4]);
+    bytes.bake_bytes(rows, &mut vb, &mut db).expect("a bake");
+    let le = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    assert!(
+        vb == le(&velocity) && db == le(&dye),
+        "the bytes are not the numbers"
+    );
+
+    // The flow moves, and a solid cell's row is zero.
+    assert!(dye.iter().any(|&x| x > 0.0) && velocity.iter().all(|x| x.is_finite()));
+    let solid = (0..n)
+        .find(|&c| !whole.is_fluid(c / ny, c % ny))
+        .expect("a solid cell");
+    assert_eq!(
+        (velocity[2 * solid], velocity[2 * solid + 1], dye[solid]),
+        (0.0, 0.0, 0.0)
+    );
+}
+
+#[test]
+fn a_fluid_bakes_once_and_refuses_a_buffer_of_the_wrong_length_before_any_work() {
+    let mut fl = fluid(everything());
+    let n = 32 * 16;
+    let message = fl
+        .bake(10, &mut vec![0.0; 10 * n * 2 - 1], &mut vec![0.0; 10 * n])
+        .expect_err("a short buffer")
+        .0;
+    println!("a short buffer: {message}");
+    assert!(message.contains("take 10240 and 5120"), "{message}");
+    assert_eq!(fl.ticks(), 0);
+    let message = fl.bake(0, &mut [], &mut []).expect_err("no row").0;
+    assert!(message.contains("one row or more"), "{message}");
+    fl.bake(10, &mut vec![0.0; 10 * n * 2], &mut vec![0.0; 10 * n])
+        .expect("a bake");
+    let message = fl
+        .bake(10, &mut vec![0.0; 10 * n * 2], &mut vec![0.0; 10 * n])
+        .expect_err("a second bake")
+        .0;
+    println!("a second bake: {message}");
+    assert!(message.contains("bakes once"), "{message}");
+}
+
+fn u32_at(bytes: &[u8], at: &mut usize) -> u32 {
+    let x = u32::from_le_bytes(bytes[*at..*at + 4].try_into().expect("four bytes"));
+    *at += 4;
+    x
+}
+
+fn text_at(bytes: &[u8], at: &mut usize) -> String {
+    let n = u32_at(bytes, at) as usize;
+    let text = String::from_utf8(bytes[*at..*at + n].to_vec()).expect("text");
+    *at += n;
+    text
+}
+
+fn values_at(bytes: &[u8], at: &mut usize, count: usize) -> Vec<u32> {
+    (0..count).map(|_| u32_at(bytes, at)).collect()
+}
+
+#[test]
+fn the_content_bytes_are_the_record_s_canonical_layout() {
+    let rows = 12;
+    let mut fl = fluid(everything());
+    let [nx, ny] = fl.cells();
+    let n = nx * ny;
+    let (mut velocity, mut dye) = (vec![0.0f32; rows * n * 2], vec![0.0f32; rows * n]);
+    fl.bake(rows, &mut velocity, &mut dye).expect("a bake");
+    let content = fluid(everything()).content_bytes(rows).expect("a content");
+    let id = fl.identity();
+    assert_eq!(
+        (
+            id.producer.as_str(),
+            id.solver.as_str(),
+            id.features.clone()
+        ),
+        ("arachne-sim", "arachne-sim", vec!["f32".to_string()])
+    );
+    let steps = fl.substeps();
+    assert_eq!(
+        id.integrator,
+        format!("fluid: upwind3, tvd dye, ab2, {steps} substeps, multigrid 2 cycles")
+    );
+
+    let at = &mut 0;
+    assert_eq!(&content[..4], b"ARBK");
+    *at = 4;
+    assert_eq!(u32_at(&content, at), 1, "the content's layout");
+    let strings: Vec<String> = (0..7).map(|_| text_at(&content, at)).collect();
+    assert_eq!(
+        strings,
+        [
+            id.producer,
+            id.producer_version,
+            id.solver,
+            id.solver_version,
+            id.integrator,
+            id.build,
+            "f32".to_string()
+        ]
+    );
+    assert_eq!(u32_at(&content, at), rows as u32);
+    assert_eq!(u32_at(&content, at), 2, "two channels");
+    for (name, shape, unit, values) in [
+        ("dye", vec![nx as u32, ny as u32], "1", &dye),
+        ("velocity", vec![nx as u32, ny as u32, 2], "u/s", &velocity),
+    ] {
+        assert_eq!(text_at(&content, at), name);
+        assert_eq!(content[*at], 1, "f32");
+        assert_eq!(content[*at + 1] as usize, shape.len(), "{name}'s rank");
+        *at += 2;
+        assert_eq!(values_at(&content, at, shape.len()), shape);
+        assert_eq!(text_at(&content, at), unit);
+        assert!(
+            values_at(&content, at, values.len()) == bits(values),
+            "{name}'s values"
+        );
+    }
+    assert_eq!(u32_at(&content, at), 0, "no event table");
+    assert_eq!(*at, content.len());
+}
+
+#[test]
+fn the_flow_bytes_hold_the_rows_and_no_identity() {
+    let rows = 12;
+    let mut fl = fluid(everything());
+    let [nx, ny] = fl.cells();
+    let n = nx * ny;
+    let (mut velocity, mut dye) = (vec![0.0f32; rows * n * 2], vec![0.0f32; rows * n]);
+    fl.bake(rows, &mut velocity, &mut dye).expect("a bake");
+    let flow = fluid(everything()).flow_bytes(rows).expect("a flow");
+    let mut expected = b"dye".to_vec();
+    for x in [nx as u32, ny as u32].into_iter().chain(bits(&dye)) {
+        expected.extend_from_slice(&x.to_le_bytes());
+    }
+    expected.extend_from_slice(b"velocity");
+    for x in [nx as u32, ny as u32, 2].into_iter().chain(bits(&velocity)) {
+        expected.extend_from_slice(&x.to_le_bytes());
+    }
+    assert!(flow == expected, "the flow bytes are not the rows");
+    assert_eq!(flow, fluid(everything()).flow_bytes(rows).expect("a flow"));
+    // The probe's line hashes these bytes for its own rows.
+    let mut fl = fluid(everything());
+    let (mut velocity, mut dye) = (
+        vec![0.0f32; probe::ROWS * n * 2],
+        vec![0.0f32; probe::ROWS * n],
+    );
+    fl.bake(probe::ROWS, &mut velocity, &mut dye)
+        .expect("a bake");
+    let flow = probe::flow();
+    let values = 4 * probe::ROWS * n;
+    assert_eq!(flow.len(), 3 + 8 + values + 8 + 12 + 2 * values);
+    assert!(
+        flow[3 + 8..3 + 8 + values] == dye.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()
+    );
+}
+
+/// A closed box of slip walls started at an enormous speed, which the first ticks overflow.
+fn overflowing(lead: u32) -> Spec {
+    let n = 32;
+    Spec {
+        velocity: Some(cellular(n, 1.0, 1e15)),
+        lead,
+        ..base([32, 32], 1.0 / 32.0, 0.01, 1.0, 2.0, slip())
+    }
+}
+
+#[test]
+fn a_state_made_non_finite_is_found_once_and_its_rows_are_nan() {
+    let rows = 10;
+    let mut fl = fluid(overflowing(0));
+    let n = 32 * 32;
+    let (mut velocity, mut dye) = (vec![0.0f32; rows * n * 2], vec![0.0f32; rows * n]);
+    fl.bake(rows, &mut velocity, &mut dye).expect("a bake");
+    let found = fl.findings();
+    println!(
+        "non-finite: found {found:?}, values {:?}",
+        fl.finding_values()
+    );
+    let at: Vec<usize> = (0..found.len())
+        .filter(|&k| found[k][1] == finding::FLOW_NON_FINITE)
+        .collect();
+    assert_eq!(at.len(), 1, "found once: {found:?}");
+    let row = found[at[0]][0] as usize;
+    assert!(found[at[0]][2] == 0 && fl.finding_values()[at[0]].is_nan());
+    assert!(
+        (1..rows).contains(&row),
+        "the overflow was not seen within the bake"
+    );
+    assert_eq!(
+        found[0],
+        [0, finding::FLOW_SPEED, 0, 0],
+        "the speed at row 0"
+    );
+    for r in 0..rows {
+        let v = &velocity[2 * n * r..2 * n * (r + 1)];
+        let d = &dye[n * r..n * (r + 1)];
+        if r < row {
+            assert!(
+                v.iter().chain(d).all(|x| x.is_finite()),
+                "row {r} before it"
+            );
+        } else {
+            assert!(
+                v.iter().chain(d).all(|x| x.to_bits() == NAN_BITS),
+                "row {r} is not the one quiet NaN"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_state_made_non_finite_in_the_lead_is_found_at_row_0_with_its_ticks_before_it() {
+    let lead = 8;
+    let mut fl = fluid(overflowing(lead));
+    let n = 32 * 32;
+    let (mut velocity, mut dye) = (vec![0.0f32; 4 * n * 2], vec![0.0f32; 4 * n]);
+    fl.bake(4, &mut velocity, &mut dye).expect("a bake");
+    // The same flow from row 0 at the declaration: the tick it went non-finite.
+    let mut plain = fluid(overflowing(0));
+    plain
+        .bake(4, &mut vec![0.0; 4 * n * 2], &mut vec![0.0; 4 * n])
+        .expect("a bake");
+    let tick = plain
+        .findings()
+        .iter()
+        .find(|k| k[1] == finding::FLOW_NON_FINITE)
+        .expect("non-finite")[0];
+    let found = fl.findings();
+    println!("non-finite in the lead: found {found:?}");
+    assert!(found.contains(&[0, finding::FLOW_NON_FINITE, lead - tick, 0]));
+    // Each kind once, at row 0, some ticks before it.
+    assert!(found.windows(2).all(|k| k[0][1] < k[1][1]), "{found:?}");
+    assert!(
+        found
+            .iter()
+            .all(|k| k[0] == 0 && (1..=lead).contains(&k[2]))
+    );
+    assert_eq!(found[0][1], finding::FLOW_NON_FINITE);
+    assert!(velocity.iter().chain(&dye).all(|x| x.to_bits() == NAN_BITS));
+}
+
+/// A closed box whose top is a lid moving at 1, started at rest; `tolerance` the divergence's.
+fn lid(limit: f32, tolerance: f32, lead: u32) -> Spec {
+    let still = Side::Wall { speed: 0.0 };
+    let sides = [
+        still.clone(),
+        still.clone(),
+        still,
+        Side::Wall { speed: 1.0 },
+    ];
+    Spec {
+        speed_limit: limit,
+        lead,
+        settings: Settings {
+            tolerance,
+            ..Settings::default()
+        },
+        ..base([32, 32], 1.0 / 32.0, 0.01, 1.0, 2.0, sides)
+    }
+}
+
+/// The lid's speed and divergence at each tick, from the declaration, read as it steps.
+fn readings(ticks: usize, limit: f32, tolerance: f32) -> Vec<(f32, f32)> {
+    let mut fl = fluid(lid(limit, tolerance, 0));
+    let mut out = vec![(fl.max_speed(), fl.divergence())];
+    for _ in 0..ticks {
+        fl.step();
+        out.push((fl.max_speed(), fl.divergence()));
+    }
+    out
+}
+
+#[test]
+fn a_speed_over_the_limit_is_found_at_each_tick_it_rises_above_it() {
+    let (limit, rows) = (0.4, 120);
+    let seen = readings(rows - 1, limit, 1.0);
+    let mut expected = Vec::new();
+    for t in 0..rows {
+        let above = seen[t].0 > limit;
+        if above && (t == 0 || seen[t - 1].0 <= limit) {
+            expected.push(([t as u32, finding::FLOW_SPEED, 0, 0], seen[t].0));
+        }
+    }
+    assert!(
+        !expected.is_empty(),
+        "the lid never drove the flow past {limit}"
+    );
+    let mut fl = fluid(lid(limit, 1.0, 0));
+    for _ in 1..rows {
+        fl.step();
+    }
+    let found: Vec<([u32; 4], f32)> = fl
+        .findings()
+        .iter()
+        .copied()
+        .zip(fl.finding_values().iter().copied())
+        .collect();
+    println!("speed over {limit}: found {found:?}");
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn a_speed_over_the_limit_in_the_lead_is_found_at_row_0_once_at_its_worst() {
+    let (limit, lead) = (0.4, 120u32);
+    let seen = readings(lead as usize + 10, limit, 1.0);
+    let lead_ticks = &seen[..lead as usize];
+    let worst = (0..lead as usize)
+        .filter(|&t| lead_ticks[t].0 > limit)
+        .max_by(|&a, &b| lead_ticks[a].0.total_cmp(&lead_ticks[b].0).then(b.cmp(&a)))
+        .expect("the lid drove the flow past the limit in the lead");
+    let mut expected = vec![(
+        [0, finding::FLOW_SPEED, lead - worst as u32, 0],
+        lead_ticks[worst].0,
+    )];
+    for t in lead as usize..seen.len() {
+        if seen[t].0 > limit && seen[t - 1].0 <= limit {
+            let row = (t - lead as usize) as u32;
+            expected.push(([row, finding::FLOW_SPEED, 0, 0], seen[t].0));
+        }
+    }
+    expected.sort_by_key(|e| e.0);
+    let mut fl = fluid(lid(limit, 1.0, lead));
+    let n = 32 * 32;
+    fl.bake(11, &mut vec![0.0; 11 * n * 2], &mut vec![0.0; 11 * n])
+        .expect("a bake");
+    let found: Vec<([u32; 4], f32)> = fl
+        .findings()
+        .iter()
+        .copied()
+        .zip(fl.finding_values().iter().copied())
+        .collect();
+    println!("speed over {limit} in a lead of {lead}: found {found:?}");
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn a_divergence_over_the_tolerance_is_found_at_the_tick_it_rises_above_it() {
+    let tolerance = 1e-12;
+    let seen = readings(30, 10.0, tolerance);
+    let first = seen
+        .iter()
+        .position(|r| r.1 > tolerance)
+        .expect("a divergence over the tolerance");
+    let mut fl = fluid(lid(10.0, tolerance, 0));
+    for _ in 0..30 {
+        fl.step();
+    }
+    let found = fl.findings();
+    println!("divergence over {tolerance}: found {found:?}, first at {first}");
+    let kinds: Vec<_> = found
+        .iter()
+        .filter(|k| k[1] == finding::FLOW_DIVERGENCE)
+        .collect();
+    assert_eq!(
+        kinds.first(),
+        Some(&&[first as u32, finding::FLOW_DIVERGENCE, 0, 0])
+    );
+    assert_eq!(fl.finding_values()[0], seen[first].1);
+}
+
+/// The round obstacle: a channel of cells of 0.025 with an inflow of speed `U = 1` on the left,
+/// an outflow on the right and slip walls; a ball of diameter `D` = 16 cells, its centre six
+/// diameters from the inflow and a quarter of a cell above the centreline, so that the mask is
+/// not symmetric; `nu = U D / Re`. 400 by 160 cells, a blockage of 10%.
+const CELL: f64 = 0.025;
+const DIAMETER: f64 = 16.0 * CELL;
+/// Ticks in `D / U`.
+const PER: usize = 24;
+
+fn obstacle(re: f64) -> (Spec, (f64, f64)) {
+    let (xc, yc) = (6.0 * DIAMETER, 160.0 * CELL / 2.0 + 0.25 * CELL);
+    let sides = [
+        Side::Inflow {
+            speed: 1.0,
+            dye: Vec::new(),
+        },
+        Side::Outflow,
+        Side::Slip,
+        Side::Slip,
+    ];
+    let spec = Spec {
+        obstacles: vec![region(ball(DIAMETER / 2.0), xc, yc)],
+        length: f(DIAMETER),
+        ..base([400, 160], CELL, DIAMETER / re, 1.0, 2.0, sides)
+    };
+    (spec, (xc, yc))
+}
+
+fn mean(xs: &[f64]) -> f64 {
+    xs.iter().sum::<f64>() / xs.len() as f64
+}
+
+fn half_range(xs: &[f64]) -> f64 {
+    let hi = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let lo = xs.iter().copied().fold(f64::INFINITY, f64::min);
+    0.5 * (hi - lo)
+}
+
+/// Upward crossings of `level`, in ticks, interpolated.
+fn crossings(xs: &[f64], level: f64) -> Vec<f64> {
+    let mut out = Vec::new();
+    for i in 1..xs.len() {
+        if xs[i - 1] < level && xs[i] >= level {
+            out.push((i - 1) as f64 + (level - xs[i - 1]) / (xs[i] - xs[i - 1]));
+        }
+    }
+    out
+}
+
+/// The lag from `low` to `high` ticks at which `b` follows `a` most closely (means removed).
+fn best_lag(a: &[f64], b: &[f64], low: usize, high: usize) -> usize {
+    let (ma, mb) = (mean(a), mean(b));
+    let n = a.len().min(b.len()) - high;
+    let mut best = (f64::NEG_INFINITY, low);
+    for lag in low..=high {
+        let s: f64 = (0..n).map(|t| (a[t] - ma) * (b[t + lag] - mb)).sum();
+        if s > best.0 {
+            best = (s, lag);
+        }
+    }
+    best.1
+}
+
+/// What a run past the obstacle recorded at every tick: the y velocity two and four diameters behind the
+/// obstacle's centre on its centreline, and the vorticity half a diameter above and below it,
+/// three diameters behind.
+struct Downstream {
+    at2: Vec<f64>,
+    at4: Vec<f64>,
+    above: Vec<f64>,
+    below: Vec<f64>,
+    fastest: f32,
+    divergence: f32,
+    fluid: Fluid,
+}
+
+fn downstream(re: f64, ticks: usize) -> Downstream {
+    let (spec, (xc, yc)) = obstacle(re);
+    let mut fl = fluid(spec);
+    let cell = |x: f64, y: f64| ((x / CELL).floor() as usize, (y / CELL).floor() as usize);
+    let corner = |x: f64, y: f64| ((x / CELL).round() as usize, (y / CELL).round() as usize);
+    let p2 = cell(xc + 2.0 * DIAMETER, yc);
+    let p4 = cell(xc + 4.0 * DIAMETER, yc);
+    let up = corner(xc + 3.0 * DIAMETER, yc + 0.5 * DIAMETER);
+    let down = corner(xc + 3.0 * DIAMETER, yc - 0.5 * DIAMETER);
+    let (mut at2, mut at4, mut above, mut below) = (vec![], vec![], vec![], vec![]);
+    let (mut fastest, mut divergence) = (0.0f32, 0.0f32);
+    for _ in 0..ticks {
+        fl.step();
+        at2.push(fl.cell_velocity(p2.0, p2.1)[1] as f64);
+        at4.push(fl.cell_velocity(p4.0, p4.1)[1] as f64);
+        above.push(fl.corner_vorticity(up.0, up.1) as f64);
+        below.push(fl.corner_vorticity(down.0, down.1) as f64);
+        fastest = fastest.max(fl.max_speed());
+        divergence = divergence.max(fl.divergence());
+    }
+    Downstream {
+        at2,
+        at4,
+        above,
+        below,
+        fastest,
+        divergence,
+        fluid: fl,
+    }
+}
+
+#[test]
+fn the_flow_past_a_round_obstacle_is_steady_at_a_reynolds_number_of_20() {
+    // To 100 D/U, the time it was measured to settle by.
+    let w = downstream(20.0, 100 * PER);
+    let n = w.at2.len();
+    let amplitude = half_range(&w.at2[n - 20 * PER..]);
+    let (steps, fastest, divergence) = (w.fluid.substeps(), w.fastest, w.divergence);
+    println!(
+        "obstacle at 20: amplitude {amplitude:.2e} U over the last 20 D/U (bound 0.01); {steps} \
+         steps a tick; largest speed {fastest:.3}; divergence {divergence:.2e}"
+    );
+    assert_eq!(steps, 8);
+    assert!(amplitude < 0.01, "the flow is not steady: {amplitude}");
+    assert!(
+        w.fluid.findings().is_empty(),
+        "found {:?}",
+        w.fluid.findings()
+    );
+}
+
+#[test]
+fn the_flow_past_a_round_obstacle_sheds_eddies_at_a_reynolds_number_of_150() {
+    // To 75 D/U, by which it was measured to have settled, and ten periods more.
+    let w = downstream(150.0, 128 * PER);
+    let n = w.at2.len();
+    let amplitude = half_range(&w.at2[n - 20 * PER..]);
+    let tail = &w.at2[n - 60 * PER..];
+    let c = crossings(tail, mean(tail));
+    let all: Vec<f64> = c.windows(2).map(|p| p[1] - p[0]).collect();
+    assert!(
+        all.len() >= 8,
+        "fewer than eight periods in the last 60 D/U: {all:?}"
+    );
+    let periods = &all[all.len() - 8..];
+    let t = mean(periods);
+    let hi = periods.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let lo = periods.iter().copied().fold(f64::INFINITY, f64::min);
+    let spread = (hi - lo) / t;
+    let strouhal = DIAMETER / (t * TICK);
+    // Over the last eight periods: the vorticity's sign above and below the centreline, the lag
+    // between its two signals' peaks as a fraction of the period, and how fast the pattern
+    // travels from two diameters behind to four.
+    let window = (8.0 * t).round() as usize;
+    let last = |xs: &[f64]| xs[n - window..].to_vec();
+    let (above, below) = (last(&w.above), last(&w.below));
+    let (va, vb) = (mean(&above), mean(&below));
+    let flipped: Vec<f64> = above.iter().map(|x| -x).collect();
+    let tp = t.round() as usize;
+    let lag = best_lag(&flipped, &below, 0, tp - 1) as f64 / t;
+    let travel = best_lag(&last(&w.at2), &last(&w.at4), 1, tp) as f64 * TICK;
+    let pattern = 2.0 * DIAMETER / travel;
+    let (steps, fastest, divergence) = (w.fluid.substeps(), w.fastest, w.divergence);
+    println!(
+        "obstacle at 150: amplitude {amplitude:.3} U (over 0.1); eight periods within {:.2}% \
+         (2%); St {strouhal:.4} (0.16 to 0.22); vorticity above {va:.3} (negative), below \
+         {vb:.3} (positive); their peaks {lag:.2} of a period apart (0.4 to 0.6); the pattern \
+         travels at {pattern:.2} U (0.4 to 1.0); {steps} steps a tick; largest speed \
+         {fastest:.3}; divergence {divergence:.2e}",
+        100.0 * spread
+    );
+    assert_eq!(steps, 4);
+    assert!(amplitude > 0.1, "the flow does not shed: {amplitude}");
+    assert!(spread <= 0.02, "the periods do not agree: {periods:?}");
+    assert!((0.16..=0.22).contains(&strouhal), "St {strouhal}");
+    assert!(
+        va < 0.0 && vb > 0.0,
+        "the eddies do not alternate: {va}, {vb}"
+    );
+    assert!(
+        (0.4..=0.6).contains(&lag),
+        "their peaks are {lag} of a period apart"
+    );
+    assert!(
+        (0.4..=1.0).contains(&pattern),
+        "the pattern travels at {pattern} U"
+    );
+    assert!(
+        w.fluid.findings().is_empty(),
+        "found {:?}",
+        w.fluid.findings()
+    );
+}

@@ -13,11 +13,16 @@
 //!
 //! Beside its rows a world records what it found ([`World::findings`]): a body whose state went
 //! non-finite or above the world's speed limits, and two bodies that passed through each other.
+//!
+//! A [`fluid::Fluid`] is a small incompressible flow in the plane on the same clock, computed by
+//! the crate itself: given its region, sides, obstacles, dye and viscosity, it writes the rows
+//! of its bake into buffers it is handed and keeps none ([`fluid`]).
 
 // solver.rs is compiled twice on purpose, as two::solver and three::solver.
 #![allow(clippy::duplicate_mod)]
 
 mod encode;
+pub mod fluid;
 mod points;
 pub mod spec;
 mod three;

@@ -23,6 +23,16 @@ told from one (:data:`TUNNELLED`).
 :meth:`World.declaration_bytes` is everything the world was given, in order;
 :meth:`World.trace_bytes` is the canonical bytes of the bake content its rows make (channels
 ``pose`` and ``velocity``, event table ``contact``, and :meth:`World.identity`).
+
+A :class:`Fluid` is a small incompressible flow in the plane on the same clock: a region of
+``nx`` by ``ny`` square cells (at most :data:`CELL_LIMIT`), its four sides, its obstacles, its
+dye and its viscosity, every number a float32. :meth:`Fluid.bake` runs its lead and returns its
+rows as two ``bytes`` objects filled in place, ``velocity`` (``[rows, nx, ny, 2]``, u/s) and
+``dye`` (``[rows, nx, ny]``), each cell's value at its centre; the fluid keeps none.
+:meth:`Fluid.findings` is what it found (``row, kind, lead, 0``): a state that is not finite
+(:data:`FLOW_NON_FINITE`; its rows are then NaN), a speed above its speed limit
+(:data:`FLOW_SPEED`) and a divergence above :data:`DIV_TOL` (:data:`FLOW_DIVERGENCE`); one found
+in the lead is at row 0, with the ticks before row 0 it happened as ``lead``.
 """
 
 from __future__ import annotations
@@ -35,8 +45,13 @@ from arachne_sim._sim import (
     ANGULAR_SPEED_CAP,
     ANGULAR_SPEED_CAPPED,
     ANGULAR_SPEED_LIMIT,
+    CELL_LIMIT,
     CONTENT_LAYOUT,
     DECLARATION_LAYOUT,
+    DIV_TOL,
+    FLOW_DIVERGENCE,
+    FLOW_NON_FINITE,
+    FLOW_SPEED,
     NON_FINITE,
     SPEED,
     SPEED_CAP,
@@ -44,6 +59,7 @@ from arachne_sim._sim import (
     SPEED_LIMIT,
     TUNNELLED,
 )
+from arachne_sim._sim import Fluid as _Fluid
 from arachne_sim._sim import World as _World
 
 __all__ = [
@@ -51,14 +67,20 @@ __all__ = [
     "ANGULAR_SPEED_CAP",
     "ANGULAR_SPEED_CAPPED",
     "ANGULAR_SPEED_LIMIT",
+    "CELL_LIMIT",
     "CONTENT_LAYOUT",
     "DECLARATION_LAYOUT",
+    "DIV_TOL",
+    "FLOW_DIVERGENCE",
+    "FLOW_NON_FINITE",
+    "FLOW_SPEED",
     "NON_FINITE",
     "SPEED",
     "SPEED_CAP",
     "SPEED_CAPPED",
     "SPEED_LIMIT",
     "TUNNELLED",
+    "Fluid",
     "World",
 ]
 
@@ -100,5 +122,21 @@ class World(_World):
         :data:`TUNNELLED` minus the depth the sweep saw the two bodies penetrating, else the
         closest distance it measured within the allowed linear error, or NaN when it could not
         show them apart; NaN for :data:`NON_FINITE`.
+        """
+        return np.frombuffer(self._finding_values(), dtype="<f4")
+
+
+class Fluid(_Fluid):
+    def findings(self) -> npt.NDArray[np.uint32]:
+        """What was found so far, ``[findings, 4]`` (row, kind, lead, 0), sorted, read-only:
+        ``lead`` is the ticks before row 0 a finding of the lead happened (0 in the stay).
+        """
+        data, count = self._findings()
+        return np.frombuffer(data, dtype="<u4").reshape((count, 4))
+
+    def finding_values(self) -> npt.NDArray[np.float32]:
+        """The value of each of :meth:`findings`, in order, read-only: the speed (u/s) for
+        :data:`FLOW_SPEED`, the divergence's measure (``max |div| * cell / speed``) for
+        :data:`FLOW_DIVERGENCE`, NaN for :data:`FLOW_NON_FINITE`.
         """
         return np.frombuffer(self._finding_values(), dtype="<f4")

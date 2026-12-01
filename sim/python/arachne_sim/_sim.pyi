@@ -1,4 +1,4 @@
-"""The extension module (src/python.rs); the package's World extends its World."""
+"""The extension module (src/python.rs); the package's World and Fluid extend its own."""
 
 from collections.abc import Sequence
 from typing import Any
@@ -15,6 +15,11 @@ ANGULAR_SPEED: int
 TUNNELLED: int
 SPEED_CAPPED: int
 ANGULAR_SPEED_CAPPED: int
+CELL_LIMIT: int
+DIV_TOL: float
+FLOW_NON_FINITE: int
+FLOW_SPEED: int
+FLOW_DIVERGENCE: int
 
 # A float32 number or numbers: a numpy.float32, or any object exposing a float32 buffer.
 Floats = Any
@@ -127,4 +132,38 @@ class World:
     def units(self) -> tuple[str, str]: ...
     def declaration_bytes(self) -> bytes: ...
     def trace_bytes(self) -> bytes: ...
+    def identity(self) -> tuple[str, str, str, str, str, str, list[str]]: ...
+
+class Fluid:
+    def __init__(
+        self,
+        *,
+        cells: tuple[int, int],
+        cell: Floats,
+        origin: Floats,
+        viscosity: Floats,
+        speed: Floats,
+        length: Floats,
+        speed_limit: Floats,
+        sides: Sequence[Sequence[Any]],
+        obstacles: Sequence[Sequence[Any]] | None = None,
+        dye: Sequence[Sequence[Any]] | None = None,
+        velocity: tuple[Floats, Floats] | None = None,
+        lead: int = 0,
+    ) -> None: ...
+    @property
+    def cells(self) -> tuple[int, int]: ...
+    @property
+    def substeps(self) -> int: ...
+    @property
+    def lead(self) -> int: ...
+    @property
+    def ticks(self) -> int: ...
+    def bake(self, rows: int) -> tuple[bytes, bytes]: ...
+    def content_bytes(self, rows: int) -> bytes: ...
+    def flow_bytes(self, rows: int) -> bytes: ...
+    def _findings(self) -> tuple[bytes, int]: ...
+    def _finding_values(self) -> bytes: ...
+    def units(self) -> tuple[str, str]: ...
+    def declaration_bytes(self) -> bytes: ...
     def identity(self) -> tuple[str, str, str, str, str, str, list[str]]: ...

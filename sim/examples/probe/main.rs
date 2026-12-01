@@ -1,9 +1,11 @@
 //! The determinism probe. Builds a 2D and a 3D world from literal numbers, steps each for 600
 //! ticks and prints the SHA-256 of its trace (every body's pose and velocity, and the pairs in
-//! contact, at every tick); then each audited path's case, as the bits of its result. Its output
-//! is compared between builds, processes and systems (README.md, "Determinism").
+//! contact, at every tick); then each audited path's case, as the bits of its result; then the
+//! SHA-256 of a fluid's flow bytes (its rows, without the build's identity). Its output is
+//! compared between builds, processes and systems (README.md, "Determinism").
 
 mod cases;
+mod fluid;
 mod three;
 mod trace;
 mod two;
@@ -31,4 +33,5 @@ fn main() {
     for (name, bits) in cases::all() {
         println!("case {name} {bits}");
     }
+    println!("fluid 2d {}", digest(&fluid::flow()));
 }

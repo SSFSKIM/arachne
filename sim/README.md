@@ -60,10 +60,10 @@ What the numbers mean where the solver leaves a choice:
 | `vendor/` | the solver's three corrected crates, as upstream wrote them (`vendor/VENDORED.md`) |
 | `rust-toolchain.toml` | the core's toolchain, 1.99.1 |
 | `clippy.toml` | the core's rules: no fused multiply-add, no platform transcendental function, in this crate's code |
-| `src/` | the world (`world.rs`), what it is given (`spec.rs`), its two encodings (`encode.rs`), the solver in each dimension (`solver.rs`, compiled as `two` and `three`), the point-mass integrator (`points.rs`) and the Python binding (`python.rs`) |
+| `src/` | the world (`world.rs`), what it is given (`spec.rs`), its two encodings (`encode.rs`), the solver in each dimension (`solver.rs`, compiled as `two` and `three`), the point-mass integrator (`points.rs`), the fluid (`fluid.rs`, its binding in `fluid/python.rs`) and the Python binding (`python.rs`) |
 | `python/arachne_sim/`, `pyproject.toml` | the Python package, the engine's `sim` extra; its `World` hands rows out as read-only arrays |
 | `examples/probe/` | the determinism probe (below) |
-| `tests/` | the closed-form cases (`closed_forms.rs`), a world's bytes and refusals (`world.rs`), the probe's worlds in pieces (`stepping.rs`), the binding's tests (`python/`) |
+| `tests/` | the closed-form cases (`closed_forms.rs`), a world's bytes and refusals (`world.rs`), the probe's worlds in pieces (`stepping.rs`), the fluid's probes, bytes, findings and refusals (`fluid.rs`), the binding's tests (`python/`) |
 | `ci/` | the gates' scripts and the checks they run |
 
 The gates (`.github/ci-kit.yml`) run when `sim/` changes: `sim-lint` (format, clippy, the checks'
@@ -104,6 +104,61 @@ within the solver's prediction distance, on the side they began, never deeper in
 the allowed linear error, are a contact the solver registered a tick late, and are not found. A
 stated limit: a body that grazes over an edge of a thin shape no deeper than the solver's allowed
 linear error, and ends within the prediction distance on its far side, is also not found.
+
+## A fluid
+
+`fluid::Fluid` is a small incompressible flow in the plane, computed by the crate itself on the
+same clock: a region of `nx` by `ny` square cells (each a multiple of 8 and at least 16, at most
+`CELL_LIMIT` = 65,536 together, a limit provisional until a tick at it is timed on the production
+CPU class), its four sides (a wall, moving along itself or not; a slip side; an inflow of one
+speed carrying bands of dye; an outflow), obstacles (the world's shape kinds, at rest, their
+surface not slipping, a cell solid when its centre is inside one), dye painted by shapes, a
+viscosity, a reference speed and length (the Reynolds number's, in the declaration though they
+move no number), a speed limit, a start in motion on the faces, and a lead: ticks run before row
+0 and not stored.
+
+- **The scheme.** The state is staggered: velocities on the faces, pressure and dye at the
+  centres, all `f32`. Momentum is advected in flux form with a third-order upwind-biased face
+  value, diffused by the centred second difference, and advanced by the two-step Adams-Bashforth
+  form (its first step Euler's). Dye moves as fluxes through the faces (flux-limited Lax-Wendroff,
+  van Leer's limiter), so what leaves one cell enters its neighbour; it has no diffusivity of its
+  own. A first-order scheme was not taken: its own viscosity, about half the speed times the cell,
+  is larger than a declared one at these grids, and a flow that should shed would not.
+- **A tick** is `max(1, ceil((speed_limit / (CFL cell) + viscosity / (DIFF cell^2)) / 60))` equal
+  steps, `CFL` 0.5 and `DIFF` 0.1, at most 32: the two terms are added because the scheme's
+  fastest decaying mode, two cells long, is where the upwind bias and the diffusion act together,
+  and the Adams-Bashforth form is stable there only while their sum stays under 1 (a rule taking
+  the larger of the two went unstable at a Reynolds number of 40). A tick's work is a function of
+  the declaration alone.
+- **The pressure** is solved on the fluid cells by two cycles of a cell-centred multigrid a step
+  (ten for the start), from the last step's, with no convergence test. What it leaves is measured
+  at every tick, `max |div| * cell / speed`, and held to `DIV_TOL` = 2e-4: four times the largest
+  seen over every probe, never loosened, since the dye's conservation rests on it. An outflow
+  takes what reaches it, plus one velocity on all its faces that balances the inflow; a connected
+  set of cells that fluid could enter and not leave, or the reverse, is refused.
+- **What a fluid finds** (`Fluid::findings`, `[row, kind, lead, 0]`, a value each): a state that is
+  not finite (`FLOW_NON_FINITE`, once; it then computes nothing more and every number of a row is
+  the one quiet NaN), a speed above its speed limit (`FLOW_SPEED`) and a divergence above the
+  tolerance (`FLOW_DIVERGENCE`), each at the tick it rises above. One found in the lead is at row
+  0, the worst of its kind, with the ticks before row 0 it happened as `lead`.
+- **Its bytes.** It keeps no rows: `bake` writes them into buffers it is handed (row `r` is tick
+  `lead + r`: `velocity`, `[nx, ny, 2]` in u/s, each cell's mean of its faces, and `dye`, `[nx,
+  ny]`, at the cells' centres, `i` along x; zero in a solid cell), and the binding fills two
+  `bytes` objects in place with the interpreter's lock released. Its declaration bytes (its own
+  layout, `fluid::DECLARATION_LAYOUT`) hold every number it was given and the settings; its
+  content bytes are the record's canonical layout and hold the build; its flow bytes, the rows
+  without any identity, are what builds and systems compare.
+
+What the probes measured, and pin (`tests/fluid.rs`): dye conserved within 1e-6 a step of the dye
+there is, counting what crosses the sides, for a blob, for one cell and for a banded inflow
+past an obstacle; the outflow balancing the inflow from the first step of a flow from rest; the
+grid-scale mode losing energy at every tick (and growing when `DIFF` is 0.2); a Taylor-Green
+vortex decaying at the viscous rate within 2% (0.9999 of it at 64 by 64); and past a round
+obstacle of 16 cells in a channel of 400 by 160, a flow steady at a Reynolds number of 20 and
+shedding at 150, alternating eddies travelling downstream at a Strouhal number of 0.19 (0.16 to
+0.22 pinned). It is steady at 40 and sheds at 60, either side of the 47 an unbounded stream
+gives, so the scheme's own viscosity is small. A tick at the limit cost about 19 ms on the CI
+runner alone.
 
 ## Determinism
 
@@ -261,5 +316,12 @@ drag and spring were added) gave the same digests at the release and at the pin,
 their inputs reach none of the calls with a value at which the platform's functions round
 differently. That is why two agreeing runs prove
 nothing, and why the audit reads the import list.
+
+Its last line, `fluid 2d`, is the SHA-256 of a fluid's flow bytes: 120 rows of a 32 by 16 flow
+from literal numbers that uses every part a fluid is given (each kind of side, obstacles of each
+shape kind turned, painted dye, a start in motion, a lead). The flow bytes hold no build stamp, so
+the line compares across the two builds `sim-identity` makes and the three systems
+`sim-probe.yml` runs; the fluid's arithmetic is plain loops of exact operations in one thread,
+with `libm` for the one cosine and sine of a turned shape.
 
 Run it with `cargo run --release --locked --example probe` from `sim/`.
