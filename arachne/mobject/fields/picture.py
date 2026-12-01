@@ -134,13 +134,8 @@ class FieldPicture(PlacedPoints, FieldDrawing, AbstractImageMobject):
             start=start,
             rate=rate,
         )
+        self._field_admit(_centres(sampling))
         shown = self._field_shows()
-        domain = shown.domain()
-        if domain is not None and not shown.contains(_centres(sampling)).all():
-            raise ValueError(
-                f"The picture samples its source outside the source's domain"
-                f" ({domain.low} to {domain.high}): keep x_range and y_range inside it."
-            )
 
         def values() -> np.ndarray | None:
             reading = shown.read(channel, _centres(sampling), self._field_time)

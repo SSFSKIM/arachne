@@ -1,0 +1,322 @@
+"""A base object moved by a source: a line displaced, or a row of marks.
+
+A :class:`Displaced` takes a base object in the plane and shows it moved,
+at each shown time, by its source's value: a scalar channel's along
+``direction`` (a unit vector), a vector channel's by the vector itself,
+each times ``scale``. It keeps the base object's style and structure; the
+base object itself is left as it is.
+
+- **A line** (a base with points of its own and no submobjects, as a
+  :class:`~.Line` with curves inserted, a :class:`~.ParametricFunction` or
+  a polyline) moves each of its anchors by the value there, and joins them
+  by straight lines in the value: a handle moves by the anchors'
+  displacements, mixed as its place on its curve. Its samples are its
+  anchors.
+- **A row of marks** (a base whose submobjects are separate marks, as a
+  :class:`~.VGroup` of :class:`~.Dot`) moves each mark rigidly by the value
+  at its own centre, so no mark changes its shape. Its samples are the
+  marks' centres.
+
+At a sample the displacement is the source's value there exactly. Between
+the samples of a line, the value shown departs from the source's by at most
+:attr:`Displaced.bound`, which is stated only where it is true: for a line
+whose curves are straight and evenly parametrised, showing a sum of plain
+travelling or standing waves (amplitudes ``A_i``, wavelengths ``L_i``),
+``sum(A_i * (1 - cos(pi * h / L_i)))`` for samples at most ``h`` apart. For
+anything else (a packet, a wave from a point, a product, a formula with no
+wave, a curved base, a row of marks) it is ``None``.
+
+The drawing's members mirror the base's family: each member with points is
+a derived path, fixed when the drawing is made, so the record keeps its
+shown time and not its points.
+"""
+
+from __future__ import annotations
+
+__all__ = ["Displaced"]
+
+import functools
+import hashlib
+import math
+from fractions import Fraction
+from typing import Any
+
+import numpy as np
+
+from ...constants import UP
+from ...fields.source import Source
+from ..mobject import Mobject
+from ..types.vectorized_mobject import VGroup, VMobject
+from .drawing import FieldDrawing, PlacedPoints
+
+#: Where a curve's four points sit along it: each the share of the curve's
+#: end anchor's displacement it takes.
+_SHARES = np.array([0.0, 1 / 3, 2 / 3, 1.0])
+
+
+def _rows(data: bytes) -> np.ndarray:
+    """The ``(n, 3)`` points ``data`` holds, read-only."""
+    return np.frombuffer(data, dtype=np.float64).reshape(-1, 3)
+
+
+@functools.lru_cache(maxsize=8)
+def _displacements(
+    source: Source,
+    channel: str,
+    positions: bytes,
+    time: Fraction,
+    along: tuple[float, float, float] | None,
+    scale: float,
+) -> np.ndarray:
+    """The displacement ``channel`` of ``source`` gives at each of
+    ``positions`` at ``time``: its value times ``scale``, along ``along`` for
+    a scalar, ``(n, 3)``, read-only.
+    """
+    values = np.asarray(source.read(channel, _rows(positions), time).values)
+    if along is None:
+        found = scale * values
+    else:
+        found = scale * np.multiply.outer(values, np.array(along))
+    found = np.array(found, dtype=np.float64)
+    found.flags.writeable = False
+    return found
+
+
+def _anchors(points: np.ndarray) -> np.ndarray:
+    """Each cubic curve's two anchors, in turn, ``(2 * curves, 3)``."""
+    return points.reshape(-1, 4, 3)[:, [0, 3]].reshape(-1, 3)
+
+
+def _straight(points: np.ndarray) -> bool:
+    """Whether every cubic curve of ``points`` is a straight segment with its
+    handles at its thirds, so a mix of its anchors' displacements by place
+    is one in arc length too.
+    """
+    curves = points.reshape(-1, 4, 3)
+    start, end = curves[:, 0], curves[:, 3]
+    thirds = (
+        start[:, np.newaxis]
+        + _SHARES[np.newaxis, :, np.newaxis] * (end - start)[:, np.newaxis]
+    )
+    size = max(float(np.abs(points).max()), 1.0)
+    return bool(np.abs(curves - thirds).max() <= 1e-9 * size)
+
+
+def _gap(positions: np.ndarray) -> float:
+    """The most two neighbouring samples are apart."""
+    if len(positions) < 2:
+        return 0.0
+    return float(np.linalg.norm(np.diff(positions, axis=0), axis=1).max())
+
+
+class Displaced(FieldDrawing, VGroup):
+    """``base``, a line or a row of marks in the plane, moved by ``channel``
+    of ``source`` (see the module's docs): along ``direction`` for a scalar
+    channel, by the vector for a vector channel, each times ``scale``;
+    ``start`` and ``rate`` are its clock from the first sample on.
+
+    ``Displaced(Line(4 * LEFT, 4 * RIGHT).insert_n_curves(199), Formula(dimension=2, h=PlaneWave(wavelength=2, speed=1)), "h", scale=0.5)``
+    """
+
+    _field_bound: float | None
+
+    def __init__(
+        self,
+        base: Mobject,
+        source: Source,
+        channel: str,
+        *,
+        direction: Any = UP,
+        scale: float = 1.0,
+        start: float | Fraction = 0,
+        rate: float | Fraction = 1,
+        **kwargs: Any,
+    ) -> None:
+        scale = float(scale)
+        if not math.isfinite(scale) or scale == 0:
+            raise ValueError(f"A scale is a finite number other than 0, not {scale!r}.")
+        given = np.asarray(direction, dtype=np.float64).reshape(-1)
+        unit = np.zeros(3)
+        unit[: min(3, len(given))] = given[:3]
+        size = float(np.linalg.norm(unit))
+        if not math.isfinite(size) or size == 0 or unit[2] != 0:
+            raise ValueError(
+                f"A direction is a vector in the plane other than 0, not {direction!r}."
+            )
+        unit = unit / size
+        if isinstance(base, FieldDrawing):
+            raise TypeError("A Displaced moves a base object, not a field drawing.")
+        if not isinstance(base, VMobject):
+            raise TypeError(
+                f"A Displaced moves a vectorized object; a {type(base).__name__} is"
+                " not one."
+            )
+        own_points = len(base.points) > 0
+        if own_points and not base.submobjects:
+            kind = "line"
+            line = np.array(base.points, dtype=np.float64)
+            positions = _anchors(line)
+        elif not own_points and base.submobjects:
+            kind = "marks"
+            positions = np.array(
+                [mark.get_center() for mark in base.submobjects], dtype=np.float64
+            )
+        else:
+            raise ValueError(
+                "A Displaced moves a line (an object with points and no"
+                " submobjects) or a row of marks (a group of them, each moved"
+                f" whole); this {type(base).__name__} is neither."
+            )
+        positions = np.array(positions)
+        positions[:, 2] = 0.0
+        data = positions.tobytes()
+        super().__init__(**kwargs)
+        self._init_field(
+            source,
+            channel,
+            sampling=("displaced", kind, data, tuple(unit), scale),
+            samples=(len(np.unique(positions, axis=0)),),
+            spacing=(_gap(positions),),
+            start=start,
+            rate=rate,
+        )
+        self._field_admit(positions)
+        spec = self._field_source.channels()[channel]
+        along = tuple(float(c) for c in unit) if spec.rank == "scalar" else None
+        if kind == "line":
+            self.add(_Moved(self, base, line.tobytes(), data, along, scale, None))
+            bound = None
+            waves = self._field_source.plain_waves(channel)
+            if waves is not None and _straight(line):
+                h = _gap(positions)
+                bound = float(
+                    sum(a * (1 - math.cos(math.pi * h / lam)) for a, lam in waves)
+                )
+        else:
+            self.add(
+                *(
+                    _mirror(self, mark, data, along, scale, index)
+                    for index, mark in enumerate(base.submobjects)
+                )
+            )
+            bound = None
+        self.__dict__["_field_bound"] = bound
+
+    @property
+    def bound(self) -> float | None:
+        """The most the value a line shows between two samples departs from
+        its source's, in the channel's unit, where a bound is true; else
+        ``None`` (see the module's docs).
+        """
+        return self._field_bound
+
+    def _field_settle(self) -> None:
+        """A drawing with no points of its own takes its placement from its
+        first member that has points.
+        """
+        for member in self.get_family()[1:]:
+            if isinstance(member, _Moved):
+                place = member._field_place
+                if place is not self._field_place:
+                    self.__dict__["_field_place"] = place
+                return
+
+
+def _mirror(
+    of: Displaced,
+    mobject: Mobject,
+    positions: bytes,
+    along: tuple[float, ...] | None,
+    scale: float,
+    index: int,
+) -> VMobject:
+    """``mobject``, a mark of the row or a member of one, as the drawing's
+    members: its points moved whole by the mark ``index``'s displacement,
+    its submobjects likewise, in a group where it has any.
+    """
+    if not isinstance(mobject, VMobject):
+        raise TypeError(
+            f"A Displaced row is of vectorized marks; a {type(mobject).__name__}"
+            " is not one."
+        )
+    moved = (
+        _Moved(
+            of,
+            mobject,
+            np.array(mobject.points).tobytes(),
+            positions,
+            along,
+            scale,
+            index,
+        )
+        if len(mobject.points)
+        else None
+    )
+    if not mobject.submobjects:
+        assert moved is not None
+        return moved
+    children = [
+        _mirror(of, child, positions, along, scale, index)
+        for child in mobject.submobjects
+    ]
+    group = VGroup(*([moved] if moved is not None else []), *children)
+    return group
+
+
+class _Moved(PlacedPoints, FieldDrawing, VMobject):
+    """One member with points of a :class:`Displaced`: a line's points, each
+    anchor moved by its value, or a mark's member, moved whole by its mark's.
+    """
+
+    _field_part = True
+    _field_rest: bytes
+    _field_moved_by: tuple[Any, ...]
+
+    def __init__(
+        self,
+        of: Displaced,
+        base: VMobject,
+        rest: bytes,
+        positions: bytes,
+        along: tuple[float, ...] | None,
+        scale: float,
+        mark: int | None,
+    ) -> None:
+        super().__init__()
+        self.match_style(base, family=False)
+        self.z_index = base.z_index
+        own = self.__dict__
+        own["_field_rest"] = rest
+        own["_field_moved_by"] = (positions, along, scale, mark)
+        self._init_field(
+            of._field_source,
+            of._field_channel,
+            sampling=of._field_sampling,
+            samples=of._field_samples,
+            spacing=of._field_spacing,
+            place=of._field_place,
+            start=of._field_start,
+            rate=of._field_rate,
+        )
+
+    def _field_shape(self) -> np.ndarray:
+        positions, along, scale, mark = self._field_moved_by
+        moves = _displacements(
+            self._field_shows(),
+            self._field_channel,
+            positions,
+            self._field_time,
+            along,
+            scale,
+        )
+        rest = _rows(self._field_rest)
+        if mark is not None:
+            return rest + moves[mark]
+        ends = moves.reshape(-1, 2, 3)
+        shares = _SHARES[np.newaxis, :, np.newaxis]
+        curves = ends[:, :1] * (1 - shares) + ends[:, 1:] * shares
+        return rest + curves.reshape(-1, 3)
+
+    def _morph_key(self) -> str:
+        digest = hashlib.blake2b(self._field_rest, digest_size=8).hexdigest()
+        return f"{super()._morph_key()} member {digest} {self._field_moved_by[3]}"

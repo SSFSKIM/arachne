@@ -175,6 +175,15 @@ MADE_WITH_ARGUMENTS = {
     "FieldVectors": lambda: FieldVectors(
         Formula(dimension=2, v=vec(-Y, X)), "v", (0, 1), (0, 1), bands=4
     ),
+    "FieldContours": lambda: FieldContours(
+        Formula(dimension=2, h=X * X + Y * Y), "h", (-1, 1), (-1, 1), levels=[0.5]
+    ),
+    "FieldLines": lambda: FieldLines(
+        Formula(dimension=2, v=vec(-Y, X)), "v", [(0.5, 0)], length=1, step=0.1
+    ),
+    "Displaced": lambda: Displaced(
+        VGroup(Dot(LEFT), Dot(RIGHT)), Formula(dimension=2, h=sin(X - T)), "h"
+    ),
     "DensityPlot": lambda: DensityPlot(
         lambda x, y: x, (0, 1), (0, 1), resolution=(4, 4)
     ),

@@ -51,8 +51,10 @@ if TYPE_CHECKING:
 #: none to the longest shown when the drawing is made.
 DEFAULT_ARROW_SCALE = (BLUE_E, GREEN, YELLOW, RED)
 
-#: The arrows' colour bands unless given a count.
-DEFAULT_BANDS = 128
+#: The arrows' colour bands unless given a count: the fewest of 32, 64 and
+#: 128 with which no arrow's colour, over its interior, is 2.3 or more in
+#: CIEDE2000 from the colour of its own length on the default scale.
+DEFAULT_BANDS = 64
 
 #: An arrow's head: its length, a share of the arrow's, at most a share of
 #: the feet's step; its half-width, a share of its length; the shaft's
@@ -216,13 +218,8 @@ class FieldVectors(FieldDrawing, VGroup):
             start=start,
             rate=rate,
         )
+        self._field_admit(_feet(sampling))
         shown = self._field_shows()
-        domain = shown.domain()
-        if domain is not None and not shown.contains(_feet(sampling)).all():
-            raise ValueError(
-                f"The arrows sample their source outside the source's domain"
-                f" ({domain.low} to {domain.high}): keep x_range and y_range inside it."
-            )
         if color is not None:
             bands = 1
             colors = [ManimColor(color)]
@@ -271,6 +268,7 @@ class _ArrowBand(PlacedPoints, FieldDrawing, VMobject):
     """
 
     shows_ranks = ("vector",)
+    _field_part = True
     _field_band: int
     _field_bands: int
     _field_magnitudes: tuple[float, float]

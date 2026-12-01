@@ -248,15 +248,31 @@ class CacheSource(GriddedSource):
 
     # What a drawing of it reports and refuses
 
-    def summaries(self, time: Fraction) -> tuple[Quantity, ...]:
+    def summaries(self, time: Fraction, channel: str) -> tuple[Quantity, ...]:
         """The ``cache.`` quantities of a drawing showing the cache at its own
-        time ``time``.
+        time ``time``, whichever channel it shows.
         """
         return (
             Quantity("cache.time", float(time), "s"),
             Quantity("cache.step", float(self.step), "s"),
             Quantity("cache.spacing", self.grid.spacing, "u"),
         )
+
+    def span_finding(
+        self,
+        time: Fraction,
+        *,
+        t: Fraction | None,
+        subject: Any,
+        bakes: Bakes | None = None,
+    ) -> RaisedFinding | None:
+        """``None`` while ``time`` (the cache's own) is within its steps;
+        else :meth:`too_short`.
+        """
+        first, last = self.span()
+        if first <= time <= last:
+            return None
+        return self.too_short(time, t, subject)
 
     def too_short(
         self, shown: Fraction, t: Fraction | None, drawing: Any

@@ -605,6 +605,70 @@ _TABLE = (
         " by another program and imported as a simulation (a cache).",
         ("feature",),
     ),
+    Code(
+        "field.undersampled",
+        "error",
+        "FieldUndersampled",
+        "a field drawing samples its source more coarsely than the source can be"
+        " shown: its spacing along an axis is more than half the shortest length"
+        " the source declares (a wave's wavelength, a packet's envelope width), or"
+        " a wave it shows repeats in under two ticks of the scene's clock; raised"
+        " where the drawing is made, and where its clock changes in a scene",
+        "Sample more finely (a higher resolution, a smaller step, a base object"
+        " with more points), show a longer wave, or slow the drawing's clock"
+        " (rate=).",
+        ("subject", "spacing", "shortest_length", "period"),
+    ),
+    Code(
+        "field.outside",
+        "error",
+        "FieldOutside",
+        "a field drawing asks its source for a value where it has none: at a"
+        " position outside the source's domain, or at a source time outside its"
+        " range; raised where the drawing is made, or at the instant it would show"
+        " the source there, so nothing is drawn with a hole in it",
+        "Keep the drawing's region inside the source's domain, and its clock"
+        " inside the source's time: start the drawing where the source begins"
+        " (start=), slow it (rate=), end its stay before the source ends, or stop"
+        " it (running = False).",
+        ("subject", "t", "source_time", "span", "domain", "positions"),
+    ),
+    Code(
+        "field.unshowable",
+        "error",
+        "FieldUnshowable",
+        "a field drawing is given a channel it cannot show: one the source does"
+        " not have, one of a rank the drawing does not draw (a vector for a colour"
+        " picture, a scalar for arrows or field lines), or a source of another"
+        " dimension than the drawing's",
+        "Show the channel with a drawing of its rank (FieldPicture, FieldContours"
+        " or Displaced for a scalar; FieldVectors, FieldLines or Displaced for a"
+        " vector), or name a channel the source has.",
+        ("subject", "channel", "rank", "dimension", "shows"),
+    ),
+    Code(
+        "field.frame_aliased",
+        "warning",
+        "FieldFrameAliased",
+        "a field drawing shows a wave that repeats in under two frames of the"
+        " render's frame rate: its frames sample the wave too coarsely in time, so"
+        " the wave seen moves at another speed than it has, and a draft at a lower"
+        " frame rate shows another motion than the final render",
+        "Slow the drawing's clock (rate=), show a slower wave, or render at a"
+        " frame rate of more than two frames a period.",
+        ("subject", "period", "frame_rate"),
+    ),
+    Code(
+        "field.late_join",
+        "warning",
+        "FieldLateJoin",
+        "a field drawing entered the scene inside a running play, put into a"
+        " group the scene holds: the scene tells it only at the play's end, so"
+        " until then it shows, and is read at, the source time it was made with",
+        "Add the drawing with self.add(...) before the play, or put it into the"
+        " group between plays, so it runs with the scene's clock from the start.",
+        ("subject", "joined_at", "runs_from"),
+    ),
 )
 
 #: Every code, by its string, in the order they were added.

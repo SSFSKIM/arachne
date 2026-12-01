@@ -27,6 +27,7 @@ from arachne import (
     sin,
     vec,
 )
+from arachne.lint.raised import RaisedFinding
 from arachne.mobject.fields.drawing import _point_value
 from arachne.mobject.three_d.coloring import ScaleColoring
 from arachne.quantities import At, PointProbe, value_at
@@ -270,18 +271,52 @@ def test_a_scene_s_subclass_of_a_source_is_refused_where_the_drawing_is_made():
         FieldPicture(lambda x, y: x, "h", (0, 1), (0, 1))
 
 
+def _refusal(code: str, made, match: str) -> dict:
+    """The detail of the ``code`` finding making ``made()`` raises."""
+    with pytest.raises(RaisedFinding, match=match) as raised:
+        made()
+    assert raised.value.code == code
+    assert raised.value.detail["subject"]
+    return dict(raised.value.detail)
+
+
 def test_a_drawing_refuses_what_it_cannot_show_or_sample():
     flow = Formula(dimension=2, flow=vec(-Y, X), h=X)
-    with pytest.raises(ValueError, match="vector"):
-        FieldPicture(flow, "flow", (0, 1), (0, 1))
-    with pytest.raises(ValueError, match="scalar"):
-        FieldVectors(flow, "h", (0, 1), (0, 1))
-    with pytest.raises(ValueError, match="space"):
-        FieldPicture(array_grid(SPACE), "level", (-1, 0), (0.5, 1))
-    with pytest.raises(ValueError, match="domain"):
-        FieldPicture(array_grid(), "level", (-2, 0), (0.5, 1))
-    with pytest.raises(ValueError, match="no channel"):
-        FieldPicture(flow, "other", (0, 1), (0, 1))
+    found = _refusal(
+        "field.unshowable",
+        lambda: FieldPicture(flow, "flow", (0, 1), (0, 1)),
+        "'flow' is a vector",
+    )
+    assert (found["channel"], found["rank"], found["shows"]) == (
+        "flow",
+        "vector",
+        ["scalar"],
+    )
+    found = _refusal(
+        "field.unshowable",
+        lambda: FieldVectors(flow, "h", (0, 1), (0, 1)),
+        "'h' is a scalar",
+    )
+    assert found["shows"] == ["vector"]
+    found = _refusal(
+        "field.unshowable",
+        lambda: FieldPicture(array_grid(SPACE), "level", (-1, 0), (0.5, 1)),
+        "space",
+    )
+    assert found["dimension"] == 3
+    found = _refusal(
+        "field.outside",
+        lambda: FieldPicture(array_grid(), "level", (-2, 0), (0.5, 1)),
+        "domain",
+    )
+    assert found["positions"] > 0
+    assert found["domain"] == [[-1.0, 0.5], [0.5, 1.0]]
+    found = _refusal(
+        "field.unshowable",
+        lambda: FieldPicture(flow, "other", (0, 1), (0, 1)),
+        "no channel",
+    )
+    assert (found["channel"], found["rank"]) == ("other", None)
     with pytest.raises(TypeError, match="ThreeDAxes"):
         FieldPicture(flow, "h", (0, 1), (0, 1), axes=ThreeDAxes())
     with pytest.raises(ValueError, match="space"):
@@ -297,7 +332,7 @@ def test_what_arrows_admit_is_what_they_read():
     # Read nearest, the grid's cells reach x 0.75 and y 1.125, those edges
     # excluded: a last row of feet on the edge would read nothing.
     source = array_grid(interpolation="nearest")
-    with pytest.raises(ValueError, match="domain"):
+    with pytest.raises(RaisedFinding, match="field.outside"):
         FieldVectors(source, "flow", (-1.25, 0.75), (0.375, 1.0), step=0.5)
     arrows = FieldVectors(source, "flow", (-1.25, 0.5), (0.375, 0.875), step=0.5)
     assert arrows._field_samples == (4, 2)

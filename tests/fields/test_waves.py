@@ -429,8 +429,8 @@ def _quantities(session, name, t=1):
 def test_each_wave_answers_its_three_speeds(speeds):
     assert _quantities(speeds, "travelling") == {
         "field.time": (1.0, "s"),
-        "field.samples": ((8.0, 4.0), "1"),
-        "field.spacing": ((0.25, 0.25), "u"),
+        "field.samples": ((16.0, 8.0), "1"),
+        "field.spacing": ((0.125, 0.125), "u"),
         "field.phase_speed": (1.5, "u/s"),
         "field.group_speed": (1.5, "u/s"),
         "field.peak_speed": (1.5, "u/s"),
