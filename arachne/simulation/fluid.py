@@ -60,6 +60,19 @@ and ``dye`` (``f32``, rows ``[nx, ny]``, ``1``), each cell's value at its
 centre (sample ``[i, j]`` at the first cell's centre plus ``(i, j)`` cells,
 ``i`` along x); the bytes the crate filled are kept as they are
 (:meth:`~arachne.timeline.bake.Channel.adopt`), so a row is a view of them.
+
+**Its source.** Once it has entered the scene, :attr:`Fluid.source` reads
+its stay's bake as a gridded source (:class:`~arachne.fields.BakeSource`,
+read linearly by scene time), which the field drawings show and the point
+query reads; the fluid draws nothing itself. Two pairs of ranges serve the
+two ways a drawing samples: a picture samples at the centres of its own
+cells, so over :attr:`~Fluid.x_range` and :attr:`~Fluid.y_range` (the
+region's edges) with :attr:`~Fluid.cells` for its resolution it reads each
+fluid cell at its centre; a drawing that samples at the ends of its box
+(arrows from its corner) takes :attr:`~Fluid.inner_x_range` and
+:attr:`~Fluid.inner_y_range`, the span between the outermost centres, where
+a linear read has its values. A drawing shown past the stay's last tick is
+refused: declare the duration the fluid is shown for.
 """
 
 from __future__ import annotations
@@ -86,6 +99,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import numpy as np
 
 from arachne import quantities
+from arachne.fields import BakeSource, Grid
 from arachne.lint.raised import RaisedFinding
 from arachne.mobject.mobject import Mobject
 from arachne.quantities import At, Quantity
@@ -172,6 +186,10 @@ class Outflow:
 
 #: Each side's name, in the crate's order.
 SIDES = ("left", "right", "bottom", "top")
+
+#: A fluid's source's channels: each the bake's channel of its name, its
+#: rank and its unit.
+CHANNELS = {"velocity": ("vector", "u/s"), "dye": ("scalar", "1")}
 
 
 # What a fluid holds
@@ -315,8 +333,20 @@ class Fluid(Mobject):
 
     Declare its obstacles (:meth:`obstacle`) and dye (:meth:`dye`), then add
     it to the scene: it is computed there, whole. Its declaration is closed
-    from then on. It draws nothing: what shows it is a drawing of its bake,
-    and the mobjects a scene adds for its obstacles.
+    from then on. It draws nothing: what shows it is a field drawing of its
+    :attr:`source`, made after it is added, and the mobjects a scene adds
+    for its obstacles::
+
+        flow = Fluid((-6, 6), (-1.5, 1.5), cell=0.0625, ...)
+        self.add(flow)
+        self.add(
+            FieldPicture(
+                flow.source, "dye", flow.x_range, flow.y_range, resolution=flow.cells
+            ),
+            FieldVectors(
+                flow.source, "velocity", flow.inner_x_range, flow.inner_y_range
+            ),
+        )
 
     ``dimension``, ``free_surface`` and ``fluids`` exist to be refused by
     name (``sim.flow_unsupported``): the solver computes one fluid in two
@@ -447,6 +477,75 @@ class Fluid(Mobject):
     def cell(self) -> float:
         """The cell's side, as stored."""
         return self._declaration.cell
+
+    @property
+    def x_range(self) -> tuple[float, float]:
+        """The region's edges along x: its lower edge and that edge plus its
+        cells, as the solver computes them. A picture over these, one
+        picture cell a fluid cell, samples each cell at its centre.
+        """
+        return self._edges(0)
+
+    @property
+    def y_range(self) -> tuple[float, float]:
+        """The region's edges along y, as :attr:`x_range`'s along x."""
+        return self._edges(1)
+
+    @property
+    def inner_x_range(self) -> tuple[float, float]:
+        """The span along x between the outermost cells' centres: where the
+        source has values (it reads linearly between centres), for a
+        drawing that samples at the ends of its box.
+        """
+        domain = self._grid().domain("linear")
+        return (domain.low[0], domain.high[0])
+
+    @property
+    def inner_y_range(self) -> tuple[float, float]:
+        """The span along y between the outermost cells' centres, as
+        :attr:`inner_x_range`'s along x.
+        """
+        domain = self._grid().domain("linear")
+        return (domain.low[1], domain.high[1])
+
+    @property
+    def source(self) -> BakeSource:
+        """The bake of the fluid's latest stay as a gridded source: its
+        channels ``velocity`` (a vector, ``u/s``) and ``dye`` (``1``), a
+        sample at each cell's centre, read linearly, on scene time. A fluid
+        has one once it has entered the scene.
+        """
+        if self._bake is None:
+            raise ValueError(
+                "A fluid's source is the bake made as it enters the scene, and"
+                " this one has not entered: add the fluid to the scene, then make"
+                " its drawings."
+            )
+        return BakeSource(
+            self._bake,
+            self._grid(),
+            {name: name for name in CHANNELS},
+            units={name: unit for name, (_, unit) in CHANNELS.items()},
+            interpolation="linear",
+            ranks={name: rank for name, (rank, _) in CHANNELS.items()},
+        )
+
+    def _edges(self, axis: int) -> tuple[float, float]:
+        declaration = self._declaration
+        low = declaration.origin[axis]
+        return (low, low + declaration.cells[axis] * declaration.cell)
+
+    def _grid(self) -> Grid:
+        """The cells' centres, a sample each: the first at the region's
+        lower left corner plus half a cell.
+        """
+        declaration = self._declaration
+        half = declaration.cell / 2
+        return Grid(
+            shape=declaration.cells,
+            origin=tuple(low + half for low in declaration.origin),
+            spacing=(declaration.cell, declaration.cell),
+        )
 
     @property
     def reynolds(self) -> float:
