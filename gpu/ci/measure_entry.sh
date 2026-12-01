@@ -64,7 +64,7 @@ command -v taskset >/dev/null || { echo "measure_entry: no taskset; cannot pin t
 taskset -c 0,1 true || { echo "measure_entry: cannot pin to CPUs 0 and 1" >&2; exit 4; }
 nproc --all
 lscpu || cat /proc/cpuinfo
-cpu_model=$( (lscpu 2>/dev/null | sed -n 's/^Model name: *//p'; sed -n 's/^model name[[:space:]]*: *//p' /proc/cpuinfo 2>/dev/null) | head -1)
+cpu_model=$(awk -F': *' '/^model name/ { print $2; exit }' /proc/cpuinfo || true)
 echo "CPU: ${cpu_model:-unknown}, $(nproc --all) CPUs"
 sha256sum "$streams"/*.xf
 status=0

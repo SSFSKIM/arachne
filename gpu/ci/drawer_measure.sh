@@ -31,7 +31,7 @@ fi
 echo "--- the runner"
 nproc
 lscpu || cat /proc/cpuinfo
-cpu_model=$( (lscpu 2>/dev/null | sed -n 's/^Model name: *//p'; sed -n 's/^model name[[:space:]]*: *//p' /proc/cpuinfo 2>/dev/null) | head -1)
+cpu_model=$(awk -F': *' '/^model name/ { print $2; exit }' /proc/cpuinfo || true)
 echo "CPU: ${cpu_model:-unknown}, $(nproc) CPUs"
 free -g
 df -h "${RUNNER_TEMP:-/tmp}" | tail -1
