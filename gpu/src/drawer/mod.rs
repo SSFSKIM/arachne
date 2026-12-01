@@ -264,7 +264,7 @@ pub(crate) fn lacking(
 
 /// The drawer's pipelines on one device: per arm the three producers' list pipelines and the
 /// resolve's; and, built the first time a trace is drawn, the resolve's that counts its ranks
-/// (`COUNT_RANKS`), which only a trace draws with.
+/// (`RANK_STEP`), which only a trace draws with.
 pub(crate) struct Pipelines {
     lists_layout: wgpu::BindGroupLayout,
     resolve_layout: wgpu::BindGroupLayout,
@@ -272,7 +272,7 @@ pub(crate) struct Pipelines {
     resolve: [wgpu::RenderPipeline; 2],
     resolve_pipeline_layout: wgpu::PipelineLayout,
     resolve_module: wgpu::ShaderModule,
-    counting: OnceLock<[wgpu::RenderPipeline; 2]>,
+    counting: [OnceLock<wgpu::RenderPipeline>; 2],
 }
 
 fn layout_entry(
@@ -384,31 +384,29 @@ impl Pipelines {
             resolve_layout,
             resolve_pipeline_layout,
             resolve_module,
-            counting: OnceLock::new(),
+            counting: [OnceLock::new(), OnceLock::new()],
         }
     }
 
     /// The resolve's pipeline for `arm`: the one that counts its ranks for a trace, built the first
-    /// time one is asked for, else the drawer's own.
+    /// time a trace of that arm is drawn, else the drawer's own.
     fn resolve_for(&self, device: &wgpu::Device, arm: Arm, trace: bool) -> &wgpu::RenderPipeline {
         if !trace {
             return &self.resolve[arm.index()];
         }
-        &self.counting.get_or_init(|| {
-            [Arm::Exact, Arm::Approximate].map(|arm| {
-                resolve_pipeline(
-                    device,
-                    &self.resolve_pipeline_layout,
-                    &self.resolve_module,
-                    arm,
-                    true,
-                )
-            })
-        })[arm.index()]
+        self.counting[arm.index()].get_or_init(|| {
+            resolve_pipeline(
+                device,
+                &self.resolve_pipeline_layout,
+                &self.resolve_module,
+                arm,
+                true,
+            )
+        })
     }
 }
 
-/// The resolve's pipeline for `arm`, counting its ranks (`COUNT_RANKS`) or not.
+/// The resolve's pipeline for `arm`, counting its ranks (`RANK_STEP` 1) or not (0).
 fn resolve_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -424,7 +422,7 @@ fn resolve_pipeline(
         "fs_resolve",
         &[
             ("STRIDE", f64::from(arm.record_words())),
-            ("COUNT_RANKS", if count_ranks { 1.0 } else { 0.0 }),
+            ("RANK_STEP", if count_ranks { 1.0 } else { 0.0 }),
         ],
         wgpu::ColorWrites::ALL,
     )
@@ -590,7 +588,7 @@ pub struct TracedPixel {
     /// calls; those that found one order; the picks of the pick loop, one a removal; the pairs
     /// its candidates' scans of what was left looked at; the picks through a strong cycle; the
     /// calls that stopped at a strong cycle. The trace's own ranks are not counted. Only a trace
-    /// draws with the resolve that counts (`COUNT_RANKS`): no other draw counts.
+    /// draws with the resolve that counts (`RANK_STEP`): no other draw counts.
     pub rank: RankCounts,
 }
 
