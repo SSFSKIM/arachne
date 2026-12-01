@@ -736,6 +736,16 @@ impl Drawer {
         self.opened.info.device_type == wgpu::DeviceType::Cpu
     }
 
+    /// The device it draws on, as every GPU result records it ([`crate::Pin`]).
+    pub fn pin(&self) -> crate::Pin {
+        crate::Pin {
+            adapter: self.opened.info.name.clone(),
+            backend: format!("{:?}", self.opened.info.backend),
+            driver: self.opened.info.driver_info.clone(),
+            wgpu: crate::WGPU_VERSION.to_string(),
+        }
+    }
+
     pub fn report(&self) -> DeviceReport {
         DeviceReport {
             adapter: AdapterSummary::of(&self.opened.info),

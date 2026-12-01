@@ -235,3 +235,16 @@ gates:
     on: [dispatch]
     run: bash core/ci/prepared_identity.sh a9e7bf3dda0cfde1cbe6346caabf3bfa9fd11eef
     timeout: 30
+
+  # The drawer's measurement on the runner (gpu/ci/drawer_measure.sh: lavapipe, the official
+  # streams generated at c53-m5 in a checkout of their own, the measuring tool, a comparison after
+  # each case; measure.json and measure.md printed between markers). Run by name. The pilot draws
+  # one 1080p frame of each official stream and the kit at its own size, to project the time of
+  # the rest before it is cut into jobs.
+  - name: drawer-measure-pilot
+    setup: false
+    on: [dispatch]
+    run: >-
+      bash gpu/ci/drawer_measure.sh pilot spheres,arrows,points --frames 50 --sizes 1920x1080
+      --arms exact --reps 1 --control none --contract --kit --kit-sizes own
+    timeout: 360

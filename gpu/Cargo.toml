@@ -52,3 +52,7 @@ required-features = ["bench"]
 [[example]]
 name = "readback_bench"
 required-features = ["bench"]
+
+[[example]]
+name = "drawer_measure"
+required-features = ["bench"]
