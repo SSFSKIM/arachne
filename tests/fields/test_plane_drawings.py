@@ -577,3 +577,23 @@ def test_the_key_moves_with_what_each_drawing_is_made_with():
     assert _key(moved(direction=RIGHT)) != _key(moved())
     assert _key(moved(line().shift(UP))) != _key(moved())
     assert _key(moved().submobjects[0]) != _key(moved(scale=2).submobjects[0])
+
+
+# The colour difference the arrows' bands are measured by
+
+
+def test_the_colour_difference_matches_published_pairs():
+    from .colour_difference import ciede2000
+
+    # Pairs and differences from Sharma, Wu and Dalal's CIEDE2000 test data.
+    pairs = [
+        ((50, 2.6772, -79.7751), (50, 0, -82.7485), 2.0425),
+        ((50, 0, 0), (50, -1, 2), 2.3669),
+        ((50, 2.49, -0.001), (50, -2.49, 0.0009), 7.1792),
+        ((50, 2.5, 0), (73, 25, -18), 27.1492),
+        ((60.2574, -34.0099, 36.2677), (60.4626, -34.1751, 39.4387), 1.2644),
+    ]
+    for first, second, expected in pairs:
+        assert float(ciede2000(np.array(first), np.array(second))) == pytest.approx(
+            expected, abs=1e-4
+        )
