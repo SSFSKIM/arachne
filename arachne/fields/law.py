@@ -21,7 +21,10 @@ time 0 by the classical fourth-order Runge-Kutta method, a fixed number of
 steps a 60 Hz tick of source time, into a table by tick of its positions,
 velocities and the length travelled (:class:`PathTable`). The whole path is
 computed at once, so a law reads only sources whose every instant is known
-then: a source that reads a bake is refused where the reading is made. A
+then: a closed source (a :class:`~.expr.Formula`) or a grid held in arrays
+(an :class:`~.gridded.ArraySource`); any other (a bake, a cache) is refused
+where the reading is made. A read outside a source's domain or time ends the
+path, whatever the law makes of the missing value. A
 path ends early, at the last tick it reached, where a source it reads has no
 value (outside its domain, or its time) or its state stops being finite;
 the table says which and when. :class:`~arachne.mobject.fields.Trajectory`
@@ -30,7 +33,17 @@ draws one.
 
 from __future__ import annotations
 
-__all__ = ["VX", "VY", "VZ", "Law", "PathTable", "integrate", "metric_law", "reading"]
+__all__ = [
+    "VX",
+    "VY",
+    "VZ",
+    "Law",
+    "PathTable",
+    "checked_law",
+    "integrate",
+    "metric_law",
+    "reading",
+]
 
 import hashlib
 import math
@@ -52,6 +65,7 @@ from .expr import (
     _term,
     _text,
     _value,
+    _waves,
     vec,
 )
 from .source import Source, checked_source, exact_time, frozen
@@ -99,12 +113,19 @@ class SourceReading(LawNode):
     rank: str = field(default="scalar", init=False)
 
     def __post_init__(self) -> None:
+        from .expr import Formula
+        from .gridded import ArraySource
+
         source = checked_source(self.source, "A law's reading")
-        if source.needs_bakes():
+        if type(source) not in (Formula, ArraySource):
+            known = (
+                "a bake's instants are not known then"
+                if source.needs_bakes()
+                else "it reads a closed source or a grid held in arrays alone"
+            )
             raise ValueError(
                 f"A law reads no {type(source).__name__}: a path is computed whole"
-                " when it is made, and a bake's instants are not known then. Read"
-                " a Formula or an ArraySource."
+                f" when it is made, and {known}. Read a Formula or an ArraySource."
             )
         channel = str(self.channel)
         spec = source.channels().get(channel)
@@ -143,7 +164,7 @@ def reading(source: Source, channel: str) -> Expr:
     """The value of ``channel`` of ``source`` at the point's position and
     the law's time, as an expression a law holds: a closed source (a
     :class:`~.expr.Formula`) or a grid held in arrays (an
-    :class:`~.gridded.ArraySource`). A source that reads a bake is refused.
+    :class:`~.gridded.ArraySource`). Any other source is refused by name.
     """
     return SourceReading(source, channel)
 
@@ -247,6 +268,11 @@ def metric_law(g: Sequence[Sequence[Any]], *, step: float = 1e-4) -> Law:
                     f"A metric's entry ({a}, {b}) holds a velocity or a reading,"
                     " which only a law holds: a metric is of the position alone."
                 )
+            if _waves(entry):
+                raise ValueError(
+                    f"A metric's entry ({a}, {b}) holds a wave, which reads the"
+                    " time: a metric is of the position alone."
+                )
             extra = _symbols(entry) - allowed
             if extra:
                 raise ValueError(
@@ -261,17 +287,17 @@ def metric_law(g: Sequence[Sequence[Any]], *, step: float = 1e-4) -> Law:
     return Law(Straightest(entries, step))
 
 
+@dataclass(frozen=True, slots=True, eq=False, init=False)
 class Law:
     """A point's acceleration as a closed expression of its position, its
     velocity, the time and the values of sources (see the module's docs):
     a vector expression, or its two or three components. A law is a value:
     immutable, compared and hashed by :attr:`key`, a digest of its
-    expression.
+    expression, and keyed by its fields as any frozen value is. Only this
+    class is a law: a subclass is refused where a path is integrated.
 
     ``Law(vec(-2 * VY, 2 * VX))``: a turn to the left at 2 radians a second.
     """
-
-    __slots__ = ("acceleration", "key")
 
     #: The acceleration, a vector expression.
     acceleration: Expr
@@ -334,9 +360,6 @@ class Law:
     def __hash__(self) -> int:
         return hash(self.key)
 
-    def __setattr__(self, name: str, value: Any) -> None:
-        raise AttributeError("A Law is immutable.")
-
     def __copy__(self) -> Law:
         return self
 
@@ -348,6 +371,19 @@ class Law:
 
     def __repr__(self) -> str:
         return f"Law({self.acceleration!r})"
+
+
+def checked_law(law: Any, what: str) -> Law:
+    """``law``, exactly the engine's :class:`Law`: a subclass, whose methods
+    a scene could write, is refused by name.
+    """
+    if type(law) is not Law:
+        raise TypeError(
+            f"{what} follows the engine's Law (arachne.fields.Law), not"
+            f" {type(law).__qualname__}: a law gives the point's acceleration as"
+            " an expression the engine evaluates."
+        )
+    return law
 
 
 def _vector(value: Any, what: str) -> np.ndarray:
@@ -391,8 +427,7 @@ def integrate(
     at source time 0, over ``ticks`` ticks of source time, ``steps_per_tick``
     fourth-order Runge-Kutta steps each (see the module's docs).
     """
-    if not isinstance(law, Law):
-        raise TypeError(f"A path is integrated through a Law, not {law!r}.")
+    checked_law(law, "A path")
     ticks, steps = (
         _whole(ticks, "A path's ticks"),
         _whole(steps_per_tick, "A step count"),
@@ -431,7 +466,10 @@ def integrate(
             x = x + hf / 6 * (v + 2 * v2 + 2 * v3 + v4)
             s = s + hf / 6 * (_norm(v) + 2 * _norm(v2) + 2 * _norm(v3) + _norm(v4))
             v = v + hf / 6 * (a1 + 2 * a2 + 2 * a3 + a4)
-            if not (np.isfinite(x).all() and np.isfinite(v).all() and math.isfinite(s)):
+            # A read outside ends the path, whatever the law made of it.
+            if outside or not (
+                np.isfinite(x).all() and np.isfinite(v).all() and math.isfinite(s)
+            ):
                 break
         else:
             positions.append(x)

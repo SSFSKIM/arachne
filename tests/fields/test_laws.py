@@ -18,9 +18,11 @@ from arachne.fields import (
     VZ,
     ArraySource,
     BakeSource,
+    CacheSource,
     Formula,
     Grid,
     Law,
+    PlaneWave,
     T,
     X,
     Y,
@@ -31,9 +33,11 @@ from arachne.fields import (
     sin,
     sqrt,
     vec,
+    where,
 )
 from arachne.fields.law import integrate
 from arachne.timeline.bake import BakeRef
+from arachne.timeline.keys import unkeyable, value_key
 
 #: The turn of a point whose acceleration is its velocity turned a quarter
 #: to the left, times OMEGA: a circle of radius speed / OMEGA.
@@ -74,8 +78,24 @@ def test_a_law_is_a_value_keyed_by_its_expression():
     assert Law(vec(VX, 0)) == Law(vec(VX, 0))
     assert Law(vec(VX, 0)).key != Law(vec(VY, 0)).key
     assert len({Law(vec(VX, 0)), Law(vec(VX, 0))}) == 1
+    law = Law(vec(VX, 0))
     with pytest.raises(AttributeError):
-        Law(vec(VX, 0)).acceleration = vec(0, 0)
+        law.acceleration = vec(0, 0)
+    with pytest.raises(AttributeError):
+        del law.key
+    with pytest.raises(AttributeError):
+        object.__getattribute__(law, "__dict__")
+    assert unkeyable(law) is None
+    assert value_key(law)[0] == value_key(Law(vec(VX, 0)))[0]
+    assert value_key(law)[0] != value_key(Law(vec(VY, 0)))[0]
+
+
+def test_only_the_engine_s_law_is_integrated():
+    class Mine(Law):
+        pass
+
+    with pytest.raises(TypeError, match="Mine"):
+        integrate(Mine(vec(VX, 0)), (0, 0), (1, 0), ticks=10, steps_per_tick=1)
 
 
 def test_a_law_s_acceleration_is_a_vector():
@@ -106,11 +126,14 @@ def test_a_law_reads_a_formula_and_an_array_grid():
     assert law.acceleration_at((1.5, 0.5), (0, 0), 0).tolist() == [0.0, -1.5, 0.0]
 
 
-def test_a_law_that_reads_a_bake_is_refused_where_it_is_made():
+def test_a_law_that_reads_a_bake_or_a_cache_is_refused_where_it_is_made():
     grid = Grid((3, 2), (0.0, 0.0), (1.0, 1.0))
     baked = BakeSource(BakeRef(0), grid, {"level": "level"}, units={"level": "K"})
     with pytest.raises(ValueError, match="BakeSource"):
         reading(baked, "level")
+    cache = CacheSource("fixture:moving-bump")
+    with pytest.raises(ValueError, match="CacheSource"):
+        reading(cache, "density")
 
 
 def test_a_reading_names_a_channel_of_its_source():
@@ -140,18 +163,23 @@ def test_under_a_turn_proportional_to_speed_the_path_is_a_circle_of_the_predicte
     speed = 2.0
     path = _path(TURNING, (1.0, 0.0), (speed, 0.0), 5)
     radius = speed / OMEGA
-    # Turning left from heading right: the centre is a radius above the start.
-    centre = np.array([1.0, radius, 0.0])
-    distances = np.linalg.norm(path.positions - centre, axis=1)
-    assert distances == pytest.approx(np.full(len(distances), radius), abs=1e-7)
-    assert np.linalg.norm(path.velocities, axis=1) == pytest.approx(
-        np.full(len(distances), speed), abs=1e-7
+    # Turning left from heading right, about the point a radius above the
+    # start: at time t it has turned OMEGA t.
+    t = np.arange(len(path.positions)) / 60
+    expected = np.column_stack(
+        [
+            1.0 + radius * np.sin(OMEGA * t),
+            radius * (1 - np.cos(OMEGA * t)),
+            np.zeros(len(t)),
+        ]
     )
-    # A whole turn takes 2 pi / OMEGA: the point is back where it started.
-    back = round(2 * math.pi / OMEGA * 60)
-    assert np.linalg.norm(path.positions[back] - path.positions[0]) < 0.05
+    assert np.abs(path.positions - expected).max() < 1e-7
+    velocity = np.column_stack(
+        [speed * np.cos(OMEGA * t), speed * np.sin(OMEGA * t), np.zeros(len(t))]
+    )
+    assert np.abs(path.velocities - velocity).max() < 1e-7
     # The length drawn is the speed times the time.
-    assert path.lengths[-1] == pytest.approx(speed * 5, abs=1e-7)
+    assert path.lengths == pytest.approx(speed * t, abs=1e-7)
 
 
 def test_two_starts_at_one_point_in_different_directions_part():
@@ -182,11 +210,15 @@ def test_more_steps_a_tick_integrate_more_closely():
     fast = Law(vec(-6 * VY, 6 * VX))
     radius = 1 / 6
     errors = []
+    t = np.arange(601) / 60
+    circle = np.column_stack(
+        [radius * np.sin(6 * t), radius * (1 - np.cos(6 * t)), np.zeros(len(t))]
+    )
     for steps in (1, 4):
         path = _path(fast, (0.0, 0.0), (1.0, 0.0), 10, steps_per_tick=steps)
-        distances = np.linalg.norm(path.positions - [0, radius, 0], axis=1)
-        errors.append(np.abs(distances - radius).max())
-    assert errors[1] < errors[0] / 50
+        errors.append(np.abs(path.positions - circle).max())
+    # Fourth order: four times the steps, about 4 ** 4 times closer.
+    assert 0.75 * 4**4 < errors[0] / errors[1] < 1.25 * 4**4
 
 
 # Where it ends
@@ -201,6 +233,19 @@ def test_a_path_that_leaves_its_source_s_domain_ends_at_the_edge():
     assert 1 - 1 / 60 <= path.positions[-1, 0] <= 1
     assert at == F(len(path.positions) - 1, 60)
     assert len(path.positions) < 121
+
+
+def test_a_read_outside_ends_the_path_even_where_the_law_masks_it():
+    # Past x 1 the law takes 0 in place of the wind's missing value: the
+    # acceleration stays finite, and the read outside still ends the path.
+    wind = Formula(dimension=2, w=vec(0 * X, 0 * Y), domain=((-1, 1), (-1, 1)))
+    masked = Law(where(X > 1, vec(0, 0), reading(wind, "w")))
+    assert masked.acceleration_at((2.0, 0.0), (1.0, 0.0), 0).tolist() == [0, 0, 0]
+    path = _path(masked, (0.0, 0.0), (1.0, 0.0), 2)
+    why, at = path.ended
+    assert why == "domain"
+    assert 1 - 1 / 60 <= path.positions[-1, 0] <= 1
+    assert at == F(len(path.positions) - 1, 60)
 
 
 def test_a_path_that_outlives_its_source_s_time_ends_there():
@@ -310,6 +355,10 @@ def test_a_metric_is_square_symmetric_and_of_the_position_alone():
         metric_law([[1, 0], [0, VX]])
     with pytest.raises(ValueError, match="step"):
         metric_law([[1, 0], [0, 1]], step=0)
+    # A wave reads the time inside its own node, however deep it sits.
+    wave = PlaneWave(wavelength=2, speed=1)
+    with pytest.raises(ValueError, match="wave"):
+        metric_law([[1, 0], [0, 1 + 0.1 * sin(X) * (wave + 2)]])
 
 
 def test_a_metric_law_is_keyed_by_its_metric_and_step():

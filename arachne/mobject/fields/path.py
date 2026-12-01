@@ -41,7 +41,7 @@ import numpy as np
 
 from ... import quantities
 from ...fields.clock import tick_time
-from ...fields.law import Law, PathTable, integrate
+from ...fields.law import Law, PathTable, checked_law, integrate
 from ...fields.source import exact_time
 from ...quantities import At, PointRead, Quantity
 from ...timeline.clock import TICK_RATE
@@ -116,11 +116,7 @@ class Trajectory(PlacedPoints, FieldDrawing, VMobject):
         rate: float | Fraction = 1,
         **kwargs: Any,
     ) -> None:
-        if not isinstance(law, Law):
-            raise TypeError(
-                "A Trajectory follows a Law (arachne.fields.Law), not"
-                f" {type(law).__name__}: a law gives the point's acceleration."
-            )
+        checked_law(law, "A Trajectory")
         place = None if axes is None else axes_place(axes)
         ticks = math.floor(exact_time(duration, "A duration") * TICK_RATE)
         if ticks < 1:

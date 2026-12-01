@@ -30,7 +30,7 @@ from arachne.fields.law import integrate
 from arachne.quantities import PointProbe, value_at
 from arachne.session import Session
 from arachne.timeline import admission
-from arachne.timeline.keys import value_key
+from arachne.timeline.keys import unkeyable, value_key
 from arachne.timeline.record import IDENTITY_FIELDS, STRUCTURE_FIELDS, _omitted_fields
 
 from . import path_scenes
@@ -287,6 +287,33 @@ def _key(mob) -> tuple:
     return tuple(
         (k, value_key(v)[0]) for k, v in sorted(vars(mob).items()) if k not in omit
     )
+
+
+def test_every_field_of_a_trajectory_has_a_key_the_ones_it_leaves_out_too():
+    from arachne import Formula, X, Y, metric_law, reading, sin
+
+    wind = Formula(dimension=2, w=vec(-Y, X))
+    for law in (
+        TURNING,
+        Law(reading(wind, "w")),
+        metric_law([[1, 0], [0, sin(X) ** 2]]),
+    ):
+        path = Trajectory(law, (1, 0.5), (0, 1), duration=0.5, start=-0.25)
+        found = {
+            name: kind
+            for name, value in vars(path).items()
+            if name not in IDENTITY_FIELDS | STRUCTURE_FIELDS
+            and (kind := unkeyable(value)) is not None
+        }
+        assert found == {}, law
+
+
+def test_a_trajectory_takes_the_engine_s_law_and_no_subclass_of_it():
+    class Mine(Law):
+        pass
+
+    with pytest.raises(TypeError, match="Mine"):
+        Trajectory(Mine(vec(VX, 0)), (0, 0), (1, 0), duration=1)
 
 
 def test_the_key_moves_with_the_law_the_start_the_sampling_the_clock_and_the_place():
