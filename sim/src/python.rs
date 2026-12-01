@@ -1,4 +1,5 @@
-//! The Python binding, `arachne_sim._sim`, whose `World` the `arachne_sim` package extends.
+//! The Python binding, `arachne_sim._sim`, whose `World` and `Fluid` (`fluid/python.rs`) the
+//! `arachne_sim` package extends.
 //!
 //! Every number a world is given arrives in the stored type: a `numpy.float32` or a float32 array
 //! (anything exposing a float32 buffer), never a Python float, whose one conversion is the
@@ -15,12 +16,12 @@ use pyo3::types::PyBytes;
 use crate::spec::{Body, Error, Force, Joint, JointKind, Shape, ShapeKind};
 use crate::world::{Integrator, Options, World, finding};
 
-fn value_error(err: Error) -> PyErr {
+pub(crate) fn value_error(err: Error) -> PyErr {
     PyValueError::new_err(err.0)
 }
 
 /// The float32 numbers `value` holds, in order.
-fn floats(value: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<f32>> {
+pub(crate) fn floats(value: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<f32>> {
     // A numpy.float32 scalar: its value as a Python float is exact, and so is its way back.
     if value.get_type().fully_qualified_name()?.to_cow()? == "numpy.float32" {
         return Ok(vec![value.extract::<f64>()? as f32]);
@@ -48,7 +49,7 @@ fn floats_or(value: Option<&Bound<'_, PyAny>>, default: &[f32], what: &str) -> P
 }
 
 /// One float32 number.
-fn float(value: &Bound<'_, PyAny>, what: &str) -> PyResult<f32> {
+pub(crate) fn float(value: &Bound<'_, PyAny>, what: &str) -> PyResult<f32> {
     let numbers = floats(value, what)?;
     match numbers[..] {
         [x] => Ok(x),
@@ -629,5 +630,11 @@ fn _sim(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("TUNNELLED", finding::TUNNELLED)?;
     m.add("SPEED_CAPPED", finding::SPEED_CAPPED)?;
     m.add("ANGULAR_SPEED_CAPPED", finding::ANGULAR_SPEED_CAPPED)?;
+    m.add_class::<crate::fluid::python::PyFluid>()?;
+    m.add("CELL_LIMIT", crate::fluid::CELL_LIMIT)?;
+    m.add("DIV_TOL", crate::fluid::DIV_TOL)?;
+    m.add("FLOW_NON_FINITE", crate::fluid::finding::FLOW_NON_FINITE)?;
+    m.add("FLOW_SPEED", crate::fluid::finding::FLOW_SPEED)?;
+    m.add("FLOW_DIVERGENCE", crate::fluid::finding::FLOW_DIVERGENCE)?;
     Ok(())
 }
