@@ -13,12 +13,21 @@ function into one, once), :class:`BakeSource` reads a bake's
 channels, :class:`CacheSource` a simulation's cache, mapped from its files:
 :mod:`.cache`). Source time moves on the 60 Hz tick (:mod:`.clock`). The
 drawings that show a source are in :mod:`arachne.mobject.fields`.
+
+A **law** (:class:`Law`, :mod:`.law`) is the one input of a drawing that is
+not a source: a point's acceleration as an expression of its position, its
+velocity (:data:`VX`, :data:`VY`, :data:`VZ`), the time and the values of
+sources (:func:`reading`); :func:`metric_law` gives a metric's straightest
+paths. A trajectory draws the path a point follows through one.
 """
 
 from __future__ import annotations
 
 __all__ = [
     "T",
+    "VX",
+    "VY",
+    "VZ",
     "X",
     "Y",
     "Z",
@@ -29,6 +38,7 @@ __all__ = [
     "Formula",
     "Grid",
     "GriddedSource",
+    "Law",
     "Packet",
     "PlaneWave",
     "RadialWave",
@@ -42,10 +52,12 @@ __all__ = [
     "exp",
     "log",
     "maximum",
+    "metric_law",
     "minimum",
     "norm",
     "read_linear",
     "read_nearest",
+    "reading",
     "sampled",
     "sin",
     "source_class",
@@ -85,5 +97,6 @@ from .gridded import (
     read_nearest,
     sampled,
 )
+from .law import VX, VY, VZ, Law, metric_law, reading
 from .source import ChannelSpec, GriddedSource, Reading, Source, source_class
 from .waves import Packet, PlaneWave, RadialWave, StandingWave
