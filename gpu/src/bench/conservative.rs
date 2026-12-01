@@ -189,11 +189,11 @@ pub fn measure(data: &PreparedData, software: bool, laps: usize) -> Result<Readi
                 module: &module,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
+                buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: 8,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &wgpu::vertex_attr_array![0 => Float32x2],
-                }],
+                })],
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
