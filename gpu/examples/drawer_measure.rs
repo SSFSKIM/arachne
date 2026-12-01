@@ -425,9 +425,13 @@ fn find_cycle(next: &[Vec<usize>]) -> Option<Vec<usize>> {
     })
 }
 
-/// Whether the cycle stress exercises a cycle: a pixel whose resolve, traced, holds fragments of
-/// three objects each in front of the next (`TracedPixel::pairs`), sought in windows around the
-/// pixels the exact arm reported as crossings of three objects or more.
+/// Whether the cycle stress exercises the cycle it stands for, from the drawer's own trace of its
+/// resolve (`Drawer::draw_resolve_traced`, `TracedPixel::pairs`): each pixel's pairs decided
+/// front and behind, read as one object in front of another. The three bands each pass over the
+/// next and under the one before, so no one order of the three holds across the frame: the
+/// witness is a cycle of three objects among the pairs the resolve decided, each edge at a pixel
+/// named. A pixel whose own pairs cycle is recorded too where one is found; this geometry is not
+/// built to make one.
 fn cycle_witness(
     drawer: &mut Drawer,
     data: &PreparedData,
@@ -435,61 +439,88 @@ fn cycle_witness(
 ) -> Value {
     use std::collections::BTreeSet;
     let mut objects: BTreeMap<(u32, u32), BTreeSet<u32>> = BTreeMap::new();
-    for l in leaves.iter().filter(|l| l.crossing) {
+    for l in leaves {
         objects.entry((l.x, l.y)).or_default().insert(l.object);
     }
-    let candidates: Vec<(u32, u32)> = objects
-        .iter()
-        .filter(|(_, o)| o.len() >= 3)
-        .map(|(p, _)| *p)
-        .collect();
+    // For each pair of objects, a few pixels both cover: the first, the middle, the last.
+    let mut by_pair: BTreeMap<(u32, u32), Vec<(u32, u32)>> = BTreeMap::new();
+    for (&p, o) in &objects {
+        let o: Vec<u32> = o.iter().copied().collect();
+        for i in 0..o.len() {
+            for j in i + 1..o.len() {
+                by_pair.entry((o[i], o[j])).or_default().push(p);
+            }
+        }
+    }
     let side = (f64::from(MOST_TRACED).sqrt()) as u32;
-    let mut traced_windows = 0;
-    let mut seen: BTreeSet<(u32, u32)> = BTreeSet::new();
-    for &(x, y) in &candidates {
-        if seen.contains(&(x, y)) {
-            continue;
+    let mut windows: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for pixels in by_pair.values() {
+        for k in [0, pixels.len() / 2, pixels.len() - 1] {
+            let (x, y) = pixels[k];
+            windows.insert((x - x % side, y - y % side));
         }
-        if traced_windows == 16 {
-            break;
-        }
-        traced_windows += 1;
-        let (x0, y0) = (x - x % side, y - y % side);
+    }
+    let mut edges: BTreeMap<(u32, u32), (u32, u32)> = BTreeMap::new();
+    let mut pixel_cycle = Value::Null;
+    for &(x0, y0) in windows.iter().take(32) {
         let traced = match drawer.draw_resolve_traced(data, [x0, y0, x0 + side, y0 + side]) {
             Ok((_, t)) => t,
             Err(e) => return json!({"exercised": false, "error": e.to_string()}),
         };
         for (&(px, py), pixel) in &traced {
-            seen.insert((px, py));
-            let mut next = vec![Vec::new(); pixel.entries.len()];
-            for &(a, b, front, _) in &pixel.pairs {
-                match front {
-                    Some(f) if f == a => next[a].push(b),
-                    Some(f) if f == b => next[b].push(a),
-                    _ => {}
-                }
-            }
-            let Some(cycle) = find_cycle(&next) else {
-                continue;
-            };
             let object = |i: usize| {
                 data.entries
                     .get(pixel.entries[i].0 as usize)
                     .map(|e| e.object)
             };
-            let distinct: BTreeSet<u32> = cycle.iter().filter_map(|&i| object(i)).collect();
-            if distinct.len() >= 3 {
-                return json!({
-                    "exercised": true,
-                    "pixel": [px, py],
-                    "cycle": cycle.iter().map(|&i| json!({"fragment": i, "order": pixel.entries[i].0,
-                        "sub": pixel.entries[i].1, "object": object(i)})).collect::<Vec<_>>(),
-                    "windows_traced": traced_windows,
-                });
+            let mut next = vec![Vec::new(); pixel.entries.len()];
+            for &(a, b, front, _) in &pixel.pairs {
+                let Some(f) = front else { continue };
+                let behind = if f == a { b } else { a };
+                next[f].push(behind);
+                if let (Some(fo), Some(bo)) = (object(f), object(behind))
+                    && fo != bo
+                {
+                    edges.entry((fo, bo)).or_insert((px, py));
+                }
+            }
+            if pixel_cycle.is_null()
+                && let Some(cycle) = find_cycle(&next)
+            {
+                let distinct: BTreeSet<u32> = cycle.iter().filter_map(|&i| object(i)).collect();
+                if distinct.len() >= 3 {
+                    pixel_cycle = json!({"pixel": [px, py],
+                        "objects": cycle.iter().map(|&i| object(i)).collect::<Vec<_>>()});
+                }
             }
         }
     }
-    json!({"exercised": false, "candidates": candidates.len(), "windows_traced": traced_windows})
+    // The objects as a graph, each in front of those it was decided in front of.
+    let names: Vec<u32> = edges
+        .keys()
+        .flat_map(|&(a, b)| [a, b])
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let index = |o: u32| names.iter().position(|&n| n == o).expect("named");
+    let mut next = vec![Vec::new(); names.len()];
+    for &(a, b) in edges.keys() {
+        next[index(a)].push(index(b));
+    }
+    let cycle: Option<Vec<u32>> = find_cycle(&next).map(|c| c.iter().map(|&i| names[i]).collect());
+    let exercised = cycle.as_ref().is_some_and(|c| c.len() >= 3);
+    let at = |a: u32, b: u32| edges.get(&(a, b)).map(|p| json!([p.0, p.1]));
+    json!({
+        "exercised": exercised,
+        "cycle": cycle.as_ref().map(|c| (0..c.len()).map(|k| {
+            let (a, b) = (c[k], c[(k + 1) % c.len()]);
+            json!({"front": a, "behind": b, "at": at(a, b)})
+        }).collect::<Vec<_>>()),
+        "decided": edges.iter().map(|(&(a, b), p)| json!({"front": a, "behind": b, "at": [p.0, p.1]}))
+            .collect::<Vec<_>>(),
+        "windows_traced": windows.len().min(32),
+        "pixel_cycle": pixel_cycle,
+    })
 }
 
 fn drawer_leaves(leaves: &[arachne_gpu::drawer::ReportedLeaf]) -> Vec<LeafRow> {
