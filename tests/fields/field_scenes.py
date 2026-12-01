@@ -28,7 +28,14 @@ from arachne import (
     vec,
 )
 from arachne.fields import ArraySource, Grid
-from tests.fields.fixtures import PLANE, array_grid, bake_flow, bake_grid
+from tests.fields.fixtures import (
+    PLANE,
+    array_grid,
+    bake_flow,
+    bake_grid,
+    bake_pair,
+    scalar_step,
+)
 
 #: A field whose value is its source time, and one that moves.
 CLOCK = Formula(dimension=2, clock=T + 0 * X, units={"clock": "s"})
@@ -151,3 +158,68 @@ class NearestPicture(Scene):
         )
         self.add(picture)
         self.wait(2)
+
+
+class SharedRows(Scene):
+    """Arrows of 128 bands and a picture of one two-channel bake, over 1/2 s:
+    the rows of each tick are resolved once and held by all.
+    """
+
+    def construct(self):
+        source = bake_pair(PLANE)
+        region = ((-1.0, 0.5), (0.5, 1.0))
+        arrows = FieldVectors(source, "flow", *region, step=0.5)
+        picture = FieldPicture(source, "level", *region, resolution=(4, 3))
+        self.add(arrows, picture)
+        self.drawings = (arrows, picture)
+        self.wait(0.5)
+
+
+#: Four by three cells of 2 by 1 units centred on the origin, read nearest.
+WIDE = Grid((4, 3), (-3.0, -1.0), (2.0, 1.0))
+
+
+class LateCache(Scene):
+    """An array grid of source seconds 0 to 1 (steps 1/2 apart, sample
+    ``(i, j)`` of step ``k`` ``100 i + 10 j + k``), brought in at scene
+    second 2 with the default colouring, starting there: it runs to scene
+    second 3. One picture cell a grid cell, each resampled to the nearest.
+    """
+
+    def construct(self):
+        from PIL.Image import Resampling
+
+        self.wait(2)
+        cache = FieldPicture(
+            ArraySource(
+                WIDE,
+                {"level": np.stack([scalar_step(WIDE, k) for k in range(3)])},
+                units={"level": "K"},
+                interpolation="nearest",
+                step=0.5,
+            ),
+            "level",
+            (-4, 4),
+            (-1.5, 1.5),
+            resolution=(4, 3),
+            resampling_algorithm=Resampling.NEAREST,
+            start=2,
+        )
+        self.add(cache)
+        self.wait(1)
+
+
+class ArrowProbe(Scene):
+    """Four red arrows of a uniform field ``(2, 0)``, their feet 3 apart at
+    (0, 0), (3, 0), (0, 3) and (3, 3).
+    """
+
+    def construct(self):
+        source = ArraySource(
+            Grid((2, 2), (0, 0), 3.0),
+            {"v": np.tile([2.0, 0.0, 0.0], (2, 2, 1))},
+            units={"v": "u"},
+        )
+        arrows = FieldVectors(source, "v", (0, 3), (0, 3), step=3, color="#FF0000")
+        self.add(arrows)
+        self.wait(0.25)

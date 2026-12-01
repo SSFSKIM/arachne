@@ -10,7 +10,9 @@ same source, so a check reads the number a picture was drawn from.
 A source is a value. It is immutable, compared and hashed by its content
 (:attr:`Source.key`, a digest computed when it is made), and holds numbers,
 tuples, arrays it owns and other sources, never a function of the scene's:
-an array is copied in and read-only from then on. Only an engine class is a
+an array is copied into memory nothing can write (a ``bytes`` buffer, which
+NumPy refuses to make writable again), and its grid and domain are the
+engine's own types. Only an engine class is a
 source: each is registered once with :func:`source_class`, which refuses a
 class whose module is not a file of the engine's package, and a drawing
 takes a source only if its type is exactly a registered class, so a scene's
@@ -141,7 +143,7 @@ class Source:
     immutable value of a registered class (:func:`source_class`).
 
     A subclass sets :attr:`dimension` and its :attr:`key` (a digest of its
-    content, by :meth:`_set_key`) when it is made, and answers the methods
+    content) with :meth:`_set` when it is made, and answers the methods
     below.
     """
 
@@ -165,6 +167,16 @@ class Source:
         all time (or, for a source that reads a bake, a stay not yet sealed).
         """
         raise NotImplementedError
+
+    def contains(self, positions: Any) -> np.ndarray:
+        """Per position (rows of 2 or 3 coordinates), whether a read there
+        has a value: the domain's rule, the very one :meth:`read` applies.
+        """
+        points = positions_of(positions)
+        domain = self.domain()
+        if domain is None:
+            return np.ones(len(points), dtype=bool)
+        return domain.contains(points)
 
     def shortest_length(self, channel: str) -> float | None:
         """The shortest length the source declares for ``channel`` (a wave's
@@ -239,12 +251,13 @@ class Source:
 
 
 def _read_only(value: Any) -> Any:
-    """``value`` with every array it holds (in tuples too) made read-only."""
+    """``value`` with every array it holds (in tuples too) put in memory
+    nothing can write.
+    """
     if isinstance(value, np.ndarray):
-        value.flags.writeable = False
-    elif isinstance(value, tuple):
-        for item in value:
-            _read_only(item)
+        return immutable(value)
+    if isinstance(value, tuple):
+        return tuple(_read_only(item) for item in value)
     return value
 
 
@@ -264,6 +277,11 @@ class GriddedSource(Source):
     __slots__ = ()
 
     grid: Grid
+    #: ``"nearest"`` or ``"linear"``: how it reads between samples.
+    interpolation: str
+
+    def contains(self, positions: Any) -> np.ndarray:
+        return self.grid.contains(positions, self.interpolation)
 
     def grid_values(
         self, channel: str, time: Fraction, *, bakes: Bakes | None = None
@@ -277,11 +295,14 @@ class GriddedSource(Source):
 @dataclass(frozen=True)
 class Box:
     """A box in a source's coordinates: per axis, its least and greatest
-    coordinate, both included.
+    coordinate, the least included and the greatest too unless
+    ``open_high`` (a grid read ``"nearest"``, whose upper edge reads the
+    cell past the last).
     """
 
     low: tuple[float, ...]
     high: tuple[float, ...]
+    open_high: bool = False
 
     def __post_init__(self) -> None:
         low = tuple(float(v) for v in self.low)
@@ -294,16 +315,21 @@ class Box:
             )
         object.__setattr__(self, "low", low)
         object.__setattr__(self, "high", high)
+        object.__setattr__(self, "open_high", bool(self.open_high))
 
     @classmethod
     def of(cls, ranges: Any) -> Box:
-        """A box from ``ranges``: a :class:`Box`, or one ``(low, high)`` per axis."""
-        if isinstance(ranges, Box):
+        """A box from ``ranges``: a :class:`Box` (a subclass's made again as
+        the engine's own), or one ``(low, high)`` per axis.
+        """
+        if type(ranges) is Box:
             return ranges
+        if isinstance(ranges, Box):
+            return Box(tuple(ranges.low), tuple(ranges.high), bool(ranges.open_high))
         pairs = [tuple(pair) for pair in ranges]
         if any(len(pair) != 2 for pair in pairs):
             raise ValueError(f"A domain is one (low, high) per axis, not {ranges!r}.")
-        return cls(tuple(p[0] for p in pairs), tuple(p[1] for p in pairs))
+        return Box(tuple(p[0] for p in pairs), tuple(p[1] for p in pairs))
 
     def contains(self, positions: np.ndarray) -> np.ndarray:
         """Per row of ``positions``, whether it lies in the box (the axes the
@@ -312,7 +338,8 @@ class Box:
         axes = len(self.low)
         points = np.asarray(positions, dtype=float)[:, :axes]
         low, high = np.array(self.low), np.array(self.high)
-        return np.all((points >= low) & (points <= high), axis=1)
+        below = points < high if self.open_high else points <= high
+        return np.all((points >= low) & below, axis=1)
 
 
 def positions_of(positions: Any) -> np.ndarray:
@@ -354,9 +381,25 @@ def units_of(names: Iterable[str], units: Mapping[str, str] | None) -> dict[str,
 
 def frozen(values: Any) -> np.ndarray:
     """A float64 copy of ``values`` that nothing can write."""
-    array = np.array(values, dtype=np.float64, copy=True, order="C")
-    array.flags.writeable = False
-    return array
+    return immutable(np.asarray(values, dtype=np.float64))
+
+
+def immutable(array: np.ndarray) -> np.ndarray:
+    """``array`` in memory nothing can write: as it is when it already views
+    a ``bytes`` buffer, else copied into one. NumPy refuses to make such an
+    array writable again, through it or through its base, so no holder of
+    one can change a source's values.
+    """
+    base: Any = array
+    while isinstance(base, np.ndarray):
+        if base.flags.writeable:
+            break
+        base = base.base
+    else:
+        if isinstance(base, bytes):
+            return array
+    data = np.ascontiguousarray(array)
+    return np.frombuffer(data.tobytes(), dtype=data.dtype).reshape(data.shape)
 
 
 def plain_value(value: np.ndarray) -> float | tuple[float, ...]:

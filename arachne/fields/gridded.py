@@ -9,8 +9,10 @@ stored with two, ``(nx, ny, 2)``, its third component 0: it is kept so
 the three, z 0, put back. Sample ``[i, j, k]`` sits at
 ``origin + (i, j, k) * spacing``: the origin is the centre of the first
 cell, not its corner. Read ``"nearest"``, a source's domain is its cells'
-extents (half a spacing past the outermost centres); read ``"linear"``, the
-span between the outermost centres. Nothing is clamped: a position outside
+extents (half a spacing past the outermost centres), the upper edge
+excluded, since a tie goes to the higher index; read ``"linear"``, the
+span between the outermost centres. :meth:`Grid.contains` is that rule,
+the one the readers apply. Nothing is clamped: a position outside
 reads NaN and says so. :func:`read_nearest` and :func:`read_linear` are that
 reading, for any array in the layout; a gridded source added later
 uses them as they are.
@@ -61,6 +63,7 @@ from .source import (
     check_rank,
     exact_time,
     frozen,
+    immutable,
     positions_of,
     source_class,
 )
@@ -119,7 +122,10 @@ class Grid:
         return len(self.shape)
 
     def domain(self, interpolation: str) -> Box:
-        """Where a source on this grid read by ``interpolation`` has values."""
+        """Where a source on this grid read by ``interpolation`` has values:
+        read ``"nearest"``, the cells' extents, their upper edge excluded (a
+        tie goes to the higher index, which past the last cell is none).
+        """
         half = 0.5 if interpolation == "nearest" else 0.0
         low = tuple(
             o - half * s for o, s in zip(self.origin, self.spacing, strict=True)
@@ -128,7 +134,14 @@ class Grid:
             o + (n - 1 + half) * s
             for o, s, n in zip(self.origin, self.spacing, self.shape, strict=True)
         )
-        return Box(low, high)
+        return Box(low, high, open_high=interpolation == "nearest")
+
+    def contains(self, positions: Any, interpolation: str) -> np.ndarray:
+        """Per position, whether a read by ``interpolation`` has a value
+        there: the readers' own rule, in cells, so that what a drawing admits
+        is what it reads.
+        """
+        return _inside(self, self.to_grid(positions_of(positions)), interpolation)
 
     def to_grid(self, positions: np.ndarray) -> np.ndarray:
         """``positions`` (``(n, 3)``) in cells of this grid: ``(n, axes)``,
@@ -155,6 +168,17 @@ class Grid:
         )
 
 
+def _inside(grid: Grid, found: np.ndarray, interpolation: str) -> np.ndarray:
+    """Per row of ``found`` (positions in cells), whether a read by
+    ``interpolation`` has a value there.
+    """
+    shape = np.array(grid.shape)
+    if interpolation == "nearest":
+        index = np.floor(found + 0.5)
+        return np.all((index >= 0) & (index < shape), axis=1)
+    return np.all((found >= 0) & (found <= shape - 1), axis=1)
+
+
 def _layout(values: np.ndarray, grid: Grid) -> np.ndarray:
     array = np.asarray(values)
     check_rank(array.shape, grid.shape, "An array read on a grid")
@@ -171,13 +195,11 @@ def _three(values: np.ndarray, vector: bool) -> np.ndarray:
 
 
 def _whole(values: np.ndarray, grid: Grid) -> np.ndarray:
-    """A channel's whole array in the layout: a plane vector stored with two
-    components comes back with three, a read-only copy; any other as it is.
+    """A channel's whole array in the layout, in memory nothing can write: a
+    plane vector stored with two components comes back with three (a copy);
+    a stored array as it is.
     """
-    found = _three(values, values.ndim > grid.dimension)
-    if found is not values:
-        found.flags.writeable = False
-    return found
+    return immutable(_three(values, values.ndim > grid.dimension))
 
 
 def _empty(n: int, vector: bool) -> np.ndarray:
@@ -195,8 +217,7 @@ def read_nearest(
     points = positions_of(positions)
     found = grid.to_grid(points)
     index = np.floor(found + 0.5).astype(np.int64)
-    shape = np.array(grid.shape)
-    inside = np.all((index >= 0) & (index < shape), axis=1)
+    inside = _inside(grid, found, "nearest")
     vector = array.ndim > grid.dimension
     out = _empty(len(points), vector)
     hit = index[inside]
@@ -224,7 +245,7 @@ def read_linear(
     points = positions_of(positions)
     found = grid.to_grid(points)
     shape = np.array(grid.shape)
-    inside = np.all((found >= 0) & (found <= shape - 1), axis=1)
+    inside = _inside(grid, found, "linear")
     vector = array.ndim > grid.dimension
     out = _empty(len(points), vector)
     named: list[tuple[tuple[int, ...], ...]] = [()] * len(points)
@@ -275,6 +296,31 @@ def _time_outside(n: int, vector: bool, inside: np.ndarray, how: str) -> Reading
     return Reading(values, inside, True, how, ())
 
 
+def _exact_grid(grid: Any, what: str) -> None:
+    """Refuse a grid that is not exactly the engine's :class:`Grid`: a
+    subclass's methods would run as a frame is drawn or a query answered.
+    """
+    if type(grid) is Grid:
+        return
+    if isinstance(grid, Grid):
+        raise TypeError(
+            f"{what} is laid out on the engine's Grid: {type(grid).__qualname__},"
+            f" defined in {type(grid).__module__}, is a class of its own, whose"
+            " code would run as the field is read."
+        )
+    raise TypeError(f"{what} is laid out on a Grid, not {grid!r}.")
+
+
+def _flat_plane(array: np.ndarray, rank: str, grid: Grid, what: str) -> None:
+    """Refuse a plane vector whose stored third component is not 0."""
+    flat = rank == "vector" and grid.dimension == 2 and array.shape[-1] == 3
+    if flat and np.any(array[..., 2] != 0):
+        raise ValueError(
+            f"{what} is a vector in the plane: its third component is 0"
+            " everywhere (store two components, or a zero third)."
+        )
+
+
 def _space_rule(interpolation: str) -> str:
     if interpolation not in SPACE_RULES:
         raise ValueError(
@@ -298,8 +344,9 @@ class ArraySource(GriddedSource):
     each array has a leading axis of steps, which sit at
     ``start + k * step`` of source time (``start`` 0 by default) and are
     read between by ``between``. With no ``step`` the source has its one
-    instant's values at every time. ``units`` maps each channel to its unit
-    (``"1"`` where it names none); ``interpolation`` is how it reads between
+    instant's values at every time. ``units`` names every channel's unit,
+    and nothing else (``"1"`` for a dimensionless one: none is assumed);
+    ``interpolation`` is how it reads between
     samples in space.
     """
 
@@ -325,8 +372,7 @@ class ArraySource(GriddedSource):
         step: float | Fraction | None = None,
         between: str = "linear",
     ) -> None:
-        if not isinstance(grid, Grid):
-            raise TypeError(f"An ArraySource is laid out on a Grid, not {grid!r}.")
+        _exact_grid(grid, "An ArraySource")
         if not channels:
             raise ValueError("An ArraySource holds at least one channel.")
         _space_rule(interpolation)
@@ -369,6 +415,7 @@ class ArraySource(GriddedSource):
                         f"Channel {name!r} holds {len(array)} steps, not {count}."
                     )
             rank = check_rank(shape, grid.shape, f"Channel {name!r}")
+            _flat_plane(array, rank, grid, f"Channel {name!r}")
             arrays.append((name, array))
             specs.append((name, ChannelSpec(rank, units[name])))
         digest = hashlib.blake2b(digest_size=16)
@@ -456,7 +503,7 @@ class ArraySource(GriddedSource):
         steps = self._steps_at(time)
         if steps is None:
             points = positions_of(positions)
-            inside = self.domain().contains(points)
+            inside = self.contains(points)
             return _time_outside(
                 len(points), spec.rank == "vector", inside, self.interpolation
             )
@@ -506,8 +553,7 @@ class BakeSource(GriddedSource):
     ) -> None:
         if not isinstance(bake, BakeRef):
             raise TypeError(f"A BakeSource reads a bake by its BakeRef, not {bake!r}.")
-        if not isinstance(grid, Grid):
-            raise TypeError(f"A BakeSource is laid out on a Grid, not {grid!r}.")
+        _exact_grid(grid, "A BakeSource")
         if not channels:
             raise ValueError("A BakeSource reads at least one channel.")
         _space_rule(interpolation)
@@ -563,8 +609,15 @@ class BakeSource(GriddedSource):
         )
 
     def _rows(self, time: Fraction, bakes: Bakes | None) -> Any:
+        """The rows ``time`` reads: those of the tick at or before it, within
+        the stay's span (a time past the last tick is outside, not the last
+        row held).
+        """
         if bakes is None:
             raise ValueError("A bake's source is read with the record's bakes.")
+        span = self.span(bakes)
+        if span is not None and not span[0] <= Fraction(time) <= span[1]:
+            return None
         return bakes.row(self.bake.ordinal, math.floor(Fraction(time) * TICK_RATE))
 
     def _row_array(self, row: Any, channel: str) -> np.ndarray:
@@ -578,6 +631,7 @@ class BakeSource(GriddedSource):
                 f"The bake's row of {channel!r} is a {rank}; the source declares a"
                 f" {spec.rank}."
             )
+        _flat_plane(array, rank, self.grid, f"The bake's row of {channel!r}")
         return array
 
     def grid_values(
@@ -601,7 +655,7 @@ class BakeSource(GriddedSource):
         row = self._rows(time, bakes)
         if row is None:
             points = positions_of(positions)
-            inside = self.domain().contains(points)
+            inside = self.contains(points)
             return _time_outside(
                 len(points), spec.rank == "vector", inside, self.interpolation
             )
@@ -610,8 +664,18 @@ class BakeSource(GriddedSource):
 
     def resolved(self, time: Fraction, bakes: Bakes | None) -> GriddedSource:
         """The rows of the tick ``time`` falls in, as a source that needs no
-        bakes: views over a sealed stay's own bytes, which cost no copy.
+        bakes: views over a sealed stay's own bytes, which cost no copy. A
+        bake a drawing shows is sealed before the drawing enters the scene;
+        a stay not yet sealed is refused, its live rows never held.
         """
+        if bakes is None:
+            raise ValueError("A bake's source is read with the record's bakes.")
+        occurrence = bakes.occurrence(self.bake.ordinal)
+        if occurrence is None:
+            raise ValueError(
+                f"The bake {self.bake.ordinal} is not sealed: a bake a drawing shows"
+                " is sealed before the drawing enters the scene."
+            )
         tick = math.floor(Fraction(time) * TICK_RATE)
         row = self._rows(time, bakes)
         arrays = (
@@ -621,19 +685,14 @@ class BakeSource(GriddedSource):
         )
         digest = hashlib.blake2b(digest_size=16)
         digest.update(self.key + tick.to_bytes(8, "big", signed=True))
-        assert bakes is not None
-        occurrence = bakes.occurrence(self.bake.ordinal)
         if arrays is None:
             digest.update(b"none")
-        elif occurrence is not None:
+        else:
             # A sealed stay's content is keyed by its digest: the row is the
             # content's row of this tick.
             digest.update(
                 occurrence.content + (tick - occurrence.first_tick).to_bytes(8, "big")
             )
-        else:
-            for _, array in arrays:
-                digest.update(np.ascontiguousarray(array).tobytes())
         return _BakeTick(self, tick, arrays, digest.digest())
 
     def __repr__(self) -> str:
@@ -652,6 +711,7 @@ class _BakeTick(GriddedSource):
     _arrays: tuple[tuple[str, np.ndarray], ...] | None
     grid: Grid
     dimension: int
+    interpolation: str
     key: bytes
 
     def __init__(
@@ -667,6 +727,7 @@ class _BakeTick(GriddedSource):
             _arrays=arrays,
             grid=of.grid,
             dimension=of.dimension,
+            interpolation=of.interpolation,
             key=key,
         )
 
@@ -681,9 +742,8 @@ class _BakeTick(GriddedSource):
         return (moment, moment)
 
     def _here(self, time: Fraction) -> bool:
-        return (
-            self._arrays is not None
-            and math.floor(Fraction(time) * TICK_RATE) == self.tick
+        return self._arrays is not None and Fraction(time) == Fraction(
+            self.tick, TICK_RATE
         )
 
     def grid_values(
@@ -707,12 +767,12 @@ class _BakeTick(GriddedSource):
         spec = self._channel(channel)
         if not self._here(time):
             points = positions_of(positions)
-            inside = self.domain().contains(points)
+            inside = self.contains(points)
             return _time_outside(
-                len(points), spec.rank == "vector", inside, self._of.interpolation
+                len(points), spec.rank == "vector", inside, self.interpolation
             )
         assert self._arrays is not None
-        reader = _READERS[self._of.interpolation]
+        reader = _READERS[self.interpolation]
         return reader(dict(self._arrays)[channel], self.grid, positions, cells=cells)
 
     def __repr__(self) -> str:

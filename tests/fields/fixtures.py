@@ -16,7 +16,8 @@ import hashlib
 import numpy as np
 
 from arachne.fields import ArraySource, BakeSource, Grid
-from arachne.timeline.bake import BakeContent, BakeRef, Bakes, Channel
+from arachne.timeline.bake import BakeContent, BakeRef, Bakes, Channel, bakes_of
+from arachne.timeline.recorder import running
 from arachne.utils.testing.declared_probe import IDENTITY, bake_rows
 
 #: The grids: in the plane, four by three samples; in space, four by three
@@ -81,6 +82,49 @@ def bake_flow(grid: Grid = PLANE, ticks: int = 241) -> BakeSource:
     ref = bake_rows(rows, channel="flow", unit="u/s")
     return BakeSource(
         ref, grid, {"flow": "flow"}, units={"flow": "u/s"}, ranks={"flow": "vector"}
+    )
+
+
+def pair_content(grid: Grid, ticks: int) -> BakeContent:
+    """A bake's content of two channels on ``grid`` in the plane: ``level``
+    (K) as ``bake_grid_rows`` and ``flow`` (u/s) as ``flat_step(k) / 64``.
+    """
+    return BakeContent(
+        IDENTITY,
+        ticks,
+        {
+            "level": Channel("f64", "K", bake_grid_rows(grid, ticks)),
+            "flow": Channel(
+                "f64",
+                "u/s",
+                np.stack([flat_step(grid, k) / 64 for k in range(ticks)]),
+            ),
+        },
+    )
+
+
+def bake_pair(grid: Grid = PLANE, ticks: int = 241) -> BakeSource:
+    """A :class:`BakeSource` of both channels of ``pair_content``, its bake
+    sealed into the record of the scene running now.
+    """
+    recorder = running()
+    assert recorder is not None
+    bakes = bakes_of(recorder.ensure_record())
+    content = pair_content(grid, ticks)
+    ordinal = bakes.begin()
+    bakes.seal(
+        ordinal,
+        content,
+        first_tick=0,
+        closed=True,
+        declaration=hashlib.blake2b(content.key, digest_size=16).digest(),
+    )
+    return BakeSource(
+        BakeRef(ordinal),
+        grid,
+        {"level": "level", "flow": "flow"},
+        units={"level": "K", "flow": "u/s"},
+        ranks={"flow": "vector"},
     )
 
 

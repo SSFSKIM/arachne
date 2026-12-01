@@ -21,7 +21,6 @@ from __future__ import annotations
 __all__ = ["FieldPicture"]
 
 import functools
-import math
 from collections.abc import Sequence
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any
@@ -34,19 +33,18 @@ from ..graphing.plots import DEFAULT_SCALE
 from ..three_d.coloring import ScaleColoring, to_bytes
 from ..types.image_mobject import AbstractImageMobject
 from ..values import FrozenPixels, adopt
-from .drawing import FieldDrawing, PlacedPoints, axes_place, fixed_coloring
+from .drawing import (
+    FieldDrawing,
+    PlacedPoints,
+    axes_place,
+    field_range,
+    fixed_coloring,
+)
 
 if TYPE_CHECKING:
     from typing import Self
 
     from ..mobject import Mobject
-
-
-def _range(values: Sequence[float], name: str) -> tuple[float, float]:
-    low, high = float(values[0]), float(values[1])
-    if not (math.isfinite(low) and math.isfinite(high) and low < high):
-        raise ValueError(f"{name} runs from low to high: {list(values)}.")
-    return low, high
 
 
 def _centres(sampling: tuple[Any, ...]) -> np.ndarray:
@@ -88,7 +86,9 @@ class FieldPicture(PlacedPoints, FieldDrawing, AbstractImageMobject):
     ``coloring`` is a :class:`~.ScaleColoring` (by default the plots' scale
     over the values shown when the picture is made); ``resolution`` is
     ``(columns, rows)``; ``axes``, a 2D coordinate system, places the box
-    in its coordinates (a :class:`~.ThreeDAxes` is refused, by name).
+    in its coordinates (a :class:`~.ThreeDAxes` is refused, by name);
+    ``start`` and ``rate`` are its clock from the first sample on (a source
+    brought in at scene time 2 whose time begins at 0 takes ``start=2``).
 
     ``FieldPicture(Formula(dimension=2, h=sin(X - T)), "h", (-4, 4), (-2, 2))``
     """
@@ -108,11 +108,13 @@ class FieldPicture(PlacedPoints, FieldDrawing, AbstractImageMobject):
         resolution: tuple[int, int] = (256, 256),
         axes: Any = None,
         resampling_algorithm: Resampling = Resampling.BICUBIC,
+        start: float | Fraction = 0,
+        rate: float | Fraction = 1,
         **kwargs: Any,
     ) -> None:
         place = None if axes is None else axes_place(axes)
-        x0, x1 = _range(x_range, "x_range")
-        y0, y1 = _range(y_range, "y_range")
+        x0, x1 = field_range(x_range, "x_range")
+        y0, y1 = field_range(y_range, "y_range")
         columns, rows = (int(n) for n in resolution)
         if columns < 1 or rows < 1:
             raise ValueError(f"A resolution is at least one cell a side: {resolution}.")
@@ -129,10 +131,12 @@ class FieldPicture(PlacedPoints, FieldDrawing, AbstractImageMobject):
             samples=(columns, rows),
             spacing=((x1 - x0) / columns, (y1 - y0) / rows),
             place=place,
+            start=start,
+            rate=rate,
         )
         shown = self._field_shows()
         domain = shown.domain()
-        if domain is not None and not domain.contains(_centres(sampling)).all():
+        if domain is not None and not shown.contains(_centres(sampling)).all():
             raise ValueError(
                 f"The picture samples its source outside the source's domain"
                 f" ({domain.low} to {domain.high}): keep x_range and y_range inside it."

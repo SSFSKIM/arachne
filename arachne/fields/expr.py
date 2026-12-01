@@ -163,6 +163,7 @@ class Symbol(Expr):
     rank: str = field(default="scalar", init=False)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "name", str(self.name))
         if self.name not in ("X", "Y", "Z", "T"):
             raise ValueError(f"The symbols are X, Y, Z and T, not {self.name!r}.")
 
@@ -179,6 +180,7 @@ class Const(Expr):
     rank: str = field(default="scalar", init=False)
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "value", float(self.value))
         if not math.isfinite(self.value):
             raise ValueError(
                 f"A number in an expression is finite, not {self.value!r}."
@@ -198,6 +200,10 @@ class Op(Expr):
     rank: str = field(default="scalar", init=False)
 
     def __post_init__(self) -> None:
+        # The engine's own values: a caller's list or str subclass would let
+        # the tree change, or run code, after it is keyed.
+        object.__setattr__(self, "name", str(self.name))
+        object.__setattr__(self, "args", tuple(self.args))
         rule = _TABLE.get(self.name)
         if rule is None:
             raise ValueError(f"No function {self.name!r} is in the table.")
@@ -473,7 +479,10 @@ def evaluate(node: Expr, positions: np.ndarray, time: float | Fraction) -> np.nd
         "X": positions[:, 0],
         "Y": positions[:, 1],
         "Z": positions[:, 2],
-        "T": float(time),
+        # NumPy numbers, never Python floats: a guarded branch, such as
+        # where(T > 0, 1 / T, 0) at T 0, is computed (inf, unselected)
+        # rather than raising.
+        "T": np.float64(time),
     }
     found = np.asarray(_value(node, env), dtype=np.float64)
     shape = (n,) if node.rank == "scalar" else (n, 3)
@@ -484,7 +493,7 @@ def _value(node: Expr, env: Mapping[str, Any]) -> Any:
     if type(node) is Symbol:
         return env[node.name]
     if type(node) is Const:
-        return node.value
+        return np.float64(node.value)
     assert type(node) is Op
     values = [_value(arg, env) for arg in node.args]
     with np.errstate(all="ignore"):

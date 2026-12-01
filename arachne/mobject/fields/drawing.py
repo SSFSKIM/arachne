@@ -47,7 +47,8 @@ __all__ = ["FieldDrawing", "PlacedPoints"]
 
 import hashlib
 import math
-from collections.abc import Callable, Iterable, Mapping
+import weakref
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -132,6 +133,51 @@ def axes_place(axes: Any) -> np.ndarray:
                 " scale): a field drawing is placed by an affine map."
             )
     return _read_only(refs)
+
+
+# The checks every drawing makes of what it is given
+
+
+def field_range(values: Sequence[float], name: str) -> tuple[float, float]:
+    """``values``, a ``(low, high)`` pair of finite numbers, low below high."""
+    pair = list(values)
+    if len(pair) != 2:
+        raise ValueError(f"{name} is a (low, high) pair: {pair}.")
+    low, high = float(pair[0]), float(pair[1])
+    if not (math.isfinite(low) and math.isfinite(high) and low < high):
+        raise ValueError(f"{name} runs from low to high: {pair}.")
+    return low, high
+
+
+def positive_number(value: Any, name: str) -> float:
+    """``value``, a finite number above 0."""
+    found = float(value)
+    if not (math.isfinite(found) and found > 0):
+        raise ValueError(f"{name} is a finite number above 0, not {value!r}.")
+    return found
+
+
+#: Per record's bakes, the rows resolved for a drawing, by the source's key
+#: and the tick: every drawing of one bake at one tick (an arrows' bands, a
+#: copy) holds the one value, resolved once. A sealed stay's rows never
+#: change, so an entry is never stale; the oldest go past ``_RESOLVED_KEPT``.
+_RESOLVED: weakref.WeakKeyDictionary[Any, dict[tuple[bytes, int], Source]] = (
+    weakref.WeakKeyDictionary()
+)
+_RESOLVED_KEPT = 64
+
+
+def _resolved(source: Source, time: Fraction, bakes: Bakes) -> Source:
+    """``source.resolved(time, bakes)``, shared by every drawing that asks."""
+    held = _RESOLVED.setdefault(bakes, {})
+    key = (source.key, math.floor(time * TICK_RATE))
+    found = held.get(key)
+    if found is None:
+        found = source.resolved(time, bakes)
+        if len(held) >= _RESOLVED_KEPT:
+            del held[next(iter(held))]
+        held[key] = found
+    return found
 
 
 def fixed_coloring(coloring: Any, values: Callable[[], np.ndarray | None]) -> Any:
@@ -246,11 +292,24 @@ class FieldDrawing:
         samples: tuple[int, ...],
         spacing: tuple[float, ...],
         place: np.ndarray | None = None,
+        start: Any = 0,
+        rate: Any = 1,
     ) -> None:
         """Hold ``source`` and ``channel``, checked, with the drawing's
-        sampling, on a clock at the scene's present instant.
+        sampling, on a clock (``start``, ``rate``) read at the scene's
+        present instant, before anything is sampled.
         """
         source = checked_source(source, f"A {type(self).__name__}")
+        start = _exact(start, "A start")
+        rate = _exact(rate, "A rate")
+        if rate == 0:
+            raise ValueError(
+                "A rate is not 0: hold a drawing still with running = False."
+            )
+        if isinstance(source, BakeSource) and (start != 0 or rate != 1):
+            raise ValueError(
+                "A drawing of a bake runs on scene time: its start is 0 and its rate 1."
+            )
         spec = source.channels().get(channel)
         if spec is None:
             raise ValueError(
@@ -275,15 +334,18 @@ class FieldDrawing:
         own["_field_sampling"] = sampling
         own["_field_samples"] = tuple(int(n) for n in samples)
         own["_field_spacing"] = tuple(float(s) for s in spacing)
-        own["_field_start"] = Fraction(0)
-        own["_field_rate"] = Fraction(1)
+        own["_field_start"] = start
+        own["_field_rate"] = rate
         own["_field_running"] = True
         own["_field_driven"] = False
         own["_field_place"] = IDENTITY if place is None else place
-        own["_field_time"] = Fraction(0) if now is None else tick_time(now)
+        tick = Fraction(0) if now is None else tick_time(now)
+        own["_field_time"] = rate * (tick - start)
         own["_field_shown"] = None
         own["_field_shown_key"] = None
-        self._field_resolve(_running_bakes())
+        bakes = _running_bakes() if source.needs_bakes() else None
+        self._field_within_span(own["_field_time"], bakes)
+        self._field_resolve(bakes)
         own["_field_made"] = True
         _notice(self)
 
@@ -405,21 +467,29 @@ class FieldDrawing:
         source = self._field_source
         running = self._field_running
         shown = self._field_source_time(tick) if running else self._field_time
-        needs = source.needs_bakes()
-        bakes = _running_bakes() if needs else None
-        span = None if needs and bakes is None else source.span(bakes)
-        if span is not None and not span[0] <= shown <= span[1]:
-            raise ValueError(
-                f"A {type(self).__name__} shows its source at source time"
-                f" {float(shown):g} s, outside the source's range"
-                f" {float(span[0]):g} s to {float(span[1]):g} s."
-            )
+        bakes = _running_bakes() if source.needs_bakes() else None
+        self._field_within_span(shown, bakes)
         if shown != self._field_time:
             own["_field_time"] = shown
         if not self._field_driven:
             own["_field_driven"] = True
         self._field_resolve(bakes)
         self._field_settle()
+
+    def _field_within_span(self, shown: Fraction, bakes: Bakes | None) -> None:
+        """Refuse to show the source at a source time outside its range."""
+        source = self._field_source
+        if source.needs_bakes() and bakes is None:
+            return
+        span = source.span(bakes)
+        if span is not None and not span[0] <= shown <= span[1]:
+            raise ValueError(
+                f"A {type(self).__name__} shows its source at source time"
+                f" {float(shown):g} s, outside the source's range"
+                f" {float(span[0]):g} s to {float(span[1]):g} s: a source"
+                " brought in later takes start=, the scene time at which its"
+                " source time is 0."
+            )
 
     def _field_resolve(self, bakes: Bakes | None) -> None:
         """Put the shown tick's rows on the drawing, for a source that reads
@@ -432,7 +502,7 @@ class FieldDrawing:
         held = self._field_shown
         if held is not None and held.tick == tick:
             return
-        rows = source.resolved(self._field_time, bakes)
+        rows = _resolved(source, self._field_time, bakes)
         own = self.__dict__
         own["_field_shown"] = rows
         own["_field_shown_key"] = rows.key

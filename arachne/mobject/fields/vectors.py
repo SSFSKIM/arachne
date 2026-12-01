@@ -39,7 +39,9 @@ from .drawing import (
     PlacedPoints,
     axes_place,
     coloring_span,
+    field_range,
     fixed_coloring,
+    positive_number,
 )
 
 if TYPE_CHECKING:
@@ -59,13 +61,6 @@ HEAD_SHARE = 0.35
 HEAD_MAX = 0.3
 HEAD_HALF_WIDTH = 0.45
 SHAFT_HALF_WIDTH = 0.025
-
-
-def _range(values: Sequence[float], name: str) -> tuple[float, float]:
-    low, high = float(values[0]), float(values[1])
-    if not (math.isfinite(low) and math.isfinite(high) and low < high):
-        raise ValueError(f"{name} runs from low to high: {list(values)}.")
-    return low, high
 
 
 def _feet(sampling: tuple[Any, ...]) -> np.ndarray:
@@ -167,8 +162,9 @@ class FieldVectors(FieldDrawing, VGroup):
     :class:`~.ScaleColoring` of the arrows' lengths, by default
     :data:`DEFAULT_ARROW_SCALE` from 0 to the longest shown when the drawing
     is made) is drawn in ``bands`` colour bands, or every arrow is ``color``;
-    ``axes``, a 2D coordinate system, places the feet in its coordinates.
-    Arrows in space (``z_range``) are not drawn yet.
+    ``axes``, a 2D coordinate system, places the feet in its coordinates;
+    ``start`` and ``rate`` are its clock from the first sample on. Arrows in
+    space (``z_range``) are not drawn yet.
     """
 
     shows_ranks = ("vector",)
@@ -187,19 +183,18 @@ class FieldVectors(FieldDrawing, VGroup):
         bands: int = DEFAULT_BANDS,
         color: Any = None,
         axes: Any = None,
+        start: float | Fraction = 0,
+        rate: float | Fraction = 1,
         **kwargs: Any,
     ) -> None:
         if z_range is not None:
             raise ValueError("Arrows in space are not drawn yet: leave out z_range.")
         place = None if axes is None else axes_place(axes)
-        x0, x1 = _range(x_range, "x_range")
-        y0, y1 = _range(y_range, "y_range")
-        step = float(step)
-        if not (math.isfinite(step) and step > 0):
-            raise ValueError(f"A step is above 0, not {step}.")
-        length_scale = float(length_scale)
-        if not math.isfinite(length_scale):
-            raise ValueError(f"A length scale is finite, not {length_scale}.")
+        x0, x1 = field_range(x_range, "x_range")
+        y0, y1 = field_range(y_range, "y_range")
+        step = positive_number(step, "A step")
+        # A scale of 0 draws no arrow and one below 0 turns every arrow round.
+        length_scale = positive_number(length_scale, "A length scale")
         bands = int(bands)
         if bands < 1:
             raise ValueError(
@@ -218,10 +213,12 @@ class FieldVectors(FieldDrawing, VGroup):
             samples=(nx, ny),
             spacing=(step, step),
             place=place,
+            start=start,
+            rate=rate,
         )
         shown = self._field_shows()
         domain = shown.domain()
-        if domain is not None and not domain.contains(_feet(sampling)).all():
+        if domain is not None and not shown.contains(_feet(sampling)).all():
             raise ValueError(
                 f"The arrows sample their source outside the source's domain"
                 f" ({domain.low} to {domain.high}): keep x_range and y_range inside it."
@@ -298,6 +295,8 @@ class _ArrowBand(PlacedPoints, FieldDrawing, VMobject):
             samples=of._field_samples,
             spacing=of._field_spacing,
             place=of._field_place,
+            start=of._field_start,
+            rate=of._field_rate,
         )
 
     def _field_shape(self) -> np.ndarray:

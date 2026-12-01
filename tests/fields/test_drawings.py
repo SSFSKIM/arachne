@@ -286,6 +286,21 @@ def test_a_drawing_refuses_what_it_cannot_show_or_sample():
         FieldPicture(flow, "h", (0, 1), (0, 1), axes=ThreeDAxes())
     with pytest.raises(ValueError, match="space"):
         FieldVectors(flow, "flow", (0, 1), (0, 1), z_range=(0, 1))
+    for scale in (0, -1, float("nan")):
+        with pytest.raises(ValueError, match="length scale"):
+            FieldVectors(flow, "flow", (0, 1), (0, 1), length_scale=scale)
+    with pytest.raises(ValueError, match="pair"):
+        FieldPicture(flow, "h", (0, 1, 2), (0, 1))
+
+
+def test_what_arrows_admit_is_what_they_read():
+    # Read nearest, the grid's cells reach x 0.75 and y 1.125, those edges
+    # excluded: a last row of feet on the edge would read nothing.
+    source = array_grid(interpolation="nearest")
+    with pytest.raises(ValueError, match="domain"):
+        FieldVectors(source, "flow", (-1.25, 0.75), (0.375, 1.0), step=0.5)
+    arrows = FieldVectors(source, "flow", (-1.25, 0.5), (0.375, 0.875), step=0.5)
+    assert arrows._field_samples == (4, 2)
 
 
 def test_a_change_that_is_not_affine_is_refused_and_affine_ones_compose():
@@ -324,10 +339,12 @@ def test_arrows_sit_on_their_feet_and_end_at_the_source_s_vector(fixtures):
     for drawing in fixtures.scene.drawings[2:]:
         shown, time = drawing._field_shows(), drawing._field_time
         place = drawing.placement
-        for band in drawing.submobjects:
+        drawn = [b for b in drawing.submobjects if len(np.asarray(b.points)) > 4]
+        # Every foot of the fixtures but (0, 0)'s at step 0 has an arrow.
+        arrows = sum(len(np.asarray(b.points)) // 28 for b in drawn)
+        assert arrows >= drawing._field_samples[0] * drawing._field_samples[1] - 1
+        for band in drawn:
             points = np.asarray(band.points)
-            if len(points) == 4:
-                continue
             polygons = points.reshape(-1, 28, 3)
             feet_scene = (polygons[:, 0] + polygons[:, 24]) / 2
             tips_scene = polygons[:, 12]
@@ -397,3 +414,51 @@ def test_rows_on_the_drawing_are_keyed_by_the_bake_s_content():
     assert rows[0].key != rows[1].key
     again, _ = sealed_bakes(bake_grid_rows(PLANE, 3) + 1)
     assert source.resolved(F(0), again).key != rows[0].key
+
+
+def test_one_bake_s_rows_are_resolved_once_a_tick_and_held_by_every_drawing(
+    monkeypatch,
+):
+    from arachne.fields.gridded import BakeSource
+
+    calls: list[int] = []
+    resolved = BakeSource.resolved
+
+    def counted(self, time, bakes):
+        calls.append(math.floor(time * 60))
+        return resolved(self, time, bakes)
+
+    monkeypatch.setattr(BakeSource, "resolved", counted)
+    session = _open("SharedRows")
+    try:
+        arrows, picture = session.scene.drawings
+        assert len(arrows.submobjects) == 128
+        # One resolution a tick for the two drawings and the 128 bands.
+        assert sorted(calls) == sorted(set(calls))
+        assert len(calls) <= 31
+        held = arrows._field_shown
+        assert held is not None
+        assert held.tick == 30
+        assert picture._field_shown is held
+        assert all(band._field_shown is held for band in arrows.submobjects)
+        assert {name for name, _ in held._arrays} == {"level", "flow"}
+    finally:
+        session.close()
+
+
+def test_a_cache_brought_in_late_starts_where_it_is_told():
+    session = _open("LateCache")
+    try:
+        ids = _ids(session, 3)
+        # Scene second 5/2 is source second 1/2: step 1 of the grid; (-1, 0)
+        # is its sample (1, 1).
+        found = _query(session, F(5, 2), ids["cache"], "level", (-1.0, 0.0))
+        assert found.value == 111.0
+        assert _query(session, 2, ids["cache"], "level", (-1.0, 0.0)).value == 110.0
+        assert _query(session, 3, ids["cache"], "level", (-1.0, 0.0)).value == 112.0
+        values = {
+            q.name: q.value for q in session.state_at(F(5, 2)).quantities[ids["cache"]]
+        }
+        assert F(values["field.time"]).limit_denominator(600) == F(1, 2)
+    finally:
+        session.close()

@@ -37,7 +37,8 @@ from arachne.fields import (
     where,
 )
 from arachne.fields.expr import Op
-from arachne.fields.source import checked_source
+from arachne.fields.source import Box, checked_source, positions_of
+from arachne.timeline.bake import BakeRef, Bakes
 
 from .fixtures import (
     PLANE,
@@ -401,3 +402,127 @@ def test_a_bake_s_row_of_another_rank_is_refused():
     )
     with pytest.raises(ValueError, match="scalar"):
         _at(source, "level", (0.0, 1.0), bakes=bakes)
+
+
+# What a source holds is the engine's, and nothing can change it
+
+
+def _cannot_write(array: np.ndarray) -> None:
+    with pytest.raises(ValueError, match="WRITEABLE"):
+        array.setflags(write=True)
+
+
+def test_a_source_s_arrays_cannot_be_made_writable_through_any_holder():
+    source = array_grid()
+    given = source.grid_values("level", Fraction(1, 2))
+    for array in (given, given.base, *(a for _, a in source._arrays)):
+        _cannot_write(array)
+    # Made again from a pickle, its arrays are as sealed.
+    again = pickle.loads(pickle.dumps(source))
+    whole = again.grid_values("flow", Fraction(0))
+    _cannot_write(whole)
+    _cannot_write(whole.base)
+    # A blended step and a padded vector are handed over sealed too.
+    _cannot_write(source.grid_values("level", Fraction(1, 4)))
+    flat = ArraySource(PLANE, {"v": flat_step(PLANE, 0)}, units={"v": "u"})
+    _cannot_write(flat.grid_values("v", Fraction(0)))
+
+
+def test_a_source_holds_the_engine_s_grid_box_and_nodes_only():
+    class OwnGrid(Grid):
+        def to_grid(self, positions):
+            return super().to_grid(positions) + 1
+
+    grid = OwnGrid((4, 3), (-1.0, 0.5), (0.5, 0.25))
+    with pytest.raises(TypeError, match="OwnGrid"):
+        ArraySource(grid, {"v": np.zeros((4, 3))}, units={"v": "u"})
+    bakes, ref = sealed_bakes(bake_grid_rows(PLANE, 2))
+    with pytest.raises(TypeError, match="OwnGrid"):
+        BakeSource(ref, grid, {"level": "level"}, units={"level": "K"})
+
+    class OwnBox(Box):
+        def contains(self, positions):
+            return np.ones(len(positions), dtype=bool)
+
+    box = OwnBox((-1.0, -1.0), (1.0, 1.0))
+    assert type(Box.of(box)) is Box
+    held = Formula(dimension=2, h=X, domain=box)
+    assert type(held.domain()) is Box
+    assert _at(held, "h", (2.0, 0.0)).inside.tolist() == [False]
+    # A node keeps its arguments as a tuple of its own: a list changed after
+    # the tree is keyed changes nothing.
+    args = [X, Y]
+    node = Op("add", args)
+    assert type(node.args) is tuple
+    args[1] = X
+    assert node.args == (X, Y)
+
+
+def test_a_guarded_expression_evaluates_both_branches_without_raising():
+    import warnings
+
+    guarded = Formula(dimension=2, h=where(T > 0, 1 / T, 0) + 0 * X)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert _at(guarded, "h", (0.0, 0.0), time=0).values.tolist() == [0.0]
+        assert _at(guarded, "h", (0.0, 0.0), time=2).values.tolist() == [0.5]
+
+
+def test_a_vector_in_the_plane_stored_with_a_third_component_has_it_0():
+    lifted = vector_step(PLANE, 0)
+    lifted[1, 2, 2] = 0.5
+    with pytest.raises(ValueError, match="third component is 0"):
+        ArraySource(PLANE, {"v": lifted}, units={"v": "u"})
+    # Rows of a bake are read when the scene runs: refused there, by a
+    # point read and by a whole-grid read alike.
+    bakes, ref = sealed_bakes(np.stack([lifted, lifted]), channel="flow", unit="u")
+    source = BakeSource(
+        ref, PLANE, {"flow": "flow"}, units={"flow": "u"}, ranks={"flow": "vector"}
+    )
+    with pytest.raises(ValueError, match="third component is 0"):
+        _at(source, "flow", (0.0, 1.0), bakes=bakes)
+    with pytest.raises(ValueError, match="third component is 0"):
+        source.grid_values("flow", Fraction(0), bakes=bakes)
+
+
+# Where a grid has values
+
+
+def test_a_grid_read_nearest_has_no_value_on_its_upper_edge():
+    source = array_grid(interpolation="nearest")
+    domain = source.domain()
+    assert domain.open_high
+    # The upper edges, x 0.75 and y 1.125, read the cell past the last.
+    edges = np.array([(-1.25, 0.375), (0.75, 1.0), (0.0, 1.125), (0.7499, 1.1249)])
+    reading = _at(source, "level", *edges)
+    assert reading.inside.tolist() == [True, False, False, True]
+    assert source.contains(edges).tolist() == reading.inside.tolist()
+    assert domain.contains(positions_of(edges)).tolist() == reading.inside.tolist()
+    # Read linear, the span between the outermost centres, both included.
+    linear = array_grid()
+    ends = np.array([(-1.0, 0.5), (0.5, 1.0), (0.5000001, 1.0)])
+    assert linear.contains(ends).tolist() == [True, True, False]
+    assert _at(linear, "level", *ends).inside.tolist() == [True, True, False]
+
+
+def test_a_bake_read_past_its_last_tick_is_outside():
+    bakes, ref = sealed_bakes(bake_grid_rows(PLANE, 30), first_tick=10)
+    source = BakeSource(ref, PLANE, {"level": "level"}, units={"level": "K"})
+    last = Fraction(39, 60)
+    assert _at(source, "level", (0.0, 1.0), time=last, bakes=bakes).values[0] == 249.0
+    after = _at(source, "level", (0.0, 1.0), time=last + Fraction(1, 120), bakes=bakes)
+    assert after.time_outside
+    # The rows a drawing holds read at their tick's instant only.
+    rows = source.resolved(last, bakes)
+    assert _at(rows, "level", (0.0, 1.0), time=last).values[0] == 249.0
+    assert _at(rows, "level", (0.0, 1.0), time=last + Fraction(1, 120)).time_outside
+
+
+def test_rows_of_a_stay_not_sealed_are_never_held():
+    bakes = Bakes()
+    ordinal = bakes.begin()
+    source = BakeSource(
+        BakeRef(ordinal), PLANE, {"level": "level"}, units={"level": "K"}
+    )
+    with pytest.raises(ValueError, match="sealed before the drawing enters"):
+        source.resolved(Fraction(0), bakes)
