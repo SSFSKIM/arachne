@@ -1817,6 +1817,7 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
     }
     atomicMax(&control[8], count);
     if (count > N) {
+        atomicAdd(&control[12], 1u);
         report(ERROR_BOUND, p, count);
         discard;
     }

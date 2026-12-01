@@ -248,3 +248,20 @@ gates:
       bash gpu/ci/drawer_measure.sh pilot spheres,arrows,points --frames 50 --sizes 1920x1080
       --arms exact --reps 1 --control none --contract --kit --kit-sizes own
     timeout: 360
+  # The measurement itself, in two jobs that run side by side (the pilot projected about 1.5 h
+  # for the official streams and well under an hour for the kit and the stress).
+  - name: drawer-measure-official
+    setup: false
+    on: [dispatch]
+    run: >-
+      bash gpu/ci/drawer_measure.sh official spheres,arrows,points --frames 0,50,100
+      --sizes 854x480,1920x1080 --control 50:854x480 --arms exact,approximate --reps 1 --sweep
+      --contract
+    timeout: 360
+  - name: drawer-measure-kit
+    setup: false
+    on: [dispatch]
+    run: >-
+      bash gpu/ci/drawer_measure.sh kit none --kit --kit-sizes own,480x270 --stress
+      --arms exact,approximate --reps 3 --control none
+    timeout: 360

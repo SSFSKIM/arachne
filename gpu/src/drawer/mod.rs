@@ -1129,8 +1129,9 @@ impl Drawer {
         match control[2] {
             0 => Ok(()),
             ERROR_BOUND => Err(unsupported(format!(
-                "pixel ({x}, {y}) holds {} fragments, past the {LOOP_BOUND} one pixel's resolve holds",
-                control[4]
+                "pixel ({x}, {y}) holds {} fragments, past the {LOOP_BOUND} one pixel's resolve holds \
+                 ({} pixels of its round past it; the deepest holds {})",
+                control[4], control[12], control[8]
             ))),
             ERROR_EDGES => {
                 let layer = control[5] as usize;

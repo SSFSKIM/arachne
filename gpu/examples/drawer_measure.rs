@@ -554,11 +554,7 @@ impl Run {
             prepared.stages().iter().map(|(n, d)| json!([n, secs(*d)])).collect();
         let preparation = prepared.preparation();
         drop(prepared);
-        let t = Instant::now();
-        let core = core_leaves(&case.stream, w, h)?;
-        let leaves_time = t.elapsed();
         write_bytes(&file("core.rgba"), &rendered.rgba)?;
-        write_leaves(&file("core.leaves"), &core)?;
         record["core"] = json!({
             "preparation_s": secs(preparation),
             "prepare_wall_s": secs(prepare_wall),
@@ -566,8 +562,6 @@ impl Run {
             "rasterize_s": secs(rasterize),
             "whole_s": secs(preparation + rasterize),
             "export_s": secs(export),
-            "leaves_s": secs(leaves_time),
-            "leaves": core.len(),
             "rows": {"triangles": data.triangles.len(), "layers": data.layers.len(),
                      "blocks": data.blocks.len(), "edges": data.edges.len(),
                      "registry": data.registry.len(),
@@ -576,10 +570,9 @@ impl Run {
             "needs": data.needs,
         });
 
-        // The control's object, chosen before the drawer draws.
-        let cluster = 0.0002 * f64::from(w) * f64::from(h);
-        let control = if case.control { control_object(&core, &objects, cluster) } else { None };
-
+        // The core's leaves, read once an arm has drawn (a frame every arm refuses is compared
+        // with nothing).
+        let mut core: Option<Vec<LeafRow>> = None;
         let mut arms = serde_json::Map::new();
         for arm in self.o.arms.clone() {
             let name = arm_name(arm);
@@ -605,6 +598,15 @@ impl Run {
                     Err(e) => timings.push(json!({"refused": e.to_string()})),
                 }
             }
+            if core.is_none() {
+                let t = Instant::now();
+                let leaves = core_leaves(&case.stream, w, h)?;
+                record["core"]["leaves_s"] = json!(secs(t.elapsed()));
+                record["core"]["leaves"] = json!(leaves.len());
+                write_leaves(&file("core.leaves"), &leaves)?;
+                core = Some(leaves);
+            }
+            let core = core.as_ref().expect("read just now");
             let drawn = &reported.drawn;
             let mut resolves_apart = 0u64;
             for p in 0..rendered.resolves.len() {
@@ -612,7 +614,7 @@ impl Run {
                     resolves_apart += 1;
                 }
             }
-            let (compared, apart, first) = leaves_apart(&core, &ours, &drawn.flags, w);
+            let (compared, apart, first) = leaves_apart(core, &ours, &drawn.flags, w);
             write_bytes(&file(format!("{name}.rgba").as_str()), &drawn.rgba)?;
             write_bytes(&file(format!("{name}.flags").as_str()), &drawn.flags)?;
             write_leaves(&file(format!("{name}.leaves").as_str()), &ours)?;
@@ -634,7 +636,7 @@ impl Run {
         // The extra batches' cost: the exact arm's frame again with the pool at a half and a
         // quarter of what the binding holds (more batches, nothing requested above the default),
         // for a line of wall time against batches.
-        if self.o.sweep && case.group == "official" && (w, h) == (1920, 1080) {
+        if self.o.sweep && core.is_some() && case.group == "official" && (w, h) == (1920, 1080) {
             let drawer = self.drawer(w, h)?;
             drawer.set_arm(Arm::Exact);
             let full = drawer.pool_records();
@@ -655,7 +657,14 @@ impl Run {
             record["sweep"] = json!(rows);
         }
 
-        if let Some((object, shown)) = control {
+        let cluster = 0.0002 * f64::from(w) * f64::from(h);
+        let control = match (&core, case.control) {
+            (Some(core), true) => control_object(core, &objects, cluster),
+            _ => None,
+        };
+        if case.control && core.is_none() {
+            record["control"] = json!({"refused": "every arm refused the frame"});
+        } else if let Some((object, shown)) = control {
             let (data, rows) = without(&data, object);
             let drawer = self.drawer(w, h)?;
             drawer.set_arm(Arm::Exact);
@@ -673,7 +682,8 @@ impl Run {
         } else if case.control {
             record["control"] = json!({"refused": "no object the core shows"});
         }
-        self.finish(&case.name, record, started, true)
+        let drawn = core.is_some();
+        self.finish(&case.name, record, started, drawn)
     }
 
     /// Writes the case's record, runs the comparison, deletes the frames and leaves.
@@ -758,8 +768,8 @@ fn contract(name: &str, deltas: &[Delta], counts: &Value) -> Value {
         json!([view.pixel_width, view.pixel_height]),
     );
     check(
-        "frame: CE's 14.22 x 8 units",
-        (view.frame_width - 14.222222222222221).abs() < 1e-9 && (view.frame_height - 8.0).abs() < 1e-9,
+        "frame: CE's 14.22 x 8 units, to 32-bit precision (the extracted scenes store it so)",
+        (view.frame_width - 14.222222222222221).abs() < 1e-6 && (view.frame_height - 8.0).abs() < 1e-6,
         json!([view.frame_width, view.frame_height]),
     );
     let first_pose = theta_of(view);

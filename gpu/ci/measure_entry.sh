@@ -35,6 +35,6 @@ ${pinned[@]+"${pinned[@]}"} "$tool" --door gpu --out "$out/cases" \
   --part card --runner "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null || echo 'a GPU host'), $(nproc) CPUs, the tool pinned to CPUs 0 and 1" \
   --seconds "$(( $(date +%s) - start ))"
 echo "=== BEGIN measure.md (card)"
-cat "$out/measure.md"
+cat "$out/measure.md"; echo
 echo "=== END measure.md (card)"
 exit "$status"

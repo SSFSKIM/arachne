@@ -58,9 +58,9 @@ echo "--- the summary, $(( $(date +%s) - start ))s in (the tool exited $status)"
 "$python" "$root/gpu/ci/measure_summary.py" "$out/cases" "$out/measure.json" "$out/measure.md" \
   --part "$part" --runner "github-hosted ubuntu, $(nproc) CPUs" --seconds "$(( $(date +%s) - start ))"
 echo "=== BEGIN measure.md ($part)"
-cat "$out/measure.md"
+cat "$out/measure.md"; echo
 echo "=== END measure.md ($part)"
 echo "=== BEGIN measure.json ($part)"
-cat "$out/measure.json"
+cat "$out/measure.json"; echo
 echo "=== END measure.json ($part)"
 exit "$status"
