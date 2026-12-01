@@ -71,7 +71,7 @@ FLOW: dict[tuple[str, str], str] = {
 #: What the committed scene's bake finds, each ``[signal, row, tick]``: a
 #: flow judged as a world's is, at the rise of each value over its limit.
 FOUND: dict[tuple[str, str], list[list[object]]] = {
-    ("LiteralFlow", NAME): [],
+    ("LiteralFlow", NAME): [["flow_speed", 0, -15], ["flow_divergence", 0, -14]],
 }
 
 
@@ -184,10 +184,11 @@ def _fields(made: Any) -> list[tuple[str, Any]]:
     return out
 
 
-def bake(scene: str) -> dict[str, Any]:
+def bake(scene: str, fps: int | None = None) -> dict[str, Any]:
     """Bake ``scene`` once, in a session of its own: the fluid's digests,
     identity and detail, and the bake's window on the host's monotonic
-    clock, taken around the session's opening.
+    clock, taken around the session's opening; at the frame rate ``fps``
+    when given.
     """
     if scene not in SCENES:
         raise ValueError(f"No scene {scene!r}: one of {', '.join(SCENES)}.")
@@ -196,7 +197,8 @@ def bake(scene: str) -> dict[str, Any]:
         arachne.tempconfig({"media_dir": media}),
     ):
         started = time.monotonic_ns()
-        session = Session.open(SCENES_FILE, scene, config=CONFIG, probe=False)
+        config = CONFIG if fps is None else {**CONFIG, "frame_rate": fps}
+        session = Session.open(SCENES_FILE, scene, config=config, probe=False)
         ended = time.monotonic_ns()
         try:
             found = [_fluid(session, scene)]

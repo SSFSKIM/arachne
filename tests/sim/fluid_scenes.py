@@ -17,6 +17,8 @@ from arachne.simulation.fluid import Fluid, Inflow, Outflow, Slip, Wall
 
 #: The fluids each scene made, by name.
 MADE: dict[str, Fluid] = {}
+#: What :class:`ReadAhead` read of its fluid's bake right after adding it.
+READ: dict[str, object] = {}
 #: The peak of traced memory across the entry of :class:`Measured`'s fluid,
 #: and its content's bytes.
 PEAK: dict[str, int] = {}
@@ -126,6 +128,31 @@ class OnlyAFluid(Scene):
         MADE["channel"] = flow = channel()
         self.add(flow)
         self.wait(1)
+
+
+class ReadAhead(Scene):
+    """The channel added, and its last row read before any play."""
+
+    def construct(self):
+        from arachne.timeline.recorder import running
+
+        MADE["channel"] = flow = channel()
+        self.add(flow)
+        row = running().record.bakes.row(flow._bake.ordinal, 60)
+        READ["row"] = None if row is None else (row.index, row.tick, row["dye"].shape)
+        self.wait(1)
+
+
+class ThreeLengths(Scene):
+    """Three channels alike but for their reference length (so their
+    Reynolds numbers), each 16 by 16 for 0.5 s, added one after another.
+    """
+
+    def construct(self):
+        for n, length in enumerate((0.25, 0.5, 1.0)):
+            MADE[f"length {n}"] = flow = channel(duration=0.5, length=length)
+            self.add(flow)
+            self.wait(0.25)
 
 
 class EnteredLater(Scene):

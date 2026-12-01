@@ -19,6 +19,7 @@ arachne_sim = pytest.importorskip("arachne_sim")
 from jsonschema import Draft202012Validator  # noqa: E402
 
 from arachne import api_json  # noqa: E402
+from arachne.lint import bakes as bakes_module  # noqa: E402
 from arachne.lint import lint  # noqa: E402
 from arachne.lint.raised import RaisedFinding  # noqa: E402
 from arachne.session import Session  # noqa: E402
@@ -178,19 +179,16 @@ def test_a_row_is_a_view_of_the_bytes_the_crate_filled(opened, bakes_made):
         assert base is data
 
 
-def test_every_frame_rate_bakes_one_content(opened):
-    found = set()
-    for fps in (15, 24, 60):
-        _, (occurrence,) = _occurrences(opened("Stream", fps=fps))
-        found.add(
-            (
-                occurrence.content,
-                occurrence.declaration,
-                occurrence.first_tick,
-                occurrence.last_tick,
-            )
-        )
-    assert len(found) == 1
+@pytest.mark.parametrize("fps", [15, 24, 60])
+def test_every_frame_rate_bakes_the_committed_digests(fps):
+    case = fluid_determinism.bake("LiteralFlow", fps)
+    found = fluid_determinism.problems(case)
+    assert not found, fluid_determinism.report(case, found)
+
+
+def test_a_future_row_is_read_right_after_the_fluid_is_added(opened):
+    session = opened("ReadAhead")
+    assert session.module.READ["row"] == (60, 60, (16, 16))
 
 
 def test_an_entry_of_unknown_instant_is_refused(opened):
@@ -249,6 +247,14 @@ def test_entry_holds_the_bake_once(opened):
 
 
 @pytest.fixture
+def one_payload(monkeypatch):
+    """A bound that holds the small channel's bake exactly once."""
+    small = 31 * 16 * 16 * 12
+    monkeypatch.setattr(fluid_module, "CONTENT_BOUND", small)
+    return small
+
+
+@pytest.fixture
 def small_bound(monkeypatch):
     """A bound that holds the small channel or the large one, not both."""
     small = 31 * 16 * 16 * 12
@@ -258,11 +264,36 @@ def small_bound(monkeypatch):
     return 200_000
 
 
-def test_one_content_entering_twice_is_counted_once(opened, small_bound, bakes_made):
+def test_one_content_entering_twice_is_counted_once(opened, one_payload, bakes_made):
     session = opened("Twice")
     _, (first, second) = _occurrences(session)
     assert first.content == second.content
     assert len(bakes_made) == 1
+
+
+def test_flows_alike_but_for_their_reference_length_keep_one_payload(
+    opened, one_payload, bakes_made
+):
+    """Their bakes are the same bytes: the record keeps them once, and each
+    occurrence keeps its own declaration's digest.
+    """
+    session = opened("ThreeLengths")
+    bakes, occurrences = _occurrences(session)
+    assert len(occurrences) == 3
+    assert len({o.content for o in occurrences}) == 1
+    assert len({o.declaration for o in occurrences}) == 3
+    assert len(bakes.contents) == 1
+    assert len(bakes_made) == 1
+    kept = [
+        value for value in bakes.held.values() if isinstance(value, fluid_module._Baked)
+    ]
+    assert len({id(baked.content) for baked in kept}) == 1
+    (content,) = bakes.contents.values()
+    assert {id(baked.content.channels["dye"]._data) for baked in kept} == {
+        id(content.channels["dye"]._data)
+    }
+    reynolds = [session.module.MADE[f"length {n}"].reynolds for n in range(3)]
+    assert len(set(reynolds)) == 3
 
 
 @pytest.mark.parametrize("scene", ["SmallThenLarge", "LargeThenSmall"])
@@ -335,7 +366,7 @@ def test_what_the_solver_does_not_compute_is_refused_by_name(given, feature):
 
 
 def test_a_malformed_declaration_is_a_value_error():
-    with pytest.raises(ValueError, match="whole cells"):
+    with pytest.raises(ValueError, match="whole number of cells"):
         fluid_scenes.channel(cell=0.06)
     with pytest.raises(ValueError, match="not 20 by 16"):
         fluid_scenes.channel(cells=(20, 16))
@@ -347,6 +378,39 @@ def test_a_malformed_declaration_is_a_value_error():
         fluid_scenes.channel().obstacle(fluid_module.BallShape(0.2, at=(0.0, 0.5)))
     with pytest.raises(TypeError, match="float32|number"):
         fluid_scenes.channel(viscosity="thin")
+
+
+def test_a_region_the_crate_refuses_never_calls_the_start_in_motion():
+    calls = []
+
+    def start(x, y):
+        calls.append(1)
+        return np.zeros_like(x), np.zeros_like(y)
+
+    with pytest.raises(ValueError, match="not 8 by 16"):
+        fluid_scenes.channel(cells=(8, 16), velocity=start)
+    with pytest.raises(ValueError, match="one or more"):
+        Fluid(
+            (0, 1e-12),
+            (0, 1),
+            cell=0.0625,
+            viscosity=0.01,
+            speed=1.0,
+            length=1.0,
+            duration=1,
+            velocity=start,
+        )
+    assert calls == []
+
+
+@pytest.mark.parametrize("given", ["0.5", True, 0.5 + 1j])
+def test_a_start_in_motion_holds_numbers_only(given):
+    us, vs = [0.0] * (17 * 16), [0.0] * (16 * 17)
+    us[3] = given
+    with pytest.raises(TypeError, match="a number"):
+        fluid_scenes.channel(velocity=(us, vs))
+    with pytest.raises(TypeError, match="a number"):
+        fluid_scenes.channel(velocity=lambda x, y: ([given] * len(x), [0.0] * len(y)))
 
 
 def test_the_default_speed_limit_is_twice_the_reference_speed():
@@ -430,6 +494,13 @@ def test_a_flow_gone_non_finite_is_refused_and_leaves_no_occurrence(
     else:
         assert detail["tick"] > tick
         assert "into its stay" in raised.value.what
+    served = raised.value.finding()
+    assert served["message"] == raised.value.what
+    assert served["message"].startswith("the fluid's flow went non-finite")
+    assert served["fix"] == bakes_module.fix_line(detail)
+    assert served["fix"].startswith("Slow the flow")
+    assert "body" not in served["fix"]
+    assert str(raised.value).endswith(served["fix"])
 
 
 def test_a_flow_left_non_finite_puts_nothing_in_the_record(monkeypatch):

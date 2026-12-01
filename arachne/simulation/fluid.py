@@ -20,7 +20,9 @@ at or before its last tick is the same stay, and one after it begins a new
 stay of the same declared flow from its declared start, an occurrence of the
 same content, which the run computes once (the record's
 :attr:`~arachne.timeline.bake.Bakes.held` keeps it by the declaration's
-digest and the row count). A fluid has no updater and makes no play ticked.
+digest with its reference length set aside, and the row count; fluids alike
+but for that length share one set of rows, each occurrence with its own
+declaration's digest). A fluid has no updater and makes no play ticked.
 Outside a running recorder an entry does nothing; an entry whose instant is
 not known (a change of the scene's mobjects during a play by another path
 than the scene's methods) is refused.
@@ -388,10 +390,16 @@ class Fluid(Mobject):
                 _side(given, name, x, y)
                 for given, name in zip((left, right, bottom, top), SIDES, strict=True)
             ),
-            velocity=_start(velocity, x, y, size, nx, ny),
             lead=_ticks(lead, "A fluid's lead"),
             duration=duration_ticks,
         )
+        if velocity is not None:
+            # The region and its sides are the crate's before a scene's
+            # function is called on its faces.
+            build(declared)
+            declared = dataclasses.replace(
+                declared, velocity=_start(velocity, x, y, size, nx, ny)
+            )
         super().__init__(**kwargs)
         self._bake: BakeRef | None = None
         #: The scene line of the fluid's first entry; ``None`` before it.
@@ -498,19 +506,32 @@ def _take_membership_notice(fluid: Fluid) -> None:
 
 @dataclass(frozen=True)
 class _Baked:
-    """What a run computed of one declaration over a row count: its content
-    and its declaration digest, with the crate's findings as rows
+    """What a run computed of one flow over a row count: its content, the
+    one set of rows the record keeps of it, and the crate's findings as rows
     ``(row, kind, lead, value)``.
     """
 
     content: BakeContent
-    declaration: bytes
     findings: tuple[tuple[int, int, int, float], ...]
 
 
 @dataclass(frozen=True)
-class _BakedKey:
-    """The key :class:`_Baked` is held by in the record's bakes."""
+class _FlowKey:
+    """The key :class:`_Baked` is held by in the record's bakes: a flow's
+    declaration digest with its reference length set aside (it moves no
+    number of the flow and nothing the crate finds, only the Reynolds number
+    the fluid declares), and its row count.
+    """
+
+    flow: str
+    rows: int
+
+
+@dataclass(frozen=True)
+class _DeclaredKey:
+    """The key a declaration's occurrence digest is held by: the fluid's
+    declaration digest and its row count.
+    """
 
     declared: str
     rows: int
@@ -550,19 +571,26 @@ def _enter(fluid: Fluid, scene: Scene, at: Fraction | None) -> None:
     if fluid._entered is None:
         fluid._entered = str(recorder.scene_line(sys._getframe(1)))
     declaration = fluid._declaration
-    key = _BakedKey(fluid._declared, declaration.rows)
-    baked = bakes.held.get(key)
+    held = bakes.held
+    key = _FlowKey(_flow_digest(declaration), declaration.rows)
+    named = _DeclaredKey(fluid._declared, declaration.rows)
+    baked = held.get(key)
     if not isinstance(baked, _Baked):
-        _admit(bakes.held, declaration)
-        baked = _bake(declaration, tick)
-        bakes.held[key] = baked
+        _admit(held, declaration)
+        baked, held[named] = _bake(declaration, tick, held)
+        held[key] = baked
+    digest = held.get(named)
+    if not isinstance(digest, bytes):
+        digest = held[named] = _occurrence_digest(
+            build(declaration).declaration_bytes(), declaration.rows
+        )
     ordinal = bakes.begin()
     occurrence = bakes.seal(
         ordinal,
         baked.content,
         first_tick=tick,
         closed=True,
-        declaration=baked.declaration,
+        declaration=digest,
         findings=_findings(baked, tick, record.origin(fluid).id, declaration),
     )
     fluid._bake = BakeRef(ordinal)
@@ -595,9 +623,31 @@ def _admit(held: Mapping[Any, Any], declaration: FluidDeclaration) -> None:
         )
 
 
-def _bake(declaration: FluidDeclaration, tick: int) -> _Baked:
+def _flow_digest(declaration: FluidDeclaration) -> str:
+    """The digest of what ``declaration`` computes: all of it but its
+    reference length.
+    """
+    return dataclasses.replace(declaration, length=0.0).digest()
+
+
+def _occurrence_digest(declared: bytes, rows: int) -> bytes:
+    """The digest an occurrence holds of the crate's declaration bytes over
+    ``rows`` rows from row 0, framed as a world's stay's is.
+    """
+    digest = hashlib.blake2b(digest_size=16)
+    for part in (declared, f"window:0:{rows}".encode()):
+        digest.update(len(part).to_bytes(8, "big"))
+        digest.update(part)
+    return digest.digest()
+
+
+def _bake(
+    declaration: FluidDeclaration, tick: int, held: Mapping[Any, Any]
+) -> tuple[_Baked, bytes]:
     """Compute a stay of ``declaration`` entering at the scene's ``tick``:
-    its content, or a refusal when its state went non-finite.
+    what it computed, its content the one ``held`` already has when they are
+    equal, and its occurrence digest; or a refusal when its state went
+    non-finite.
     """
     import arachne_sim
 
@@ -636,11 +686,12 @@ def _bake(declaration: FluidDeclaration, tick: int) -> _Baked:
             ),
         },
     )
-    digest = hashlib.blake2b(digest_size=16)
-    for part in (crate.declaration_bytes(), f"window:0:{rows}".encode()):
-        digest.update(len(part).to_bytes(8, "big"))
-        digest.update(part)
-    return _Baked(content, digest.digest(), found)
+    for kept in held.values():
+        if isinstance(kept, _Baked) and kept.content.key == content.key:
+            content = kept.content
+            break
+    digest = _occurrence_digest(crate.declaration_bytes(), rows)
+    return _Baked(content, found), digest
 
 
 def _refuse_non_finite(tick: int, row: int, lead: int) -> None:
@@ -653,11 +704,15 @@ def _refuse_non_finite(tick: int, row: int, lead: int) -> None:
         if lead
         else f"at tick {at}, {row} ticks into its stay"
     )
+    from arachne.lint.bakes import fix_line
+
+    detail = {"tick": at, "signal": "flow_non_finite", "value": None, "limit": None}
     raise RaisedFinding(
         "sim.unstable",
         f"the fluid's flow went non-finite {when}: it left what the solver"
         " computes, and nothing of it is put in the record",
-        detail={"tick": at, "signal": "flow_non_finite", "value": None, "limit": None},
+        detail=detail,
+        fix=fix_line(detail),
     )
 
 
@@ -771,8 +826,11 @@ def _range(given: Any, what: str) -> tuple[float, float]:
 def _whole(count: float, what: str) -> int:
     """``count``, a number of cells, as the whole number it is."""
     near = round(count)
-    if abs(count - near) > WHOLE:
-        raise ValueError(f"A fluid's region is whole cells: {what} is {count!r}.")
+    if abs(count - near) > WHOLE or near < 1:
+        raise ValueError(
+            f"A fluid's region is a whole number of cells, one or more: {what} is"
+            f" {count!r}."
+        )
     return int(near)
 
 
@@ -918,7 +976,7 @@ def _start(
         found = velocity(xs, ys)
         try:
             us, vs = (
-                np.broadcast_to(np.asarray(c, dtype=float), xs.shape) for c in found
+                np.broadcast_to(np.asarray(c, dtype=object), xs.shape) for c in found
             )
         except (TypeError, ValueError):
             raise ValueError(
@@ -933,7 +991,10 @@ def _start(
             raise ValueError(
                 "A fluid's velocity is a function of (x, y) or the two face arrays."
             ) from None
-        faces = (np.asarray(given_us, dtype=float), np.asarray(given_vs, dtype=float))
+        faces = (
+            np.asarray(given_us, dtype=object),
+            np.asarray(given_vs, dtype=object),
+        )
     out = []
     for values, size, axis in zip(faces, sizes, "xy", strict=True):
         if values.size != size:

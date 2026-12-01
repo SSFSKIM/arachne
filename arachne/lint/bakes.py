@@ -19,7 +19,7 @@ ending the process.
 
 from __future__ import annotations
 
-__all__ = ["bake_findings", "request_bake_frames"]
+__all__ = ["bake_findings", "fix_line", "request_bake_frames"]
 
 import math
 from collections.abc import Iterable, Mapping, Sequence
@@ -221,7 +221,7 @@ def bake_findings(
                 message=_message(found, things, each.t),
                 line=play.source_line if play is not None else None,
                 detail=detail,
-                fix=_fix(detail),
+                fix=fix_line(detail),
             )
         )
     return out
@@ -271,8 +271,10 @@ def _computing(record: Record, t: Fraction, *, initial: bool) -> PlayRecord | No
     return record.play_at(t)
 
 
-def _fix(detail: Mapping[str, object]) -> str:
-    """The fix line of a finding's signal: a flow's speed names the speed."""
+def fix_line(detail: Mapping[str, object]) -> str:
+    """The fix line of a ``sim.unstable`` finding's signal, by its detail: a
+    flow's speed names the speed found.
+    """
     signal = str(detail.get("signal"))
     line = _FIXES.get(signal, "")
     if signal == "flow_speed":
