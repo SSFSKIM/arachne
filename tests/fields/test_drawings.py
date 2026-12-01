@@ -453,9 +453,9 @@ def test_a_cache_brought_in_late_starts_where_it_is_told():
         # Scene second 5/2 is source second 1/2: step 1 of the grid; (-1, 0)
         # is its sample (1, 1).
         found = _query(session, F(5, 2), ids["cache"], "level", (-1.0, 0.0))
-        assert found.value == 111.0
-        assert _query(session, 2, ids["cache"], "level", (-1.0, 0.0)).value == 110.0
-        assert _query(session, 3, ids["cache"], "level", (-1.0, 0.0)).value == 112.0
+        assert found.value == 1200.0
+        assert _query(session, 2, ids["cache"], "level", (-1.0, 0.0)).value == 1100.0
+        assert _query(session, 3, ids["cache"], "level", (-1.0, 0.0)).value == 1300.0
         values = {
             q.name: q.value for q in session.state_at(F(5, 2)).quantities[ids["cache"]]
         }

@@ -123,14 +123,23 @@ def test_a_cache_brought_in_late_is_drawn_at_its_own_time():
         drawn = next(
             m for m in session.scene.mobjects if type(m).__name__ == "FieldPicture"
         )
-        # Cell centres of the picture, one a sample of the grid.
+
+        def colour(value: float) -> np.ndarray:
+            return to_bytes(drawn.coloring.evaluate(np.array([value])))[0].astype(int)
+
+        # Cell centres of the picture, one a sample of the grid. Compositing
+        # the frame may round a channel by one unit, so a pixel is the
+        # queried value's colour within 1 a channel; a step before or after
+        # (100 apart) is a colour further off than that.
         for t in (F(2), F(5, 2), F(3)):
             pixels = _pixels(session, t)
-            for x, y in ((-3.0, 1.0), (1.0, 0.0), (3.0, -1.0)):
+            for x, y in ((-3.0, 0.0), (-1.0, 0.0), (1.0, 0.0)):
                 (found,) = value_at(
                     session.record, t, [PointProbe(cache.id, "level", (x, y))]
                 )
-                expected = to_bytes(drawn.coloring.evaluate(np.array([found.value])))[0]
-                assert _at_pixel(pixels, x, y) == expected.tolist(), (t, x, y)
+                drawn_here = np.array(_at_pixel(pixels, x, y))
+                assert np.abs(drawn_here - colour(found.value)).max() <= 1, (t, x, y)
+                for other in (found.value - 100, found.value + 100):
+                    assert np.abs(drawn_here - colour(other)).max() > 1, (t, x, y)
     finally:
         session.close()

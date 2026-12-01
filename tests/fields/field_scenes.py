@@ -181,7 +181,8 @@ WIDE = Grid((4, 3), (-3.0, -1.0), (2.0, 1.0))
 
 class LateCache(Scene):
     """An array grid of source seconds 0 to 1 (steps 1/2 apart, sample
-    ``(i, j)`` of step ``k`` ``100 i + 10 j + k``), brought in at scene
+    ``(i, j)`` of step ``k`` ``1000 i + 100 j + 100 k``: a step moves a
+    value by a thirty-second of the colouring's range), brought in at scene
     second 2 with the default colouring, starting there: it runs to scene
     second 3. One picture cell a grid cell, each resampled to the nearest.
     """
@@ -193,7 +194,11 @@ class LateCache(Scene):
         cache = FieldPicture(
             ArraySource(
                 WIDE,
-                {"level": np.stack([scalar_step(WIDE, k) for k in range(3)])},
+                {
+                    "level": np.stack(
+                        [10 * scalar_step(WIDE, 0) + 100 * k for k in range(3)]
+                    )
+                },
                 units={"level": "K"},
                 interpolation="nearest",
                 step=0.5,
