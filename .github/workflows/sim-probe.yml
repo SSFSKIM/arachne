@@ -1,6 +1,7 @@
 # Runs the simulation crate's determinism probe (sim/examples/probe) on hosted Linux x86-64,
 # Windows x86-64 and macOS arm64 runners, then compares the outputs: the two x86-64 systems must
-# agree on every world and case; whether arm64 agrees is recorded and binds nothing. It builds the
+# agree on every line, and all three on every fluid line; whether arm64 agrees on a world or a case
+# is recorded and binds nothing. It builds the
 # crate and its probe only, never the engine. Runs on every pull request touching sim/ and on
 # every ci/ branch whose commits touch it.
 name: sim-probe
