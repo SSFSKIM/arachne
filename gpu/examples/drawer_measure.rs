@@ -495,19 +495,23 @@ fn cycle_witness(
             }
         }
     }
-    // The objects as a graph, each in front of those it was decided in front of.
-    let names: Vec<u32> = edges
+    // A cycle of three objects among the pairs decided: a over b, b over c, c over a (a pair
+    // decided both ways, at two pixels, is no cycle of three by itself).
+    let objects: Vec<u32> = edges
         .keys()
         .flat_map(|&(a, b)| [a, b])
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let index = |o: u32| names.iter().position(|&n| n == o).expect("named");
-    let mut next = vec![Vec::new(); names.len()];
-    for &(a, b) in edges.keys() {
-        next[index(a)].push(index(b));
-    }
-    let cycle: Option<Vec<u32>> = find_cycle(&next).map(|c| c.iter().map(|&i| names[i]).collect());
+    let over = |a: u32, b: u32| edges.contains_key(&(a, b));
+    let cycle: Option<Vec<u32>> = objects.iter().find_map(|&a| {
+        objects.iter().find_map(|&b| {
+            objects
+                .iter()
+                .find(|&&c| a != b && b != c && a != c && over(a, b) && over(b, c) && over(c, a))
+                .map(|&c| vec![a, b, c])
+        })
+    });
     let exercised = cycle.as_ref().is_some_and(|c| c.len() >= 3);
     let at = |a: u32, b: u32| edges.get(&(a, b)).map(|p| json!([p.0, p.1]));
     json!({
