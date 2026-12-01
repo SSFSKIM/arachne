@@ -123,11 +123,14 @@ def test_identity_units_and_settings():
     assert (producer, solver, features) == ("arachne-sim", "arachne-sim", ["f32"])
     assert version == arachne_sim.World(2).identity()[1]
     assert integrator == (
-        f"fluid: upwind3, tvd dye, ab2, {fluid.substeps} substeps, multigrid 2 cycles"
+        f"fluid: upwind3, tvd dye, ab2, {fluid.substeps} substeps, multigrid 2 cycles, "
+        f"start ramp {arachne_sim.START_RAMP} ticks"
     )
     assert build == arachne_sim.World(2).identity()[5]
     assert fluid.units() == ("u/s", "1")
     assert np.float32(2e-4) == arachne_sim.DIV_TOL
+    assert type(arachne_sim.START_RAMP) is int
+    assert arachne_sim.START_RAMP > 0
     kinds = {
         arachne_sim.FLOW_NON_FINITE,
         arachne_sim.FLOW_SPEED,

@@ -138,6 +138,17 @@ count from row 0).
   seen over every probe, never loosened, since the dye's conservation rests on it. An outflow
   takes what reaches it, plus one velocity on all its faces that balances the inflow; a connected
   set of cells that fluid could enter and not leave, or the reverse, is refused.
+- **A start ramp.** A flow that starts at rest with a lead does not meet its sides at their
+  declared speeds at once: every inflow's and wall's speed (and so the outflow's balancing
+  velocity) is brought up from 0 by `(1 - cos(pi t / R')) / 2`, `t` the ticks into the lead,
+  evaluated at each step's end, with `libm`'s pure-Rust `cos` so that every system gets the same
+  bits; `R'` is `START_RAMP` (the settings' `ramp`, 8 ticks) cut to the lead. It is 1 from tick
+  `R'` on, so every row of the stay is at the declared speeds. An impulsive start puts potential
+  flow round an obstacle's convex corner, where the speed is unbounded: a stream switched on at
+  1 u/s past a box turned 0.25 rad found a speed over twice the reference at its projected start,
+  before any step, and a divergence over `DIV_TOL` after its first, and with the ramp finds
+  nothing (`tests/fluid.rs` prints both curves). A start in motion, a fluid with no lead and a
+  ramp of 0 are not ramped.
 - **What a fluid finds** (`Fluid::findings`, `[row, kind, lead, 0]`, a value each): a state that is
   not finite (`FLOW_NON_FINITE`, once; it then computes nothing more and every number of a row is
   the one quiet NaN), a speed above its speed limit (`FLOW_SPEED`) and a divergence above the
@@ -147,7 +158,7 @@ count from row 0).
   `lead + r`: `velocity`, `[nx, ny, 2]` in u/s, each cell's mean of its faces, and `dye`, `[nx,
   ny]`, at the cells' centres, `i` along x; zero in a solid cell), and the binding fills two
   `bytes` objects in place with the interpreter's lock released. Its declaration bytes (its own
-  layout, `fluid::DECLARATION_LAYOUT`) hold every number it was given and the settings; its
+  layout, `fluid::DECLARATION_LAYOUT`) hold every number it was given and the settings, the start ramp's among them; its
   content bytes are the record's canonical layout and hold the build; its flow bytes, the rows
   without any identity, are what builds and systems compare.
 

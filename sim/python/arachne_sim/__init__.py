@@ -32,7 +32,9 @@ rows as two ``bytes`` objects filled in place, ``velocity`` (``[rows, nx, ny, 2]
 :meth:`Fluid.findings` is what it found (``row, kind, lead, 0``): a state that is not finite
 (:data:`FLOW_NON_FINITE`; its rows are then NaN), a speed above its speed limit
 (:data:`FLOW_SPEED`) and a divergence above :data:`DIV_TOL` (:data:`FLOW_DIVERGENCE`); one found
-in the lead is at row 0, with the ticks before row 0 it happened as ``lead``.
+in the lead is at row 0, with the ticks before row 0 it happened as ``lead``. A flow that starts
+at rest brings its sides' motions up from rest over the lead's first :data:`START_RAMP` ticks
+(all of a shorter lead).
 """
 
 from __future__ import annotations
@@ -57,6 +59,7 @@ from arachne_sim._sim import (
     SPEED_CAP,
     SPEED_CAPPED,
     SPEED_LIMIT,
+    START_RAMP,
     TUNNELLED,
 )
 from arachne_sim._sim import Fluid as _Fluid
@@ -79,6 +82,7 @@ __all__ = [
     "SPEED_CAP",
     "SPEED_CAPPED",
     "SPEED_LIMIT",
+    "START_RAMP",
     "TUNNELLED",
     "Fluid",
     "World",
