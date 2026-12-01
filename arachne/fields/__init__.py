@@ -3,13 +3,15 @@ a drawing and a check.
 
 A **source** (:mod:`.source`) answers the value of a channel at positions
 and a time, and how it was read. It is closed (:class:`Formula`, an
-expression of the position and the time, evaluated exactly: :mod:`.expr`)
-or gridded (values on a :class:`Grid` at steps in time, read by one layout
-and one reading: :mod:`.gridded`; :class:`ArraySource` holds its arrays,
-:class:`BakeSource` reads a bake's channels, :class:`CacheSource` a
-simulation's cache, mapped from its files: :mod:`.cache`). Source time moves on the 60 Hz
-tick (:mod:`.clock`). The drawings that show a source are in
-:mod:`arachne.mobject.fields`.
+expression of the position and the time, evaluated exactly: :mod:`.expr`;
+the waves :class:`PlaneWave`, :class:`RadialWave`, :class:`StandingWave`
+and :class:`Packet` are nodes of one that carry their declared numbers:
+:mod:`.waves`; two formulas add) or gridded (values on a :class:`Grid` at
+steps in time, read by one layout and one reading: :mod:`.gridded`;
+:class:`ArraySource` holds its arrays, :class:`BakeSource` reads a bake's
+channels, :class:`CacheSource` a simulation's cache, mapped from its files:
+:mod:`.cache`). Source time moves on the 60 Hz tick (:mod:`.clock`). The
+drawings that show a source are in :mod:`arachne.mobject.fields`.
 """
 
 from __future__ import annotations
@@ -26,8 +28,12 @@ __all__ = [
     "Formula",
     "Grid",
     "GriddedSource",
+    "Packet",
+    "PlaneWave",
+    "RadialWave",
     "Reading",
     "Source",
+    "StandingWave",
     "abs_",
     "atan2",
     "cos",
@@ -71,3 +77,4 @@ from .expr import (
 )
 from .gridded import ArraySource, BakeSource, Grid, read_linear, read_nearest
 from .source import ChannelSpec, GriddedSource, Reading, Source, source_class
+from .waves import Packet, PlaneWave, RadialWave, StandingWave

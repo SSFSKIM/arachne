@@ -38,7 +38,13 @@ position in the source's own grid (a source with no grid answers
 tick, or, for a drawing held still or one its driver has not yet run on, at
 the time its capture shows. Its quantities, under the prefix ``field.``,
 are ``field.time`` (``s``), the source time the picture is of, and
-``field.samples`` (``1``) and ``field.spacing`` (``u``), its sampling.
+``field.samples`` (``1``) and ``field.spacing`` (``u``), its sampling; for
+a formula whose channel holds waves (:mod:`arachne.fields.waves`), each
+wave's declared ``phase_speed``, ``group_speed`` and ``peak_speed``
+(``u/s``), ``wavelength`` (``u``) and ``frequency`` (``1/s``): as they
+stand for one wave, and as ``field.<wave>.phase_speed`` and so on for
+several, a wave named as it was given or ``w`` and its place among the
+channel's waves. A sum has no speed of its own.
 
 A drawing of a cache (:class:`~arachne.fields.cache.CacheSource`) also
 reports the cache's own ``cache.`` quantities, and one that would show the
@@ -61,6 +67,7 @@ import numpy as np
 from ... import quantities
 from ...fields.cache import CacheSource
 from ...fields.clock import hold_field, tick_time
+from ...fields.expr import Formula
 from ...fields.gridded import BakeSource
 from ...fields.source import GriddedSource, Source, checked_source, plain_value
 from ...quantities import At, PointRead, Quantity
@@ -76,7 +83,9 @@ if TYPE_CHECKING:
 
 #: The prefix of the drawings' quantities.
 PREFIX = "field."
-quantities.register(PREFIX, owner="arachne.mobject.fields", units=("s", "u", "1"))
+quantities.register(
+    PREFIX, owner="arachne.mobject.fields", units=("s", "u", "1", "u/s", "1/s")
+)
 
 #: The placement that leaves a source's coordinates as the scene's.
 IDENTITY = np.array(
@@ -770,12 +779,24 @@ quantities.point_source(FieldDrawing, channels=_point_channels, value_at=_point_
 
 @quantities.provider(FieldDrawing)
 def _field_quantities(held: Mapping[str, Any], at: At) -> Iterable[Quantity]:
-    found: tuple[Quantity, ...] = (
+    found = [
         Quantity("field.time", held["_field_time"], "s"),
         Quantity("field.samples", held["_field_samples"], "1"),
         Quantity("field.spacing", held["_field_spacing"], "u"),
-    )
-    source = held["_field_source"]
+    ]
+    source: Source = held["_field_source"]
     if isinstance(source, CacheSource):
         found += source.summaries(held["_field_time"])
+    if isinstance(source, Formula):
+        waves = source.waves(held["_field_channel"])
+        for name, wave in waves:
+            # One wave's names stand as they are; several are each named.
+            prefix = PREFIX if len(waves) == 1 else f"{PREFIX}{name}."
+            found += [
+                Quantity(prefix + "phase_speed", wave.phase_speed, "u/s"),
+                Quantity(prefix + "group_speed", wave.group_speed, "u/s"),
+                Quantity(prefix + "peak_speed", wave.peak_speed, "u/s"),
+                Quantity(prefix + "wavelength", wave.wavelength, "u"),
+                Quantity(prefix + "frequency", wave.frequency, "1/s"),
+            ]
     return found

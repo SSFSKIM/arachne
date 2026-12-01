@@ -295,14 +295,15 @@ class GriddedSource(Source):
 @dataclass(frozen=True)
 class Box:
     """A box in a source's coordinates: per axis, its least and greatest
-    coordinate, the least included and the greatest too unless
+    coordinate, the least included and the greatest too unless that axis is
     ``open_high`` (a grid read ``"nearest"``, whose upper edge reads the
-    cell past the last).
+    cell past the last). ``open_high`` is given for every axis at once, or
+    one flag per axis, and kept as one per axis.
     """
 
     low: tuple[float, ...]
     high: tuple[float, ...]
-    open_high: bool = False
+    open_high: bool | tuple[bool, ...] = False
 
     def __post_init__(self) -> None:
         low = tuple(float(v) for v in self.low)
@@ -313,9 +314,20 @@ class Box:
             raise ValueError(
                 f"A box runs from low to high on each axis: {low}, {high}."
             )
+        flags = self.open_high
+        if isinstance(flags, (bool, np.bool_)):
+            flags = (bool(flags),) * len(low)
+        flags = tuple(bool(flag) for flag in flags)
+        if len(flags) != len(low):
+            raise ValueError(f"A box's open_high has one flag per axis: {flags}.")
         object.__setattr__(self, "low", low)
         object.__setattr__(self, "high", high)
-        object.__setattr__(self, "open_high", bool(self.open_high))
+        object.__setattr__(self, "open_high", flags)
+
+    @property
+    def open_faces(self) -> tuple[bool, ...]:
+        """Per axis, whether its greatest coordinate is left out."""
+        return cast("tuple[bool, ...]", self.open_high)
 
     @classmethod
     def of(cls, ranges: Any) -> Box:
@@ -325,7 +337,7 @@ class Box:
         if type(ranges) is Box:
             return ranges
         if isinstance(ranges, Box):
-            return Box(tuple(ranges.low), tuple(ranges.high), bool(ranges.open_high))
+            return Box(tuple(ranges.low), tuple(ranges.high), ranges.open_faces)
         pairs = [tuple(pair) for pair in ranges]
         if any(len(pair) != 2 for pair in pairs):
             raise ValueError(f"A domain is one (low, high) per axis, not {ranges!r}.")
@@ -338,7 +350,7 @@ class Box:
         axes = len(self.low)
         points = np.asarray(positions, dtype=float)[:, :axes]
         low, high = np.array(self.low), np.array(self.high)
-        below = points < high if self.open_high else points <= high
+        below = np.where(np.array(self.open_faces), points < high, points <= high)
         return np.all((points >= low) & below, axis=1)
 
 
