@@ -6,12 +6,18 @@
 //!         [--official <name>=<file.xf>]... [--frames 0,50,100] [--sizes 854x480,1920x1080]
 //!         [--control <frame>:<width>x<height>] [--kit] [--kit-sizes own,480x270] [--stress]
 //!         [--arms exact,approximate] [--threads 2] [--reps 3] [--only <prefix>]...
-//!         [--contract] [--sweep] [--pin-only] [--expect-revision <sha>] [--admitted <file>]
+//!         [--contract] [--sweep] [--conservative] [--pin-only] [--expect-revision <sha>]
+//!         [--expect-pin <json>] [--expect-affinity <cpus>]
 //!
 //! It prints first the pin it observes and the revision it was built at, then the device's report
-//! (adapter, driver, features, limits, downlevel flags), and refuses (before drawing anything) a
-//! build of another revision than `--expect-revision` or a device no approved pin of `--admitted`
-//! (the admitted list) matches field for field; `--pin-only` stops there. Each case is one stream state at one size:
+//! (adapter, driver, features, limits, downlevel flags) and the CPUs it may run on, and refuses
+//! (before drawing anything) a build of another revision than `--expect-revision`, a device whose
+//! pin is not `--expect-pin` (the pin the forge's start check admitted, as JSON), or CPUs other
+//! than `--expect-affinity` (as Linux lists them, `0-1`); `--pin-only` stops there. `--out` must
+//! be new or empty: a run never joins another's files. Before drawing, it writes `manifest.json`:
+//! the run's id and every case and arm it is to draw; each case's record carries the run's id.
+//! It exits nonzero after the last case when any case failed (an error that is not a refusal) or
+//! its comparison did. Each case is one stream state at one size:
 //!
 //! - **core**: the prepared frame (`Stream::prepared`, its wall time and stages: the preparation),
 //!   the core's own draw of it (`Prepared::rasterize` on `--threads`), its export (what the drawer
@@ -35,7 +41,12 @@
 //! of the scale scenes and writes `contract.json`. `--kit` draws every frame of every fixture of
 //! the parity kit (`arachne_core::probes::all`) at its own size and at the `--kit-sizes` given;
 //! `--stress` the stress streams. `--sweep` draws each official 1080p frame again with the pool
-//! at a half and a quarter of the binding, for the cost of a batch.
+//! at a half and a quarter of the binding, for the cost of a batch. Every case drawn by the exact
+//! arm is drawn once more with the count's pass and read-back timed apart and its batches packed
+//! again at other bindings (`Tuning::split_count`, `Tuning::probe_bindings`). `--conservative`
+//! draws each frame's mesh triangles as the drawer's boxes and with native conservative
+//! rasterisation on a bench device of their own (`arachne_gpu::bench::conservative`), or records
+//! the reading unavailable by name.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -49,14 +60,19 @@ use arachne_core::prepared::PreparedData;
 use arachne_core::probes;
 use arachne_core::stream::{Stream, is_overlay};
 use arachne_core::xf::*;
-use arachne_gpu::drawer::{Arm, COVERAGE, DrawStats, Drawer, UNDECIDED};
+use arachne_gpu::drawer::{Arm, COVERAGE, DrawStats, Drawer, MOST_TRACED, Tuning, UNDECIDED};
 use serde_json::{Value, json};
 
 const USAGE: &str = "usage: drawer_measure --door software|gpu --out <dir> [--compare <command>] \
                      [--keep] [--official <name>=<file.xf>]... [--frames 0,50,100] \
                      [--sizes 854x480,1920x1080] [--control <frame>:<w>x<h>] [--kit] \
                      [--kit-sizes own,480x270] [--stress] [--arms exact,approximate] \
-                     [--threads 2] [--reps 3] [--only <prefix>]... [--contract]";
+                     [--threads 2] [--reps 3] [--only <prefix>]... [--contract] [--sweep] \
+                     [--conservative] [--pin-only] [--expect-revision <sha>] \
+                     [--expect-pin <json>] [--expect-affinity <cpus>]";
+
+/// The bindings the frame's batches are packed again at (`Tuning::probe_bindings`).
+const PROBED: [u64; 4] = [128 << 20, 256 << 20, 512 << 20, 1024 << 20];
 
 /// Rows of the core's contributor report read per call: each call lowers the whole frame again,
 /// and a call's report of every pixel it covers is held at once.
@@ -94,7 +110,9 @@ struct Options {
     sweep: bool,
     pin_only: bool,
     expect_revision: Option<String>,
-    admitted: Option<PathBuf>,
+    expect_pin: Option<String>,
+    expect_affinity: Option<String>,
+    conservative: bool,
 }
 
 fn size(value: &str) -> Result<(u32, u32), String> {
@@ -126,13 +144,18 @@ fn options() -> Result<Options, String> {
         sweep: false,
         pin_only: false,
         expect_revision: None,
-        admitted: None,
+        expect_pin: None,
+        expect_affinity: None,
+        conservative: false,
     };
     let mut door = None;
     let mut out = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value: {USAGE}"));
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| format!("{arg} needs a value: {USAGE}"))
+        };
         match arg.as_str() {
             "--door" => {
                 door = Some(match value()?.as_str() {
@@ -168,14 +191,23 @@ fn options() -> Result<Options, String> {
                     let (frame, at) = v
                         .split_once(':')
                         .ok_or_else(|| format!("--control {v}: not <frame>:<w>x<h>"))?;
-                    Some((frame.parse().map_err(|e| format!("--control {v}: {e}"))?, size(at)?))
+                    Some((
+                        frame.parse().map_err(|e| format!("--control {v}: {e}"))?,
+                        size(at)?,
+                    ))
                 };
             }
             "--kit" => o.kit = true,
             "--kit-sizes" => {
                 o.kit_sizes = value()?
                     .split(',')
-                    .map(|s| if s == "own" { Ok(None) } else { size(s).map(Some) })
+                    .map(|s| {
+                        if s == "own" {
+                            Ok(None)
+                        } else {
+                            size(s).map(Some)
+                        }
+                    })
                     .collect::<Result<_, _>>()?
             }
             "--stress" => o.stress = true,
@@ -196,7 +228,9 @@ fn options() -> Result<Options, String> {
             "--sweep" => o.sweep = true,
             "--pin-only" => o.pin_only = true,
             "--expect-revision" => o.expect_revision = Some(value()?),
-            "--admitted" => o.admitted = Some(PathBuf::from(value()?)),
+            "--expect-pin" => o.expect_pin = Some(value()?),
+            "--expect-affinity" => o.expect_affinity = Some(value()?),
+            "--conservative" => o.conservative = true,
             _ => return Err(format!("{arg}: {USAGE}")),
         }
     }
@@ -238,6 +272,12 @@ fn stats_json(s: &DrawStats) -> Value {
         "upload_s": secs(s.upload),
         "draw_s": secs(s.draw),
         "counting_s": secs(s.counting),
+        "count_setup_s": s.count_setup.map(secs),
+        "count_pass_s": s.count_pass.map(secs),
+        "count_readback_s": s.count_readback.map(secs),
+        "binding_batches": s.binding_batches.iter()
+            .map(|(b, pool, n)| json!({"binding_mib": b >> 20, "pool_records": pool, "batches": n}))
+            .collect::<Vec<_>>(),
     })
 }
 
@@ -268,7 +308,8 @@ fn resized(stream: &Stream, width: u32, height: u32) -> Result<Stream, String> {
         pixel_height: height,
         ..view.clone()
     });
-    out.apply(&delta).map_err(|e| format!("the view at {width} x {height}: {e}"))?;
+    out.apply(&delta)
+        .map_err(|e| format!("the view at {width} x {height}: {e}"))?;
     Ok(out)
 }
 
@@ -315,7 +356,9 @@ fn core_leaves(stream: &Stream, width: u32, height: u32) -> Result<Vec<LeafRow>,
         pixels.sort_by_key(|((x, y), _)| (*y, *x));
         for ((x, y), pixel) in pixels {
             for (i, leaf) in pixel.leaves.iter().enumerate() {
-                let above = pixel.leaves[i + 1..].iter().any(|o| o.object != leaf.object);
+                let above = pixel.leaves[i + 1..]
+                    .iter()
+                    .any(|o| o.object != leaf.object);
                 let bits = u32::from(leaf.shown) * SHOWN
                     | u32::from(above) * ABOVE
                     | u32::from(pixel.crossing) * CROSSING;
@@ -325,6 +368,128 @@ fn core_leaves(stream: &Stream, width: u32, height: u32) -> Result<Vec<LeafRow>,
         y0 = y1;
     }
     Ok(out)
+}
+
+/// Whether the prepared frame lies inside the prototype's declared subset (C5.4.9's M1: a frame
+/// holding only triangles and path layers of one colour), and what puts it outside.
+fn declared(data: &PreparedData) -> Value {
+    let mut outside = Vec::new();
+    if !data.blocks.is_empty() {
+        outside.push(format!("{} point blocks", data.blocks.len()));
+    }
+    let gradient = data.layers.iter().filter(|l| l.paint == 1).count();
+    if gradient > 0 {
+        outside.push(format!("{gradient} layers of a linear gradient"));
+    }
+    let lit = data.layers.iter().filter(|l| l.paint == 2).count();
+    if lit > 0 {
+        outside.push(format!("{lit} layers lit across a face"));
+    }
+    json!({"in_subset": outside.is_empty(), "outside": outside})
+}
+
+/// A cycle in a graph given as each node's successors, as its nodes in order.
+fn find_cycle(next: &[Vec<usize>]) -> Option<Vec<usize>> {
+    let n = next.len();
+    let mut state = vec![0u8; n];
+    let mut path: Vec<usize> = Vec::new();
+    fn visit(
+        v: usize,
+        next: &[Vec<usize>],
+        state: &mut [u8],
+        path: &mut Vec<usize>,
+    ) -> Option<Vec<usize>> {
+        state[v] = 1;
+        path.push(v);
+        for &u in &next[v] {
+            if state[u] == 1 {
+                let at = path.iter().position(|&p| p == u).expect("on the path");
+                return Some(path[at..].to_vec());
+            }
+            if state[u] == 0
+                && let Some(c) = visit(u, next, state, path)
+            {
+                return Some(c);
+            }
+        }
+        path.pop();
+        state[v] = 2;
+        None
+    }
+    (0..n).find_map(|v| {
+        if state[v] == 0 {
+            visit(v, next, &mut state, &mut path)
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether the cycle stress exercises a cycle: a pixel whose resolve, traced, holds fragments of
+/// three objects each in front of the next (`TracedPixel::pairs`), sought in windows around the
+/// pixels the exact arm reported as crossings of three objects or more.
+fn cycle_witness(
+    drawer: &mut Drawer,
+    data: &PreparedData,
+    leaves: &[arachne_gpu::drawer::ReportedLeaf],
+) -> Value {
+    use std::collections::BTreeSet;
+    let mut objects: BTreeMap<(u32, u32), BTreeSet<u32>> = BTreeMap::new();
+    for l in leaves.iter().filter(|l| l.crossing) {
+        objects.entry((l.x, l.y)).or_default().insert(l.object);
+    }
+    let candidates: Vec<(u32, u32)> = objects
+        .iter()
+        .filter(|(_, o)| o.len() >= 3)
+        .map(|(p, _)| *p)
+        .collect();
+    let side = (f64::from(MOST_TRACED).sqrt()) as u32;
+    let mut traced_windows = 0;
+    let mut seen: BTreeSet<(u32, u32)> = BTreeSet::new();
+    for &(x, y) in &candidates {
+        if seen.contains(&(x, y)) {
+            continue;
+        }
+        if traced_windows == 16 {
+            break;
+        }
+        traced_windows += 1;
+        let (x0, y0) = (x - x % side, y - y % side);
+        let traced = match drawer.draw_resolve_traced(data, [x0, y0, x0 + side, y0 + side]) {
+            Ok((_, t)) => t,
+            Err(e) => return json!({"exercised": false, "error": e.to_string()}),
+        };
+        for (&(px, py), pixel) in &traced {
+            seen.insert((px, py));
+            let mut next = vec![Vec::new(); pixel.entries.len()];
+            for &(a, b, front, _) in &pixel.pairs {
+                match front {
+                    Some(f) if f == a => next[a].push(b),
+                    Some(f) if f == b => next[b].push(a),
+                    _ => {}
+                }
+            }
+            let Some(cycle) = find_cycle(&next) else {
+                continue;
+            };
+            let object = |i: usize| {
+                data.entries
+                    .get(pixel.entries[i].0 as usize)
+                    .map(|e| e.object)
+            };
+            let distinct: BTreeSet<u32> = cycle.iter().filter_map(|&i| object(i)).collect();
+            if distinct.len() >= 3 {
+                return json!({
+                    "exercised": true,
+                    "pixel": [px, py],
+                    "cycle": cycle.iter().map(|&i| json!({"fragment": i, "order": pixel.entries[i].0,
+                        "sub": pixel.entries[i].1, "object": object(i)})).collect::<Vec<_>>(),
+                    "windows_traced": traced_windows,
+                });
+            }
+        }
+    }
+    json!({"exercised": false, "candidates": candidates.len(), "windows_traced": traced_windows})
 }
 
 fn drawer_leaves(leaves: &[arachne_gpu::drawer::ReportedLeaf]) -> Vec<LeafRow> {
@@ -354,7 +519,8 @@ fn leaves_apart(core: &[LeafRow], ours: &[LeafRow], flags: &[u8], width: u32) ->
         out
     };
     let (a, b) = (groups(core), groups(ours));
-    let flagged = |(y, x): (u32, u32)| flags[(y * width + x) as usize] & (UNDECIDED | COVERAGE) != 0;
+    let flagged =
+        |(y, x): (u32, u32)| flags[(y * width + x) as usize] & (UNDECIDED | COVERAGE) != 0;
     let (mut i, mut j) = (0, 0);
     let (mut compared, mut apart) = (0u64, 0u64);
     let mut first = Value::Null;
@@ -406,18 +572,29 @@ fn row_object(data: &PreparedData, order: u32, sub: u32) -> u32 {
 
 /// `data` without the rows that draw `object`, and how many rows went.
 fn without(data: &PreparedData, object: u32) -> (PreparedData, usize) {
-    let keep_t: Vec<bool> =
-        data.triangles.iter().map(|t| row_object(data, t.order, t.sub) != object).collect();
-    let keep_l: Vec<bool> =
-        data.layers.iter().map(|l| row_object(data, l.order, l.sub) != object).collect();
-    let keep_b: Vec<bool> = data.blocks.iter().map(|b| row_object(data, b.order, 0) != object).collect();
+    let keep_t: Vec<bool> = data
+        .triangles
+        .iter()
+        .map(|t| row_object(data, t.order, t.sub) != object)
+        .collect();
+    let keep_l: Vec<bool> = data
+        .layers
+        .iter()
+        .map(|l| row_object(data, l.order, l.sub) != object)
+        .collect();
+    let keep_b: Vec<bool> = data
+        .blocks
+        .iter()
+        .map(|b| row_object(data, b.order, 0) != object)
+        .collect();
     let gone: usize = [&keep_t, &keep_l, &keep_b]
         .iter()
         .map(|k| k.iter().filter(|kept| !**kept).count())
         .sum();
     let mut out = data.clone();
     let mut it = keep_t.iter();
-    out.triangles.retain(|_| *it.next().expect("one flag a row"));
+    out.triangles
+        .retain(|_| *it.next().expect("one flag a row"));
     let mut it = keep_l.iter();
     out.layers.retain(|_| *it.next().expect("one flag a row"));
     let mut it = keep_b.iter();
@@ -447,9 +624,16 @@ fn control_object(core: &[LeafRow], held: &[u32], cluster: f64) -> Option<(u32, 
         .filter(|(n, _)| *n > 0)
         .collect();
     all.sort_unstable();
-    let small: Vec<(u64, u32)> =
-        all.iter().copied().filter(|(n, _)| (*n as f64) < cluster / 2.0).collect();
-    let pick = if small.is_empty() { all.first().copied() } else { Some(small[small.len() / 2]) };
+    let small: Vec<(u64, u32)> = all
+        .iter()
+        .copied()
+        .filter(|(n, _)| (*n as f64) < cluster / 2.0)
+        .collect();
+    let pick = if small.is_empty() {
+        all.first().copied()
+    } else {
+        Some(small[small.len() / 2])
+    };
     pick.map(|(n, o)| (o, n))
 }
 
@@ -471,6 +655,13 @@ struct Run {
     o: Options,
     drawers: HashMap<(u32, u32), Drawer>,
     written: Vec<String>,
+    /// This run's id, in its manifest and every case's record.
+    id: String,
+    /// The cases that failed (an error that is not a refusal) or whose comparison did.
+    failures: Vec<String>,
+    /// The bindings the exact arm's extra lap packs the frame's batches at: [`PROBED`] and the
+    /// adapter's largest storage binding.
+    bindings: [u64; 8],
 }
 
 impl Run {
@@ -501,10 +692,17 @@ impl Run {
         let (group, frame, size) = (case.group, case.frame, [case.width, case.height]);
         if let Err(error) = self.case_inner(case) {
             eprintln!("case {name}: FAILED: {error}");
-            let record = json!({"name": name, "group": group, "source": source, "frame": frame,
-                                "size": size, "threads": self.o.threads, "error": error});
+            self.failures.push(format!("{name}: {error}"));
+            let record = json!({"run": self.id, "name": name, "group": group, "source": source,
+                                "frame": frame, "size": size, "threads": self.o.threads,
+                                "error": error});
             let path = self.o.out.join(format!("{name}.json"));
-            write_bytes(&path, serde_json::to_string_pretty(&record).expect("json").as_bytes())?;
+            write_bytes(
+                &path,
+                serde_json::to_string_pretty(&record)
+                    .expect("json")
+                    .as_bytes(),
+            )?;
         }
         Ok(())
     }
@@ -516,6 +714,7 @@ impl Run {
         eprintln!("case {} ({w} x {h})", case.name);
         let started = Instant::now();
         let mut record = json!({
+            "run": self.id,
             "name": case.name,
             "group": case.group,
             "source": case.source,
@@ -530,14 +729,20 @@ impl Run {
         }
         write_bytes(&file("held"), &held_bytes)?;
         record["objects"] = json!(objects.len());
-        record["groups"] = json!(groups.iter().map(|(o, p)| json!([o, p])).collect::<Vec<_>>());
+        record["groups"] = json!(
+            groups
+                .iter()
+                .map(|(o, p)| json!([o, p]))
+                .collect::<Vec<_>>()
+        );
 
         // The core: its prepared frame, its own draw of it, the export, its leaves.
         let t = Instant::now();
         let prepared = match case.stream.prepared(w, h) {
             Ok(p) => p,
             Err(e) => {
-                record["core"] = json!({"refused": e.to_string(), "prepare_wall_s": secs(t.elapsed())});
+                record["core"] =
+                    json!({"refused": e.to_string(), "prepare_wall_s": secs(t.elapsed())});
                 return self.finish(&case.name, record, started, false);
             }
         };
@@ -550,8 +755,11 @@ impl Run {
         let t = Instant::now();
         let data = prepared.export();
         let export = t.elapsed();
-        let stages: Vec<Value> =
-            prepared.stages().iter().map(|(n, d)| json!([n, secs(*d)])).collect();
+        let stages: Vec<Value> = prepared
+            .stages()
+            .iter()
+            .map(|(n, d)| json!([n, secs(*d)]))
+            .collect();
         let preparation = prepared.preparation();
         drop(prepared);
         write_bytes(&file("core.rgba"), &rendered.rgba)?;
@@ -569,11 +777,13 @@ impl Run {
             "labels": data.labels.is_some(),
             "needs": data.needs,
         });
+        record["declared"] = declared(&data);
 
         // The core's leaves, read once an arm has drawn (a frame every arm refuses is compared
         // with nothing).
         let mut core: Option<Vec<LeafRow>> = None;
         let mut arms = serde_json::Map::new();
+        let bindings = self.bindings;
         for arm in self.o.arms.clone() {
             let name = arm_name(arm);
             let reps = self.o.reps;
@@ -585,7 +795,10 @@ impl Run {
             let reported = match reported {
                 Ok(r) => r,
                 Err(e) => {
-                    arms.insert(name.into(), json!({"refused": e.to_string(), "wall_s": secs(wall)}));
+                    arms.insert(
+                        name.into(),
+                        json!({"refused": e.to_string(), "wall_s": secs(wall)}),
+                    );
                     continue;
                 }
             };
@@ -594,8 +807,29 @@ impl Run {
             for _ in 0..reps {
                 let t = Instant::now();
                 match drawer.draw_data(&data) {
-                    Ok(d) => timings.push(json!({"wall_s": secs(t.elapsed()), "stats": stats_json(&d.stats)})),
+                    Ok(d) => timings
+                        .push(json!({"wall_s": secs(t.elapsed()), "stats": stats_json(&d.stats)})),
                     Err(e) => timings.push(json!({"refused": e.to_string()})),
+                }
+            }
+            // One lap more, apart from the timed ones: the count's pass and its read-back
+            // waited for apart, and the batches packed again at other bindings.
+            let mut split_lap = Value::Null;
+            let mut witness = Value::Null;
+            if matches!(arm, Arm::Exact) {
+                drawer.tune(Tuning {
+                    split_count: true,
+                    probe_bindings: bindings,
+                    ..Default::default()
+                });
+                let t = Instant::now();
+                split_lap = match drawer.draw_data(&data) {
+                    Ok(d) => json!({"wall_s": secs(t.elapsed()), "stats": stats_json(&d.stats)}),
+                    Err(e) => json!({"refused": e.to_string()}),
+                };
+                drawer.tune(Tuning::default());
+                if case.name == "stress-cycle-of-three" {
+                    witness = cycle_witness(drawer, &data, &reported.leaves);
                 }
             }
             if core.is_none() {
@@ -610,7 +844,9 @@ impl Run {
             let drawn = &reported.drawn;
             let mut resolves_apart = 0u64;
             for p in 0..rendered.resolves.len() {
-                if drawn.flags[p] & (UNDECIDED | COVERAGE) == 0 && drawn.resolves[p] != rendered.resolves[p] {
+                if drawn.flags[p] & (UNDECIDED | COVERAGE) == 0
+                    && drawn.resolves[p] != rendered.resolves[p]
+                {
                     resolves_apart += 1;
                 }
             }
@@ -628,6 +864,8 @@ impl Run {
                     "leaf_pixels_compared": compared,
                     "leaf_pixels_apart": apart,
                     "first_leaf_pixel_apart": first,
+                    "split_lap": split_lap,
+                    "cycle_witness": witness,
                 }),
             );
         }
@@ -655,6 +893,36 @@ impl Run {
             }
             drawer.tune(arachne_gpu::drawer::Tuning::default());
             record["sweep"] = json!(rows);
+        }
+
+        if self.o.conservative && !data.triangles.is_empty() {
+            let software = self.o.door == DoorKind::Software;
+            record["conservative"] =
+                match arachne_gpu::bench::conservative::measure(&data, software, 3) {
+                    Ok(arachne_gpu::bench::conservative::Reading::Unavailable {
+                        reason,
+                        adapter,
+                    }) => {
+                        json!({"unavailable": reason, "adapter": adapter})
+                    }
+                    Ok(arachne_gpu::bench::conservative::Reading::Measured {
+                        adapter,
+                        triangles,
+                        box_pixels,
+                        boxes,
+                        conservative,
+                        plain,
+                    }) => {
+                        let side = |v: &arachne_gpu::bench::conservative::Visited| {
+                            json!({"fragments": v.fragments,
+                               "laps_s": v.laps.iter().map(|d| secs(*d)).collect::<Vec<_>>()})
+                        };
+                        json!({"adapter": adapter, "triangles": triangles, "box_pixels": box_pixels,
+                           "boxes": side(&boxes), "conservative": side(&conservative),
+                           "plain": side(&plain)})
+                    }
+                    Err(e) => json!({"error": e}),
+                };
         }
 
         let cluster = 0.0002 * f64::from(w) * f64::from(h);
@@ -687,11 +955,22 @@ impl Run {
     }
 
     /// Writes the case's record, runs the comparison, deletes the frames and leaves.
-    fn finish(&mut self, name: &str, mut record: Value, started: Instant, drawn: bool) -> Result<(), String> {
+    fn finish(
+        &mut self,
+        name: &str,
+        mut record: Value,
+        started: Instant,
+        drawn: bool,
+    ) -> Result<(), String> {
         record["case_wall_s"] = json!(secs(started.elapsed()));
         let dir = self.o.out.clone();
         let path = dir.join(format!("{name}.json"));
-        write_bytes(&path, serde_json::to_string_pretty(&record).expect("json").as_bytes())?;
+        write_bytes(
+            &path,
+            serde_json::to_string_pretty(&record)
+                .expect("json")
+                .as_bytes(),
+        )?;
         if drawn && let Some(command) = &self.o.compare {
             let t = Instant::now();
             let status = Command::new("sh")
@@ -699,9 +978,32 @@ impl Run {
                 .arg(format!("{command} {} {name}", dir.display()))
                 .status()
                 .map_err(|e| format!("{name}: the comparison could not start: {e}"))?;
-            eprintln!("case {name}: compared in {:.1}s ({status})", secs(t.elapsed()));
-            if !status.success() {
-                eprintln!("case {name}: the comparison failed; its inputs are kept");
+            eprintln!(
+                "case {name}: compared in {:.1}s ({status})",
+                secs(t.elapsed())
+            );
+            // The comparison's own record must be this run's.
+            let compared: Option<Value> =
+                fs::read_to_string(dir.join(format!("{name}.compare.json")))
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok());
+            let ours = compared
+                .as_ref()
+                .is_some_and(|c| c["run"] == json!(self.id));
+            record["compare_exit"] = json!(status.code());
+            write_bytes(
+                &path,
+                serde_json::to_string_pretty(&record)
+                    .expect("json")
+                    .as_bytes(),
+            )?;
+            if !status.success() || !ours {
+                eprintln!(
+                    "case {name}: the comparison failed ({status}, this run's record: {ours}); its inputs are kept"
+                );
+                self.failures.push(format!(
+                    "{name}: the comparison failed ({status}, this run's record: {ours})"
+                ));
                 self.written.push(name.to_string());
                 return Ok(());
             }
@@ -711,10 +1013,17 @@ impl Run {
                 let entry = entry.map_err(|e| e.to_string())?;
                 let file = entry.file_name().to_string_lossy().into_owned();
                 let ours = file.strip_prefix(name).and_then(|r| r.strip_prefix('.'));
-                if let Some(rest) = ours
-                    && (rest.ends_with(".rgba") || rest.ends_with(".flags") || rest.ends_with(".leaves")
-                        || rest == "held")
-                {
+                // Frames and leaves go; a side's flags stay when any pixel is flagged.
+                let Some(rest) = ours else { continue };
+                let drop = if rest.ends_with(".flags") {
+                    fs::read(entry.path())
+                        .map_err(|e| e.to_string())?
+                        .iter()
+                        .all(|&b| b == 0)
+                } else {
+                    rest.ends_with(".rgba") || rest.ends_with(".leaves") || rest == "held"
+                };
+                if drop {
                     fs::remove_file(entry.path()).map_err(|e| e.to_string())?;
                 }
             }
@@ -752,12 +1061,20 @@ fn contract(name: &str, deltas: &[Delta], counts: &Value) -> Value {
     let mut check = |what: &str, ok: bool, found: Value| {
         checks.push(json!({"check": what, "ok": ok, "found": found}));
     };
-    check("frames: one warm-up and 100 timed", deltas.len() == 101, json!(deltas.len()));
+    check(
+        "frames: one warm-up and 100 timed",
+        deltas.len() == 101,
+        json!(deltas.len()),
+    );
     let instants = deltas
         .iter()
         .enumerate()
         .all(|(k, d)| d.t.den != 0 && d.t.num * 15 == k as i64 * d.t.den);
-    check("instants: frame k at k/15 s", instants, json!(deltas.last().map(|d| [d.t.num, d.t.den])));
+    check(
+        "instants: frame k at k/15 s",
+        instants,
+        json!(deltas.last().map(|d| [d.t.num, d.t.den])),
+    );
     let Some(view) = deltas.first().and_then(|d| d.view.as_ref()) else {
         check("the first frame sets the view", false, Value::Null);
         return json!({"stream": name, "checks": checks});
@@ -769,19 +1086,50 @@ fn contract(name: &str, deltas: &[Delta], counts: &Value) -> Value {
     );
     check(
         "frame: CE's 14.22 x 8 units, to 32-bit precision (the extracted scenes store it so)",
-        (view.frame_width - 14.222222222222221).abs() < 1e-6 && (view.frame_height - 8.0).abs() < 1e-6,
+        (view.frame_width - 14.222222222222221).abs() < 1e-6
+            && (view.frame_height - 8.0).abs() < 1e-6,
         json!([view.frame_width, view.frame_height]),
     );
     let first_pose = theta_of(view);
     let poses: Vec<Value> = deltas
         .iter()
         .enumerate()
-        .filter_map(|(k, d)| d.view.as_ref().and_then(theta_of).map(|(p, t)| json!([k, p, t])))
+        .filter_map(|(k, d)| {
+            d.view
+                .as_ref()
+                .and_then(theta_of)
+                .map(|(p, t)| json!([k, p, t]))
+        })
         .collect();
     let shapes = shapes_of(deltas);
     let first = &deltas[0];
     let kinds: Vec<String> = first.set.iter().map(|r| r.kind.name()).collect();
     let n_sets = deltas.iter().filter(|d| !d.set.is_empty()).count();
+    // The view's invariants: every view a frame sets is the first's but for the camera's turn.
+    let unturned = |v: &View| {
+        let mut v = v.clone();
+        if let (Camera::ThreeD(c), Camera::ThreeD(f)) = (&mut v.camera, &view.camera) {
+            c.theta = f.theta;
+        }
+        v
+    };
+    let changed: Vec<usize> = deltas
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.view.as_ref().is_some_and(|v| unturned(v) != *view))
+        .map(|(k, _)| k)
+        .collect();
+    check(
+        "view: every frame's view the first's but for the camera's theta",
+        changed.is_empty(),
+        json!({"views": poses.len(), "differing_frames": changed}),
+    );
+    let instances_of = |d: &Delta| -> Option<Instances> {
+        d.set.iter().find_map(|r| match &r.body {
+            Body::Instances(i) => Some(i.clone()),
+            _ => None,
+        })
+    };
     match name {
         "spheres" => {
             check(
@@ -795,30 +1143,78 @@ fn contract(name: &str, deltas: &[Delta], counts: &Value) -> Value {
                 Body::Instances(i) => Some(i.objects.len()),
                 _ => None,
             });
-            check("record: one instances record", kinds == ["instances"], json!(kinds));
-            check("count: 10,000 placements", members == Some(10_000), json!(members));
-            let mesh = record.and_then(|r| r.geometry.shape_a).and_then(|k| shapes.get(&k)).map(|s| match s.data() {
-                ShapeData::Mesh { positions, triangles, .. } => json!([positions.len(), triangles.len()]),
+            check(
+                "record: one instances record",
+                kinds == ["instances"],
+                json!(kinds),
+            );
+            check(
+                "count: 10,000 placements",
+                members == Some(10_000),
+                json!(members),
+            );
+            // A UV sphere: every vertex at one distance from their centre, in 9 rings of 16
+            // about one axis (the poles' rings repeated), and 2 x 16 x 7 triangles.
+            let sphere = record.and_then(|r| r.geometry.shape_a).and_then(|k| shapes.get(&k)).map(|s| match s.data() {
+                ShapeData::Mesh { positions, triangles, .. } => {
+                    let n = positions.len().max(1) as f64;
+                    let c: [f64; 3] = std::array::from_fn(|k| positions.iter().map(|p| p[k]).sum::<f64>() / n);
+                    let radii: Vec<f64> = positions
+                        .iter()
+                        .map(|p| ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2) + (p[2] - c[2]).powi(2)).sqrt())
+                        .collect();
+                    let r = radii.iter().copied().fold(0.0, f64::max);
+                    let round = radii.iter().all(|x| (x - r).abs() <= 1e-6 * r.max(1.0));
+                    let rings: Vec<Vec<usize>> = (0..3)
+                        .map(|k| {
+                            let mut levels: BTreeMap<i64, usize> = BTreeMap::new();
+                            for p in positions {
+                                *levels.entry(((p[k] - c[k]) * 1e6).round() as i64).or_default() += 1;
+                            }
+                            levels.into_values().collect()
+                        })
+                        .collect();
+                    let uv = rings.iter().any(|l| l.len() == 9 && l.iter().all(|&m| m == 16));
+                    let indexed = triangles.iter().all(|t| t.iter().all(|&i| (i as usize) < positions.len()));
+                    json!({"vertices": positions.len(), "triangles": triangles.len(), "on_one_sphere": round,
+                           "rings_of_16": uv, "indices_valid": indexed})
+                }
                 _ => json!("not a mesh"),
             });
-            check(
-                "geometry: a UV sphere of 144 vertices and 224 triangles",
-                mesh == Some(json!([144, 224])),
-                json!(mesh),
-            );
-            let moved = deltas.windows(2).all(|w| {
-                let place = |d: &Delta| {
-                    d.set.first().and_then(|r| match &r.body {
-                        Body::Instances(i) => Some(i.placements.clone()),
-                        _ => None,
-                    })
-                };
-                match (place(&w[0]), place(&w[1])) {
-                    (Some(a), Some(b)) => a.len() == b.len() && a != b,
-                    _ => false,
-                }
+            let ok = sphere.as_ref().is_some_and(|m| {
+                m["vertices"] == json!(144)
+                    && m["triangles"] == json!(224)
+                    && m["on_one_sphere"] == json!(true)
+                    && m["rings_of_16"] == json!(true)
+                    && m["indices_valid"] == json!(true)
             });
-            check("every frame sets every placement anew", moved && n_sets == deltas.len(), json!(n_sets));
+            check(
+                "geometry: a UV sphere of 144 vertices (9 rings of 16 on one sphere) and 224 triangles",
+                ok,
+                json!(sphere),
+            );
+            // Every placement new at every frame: placement i of frame k differs from frame k-1's.
+            let mut unchanged = 0usize;
+            let mut unset = 0usize;
+            let mut prev: Option<Vec<Affine>> = None;
+            for d in deltas {
+                match instances_of(d) {
+                    Some(i) => {
+                        if let Some(p) = &prev {
+                            unchanged +=
+                                p.iter().zip(&i.placements).filter(|(a, b)| a == b).count()
+                                    + p.len().abs_diff(i.placements.len());
+                        }
+                        prev = Some(i.placements);
+                    }
+                    None => unset += 1,
+                }
+            }
+            check(
+                "every frame sets every placement anew (each placement differs from its previous frame's)",
+                unchanged == 0 && unset == 0 && n_sets == deltas.len(),
+                json!({"frames_setting_the_record": n_sets, "frames_without": unset, "placements_unchanged": unchanged}),
+            );
         }
         "arrows" | "points" => {
             let turning = poses.iter().enumerate().all(|(k, p)| {
@@ -827,35 +1223,70 @@ fn contract(name: &str, deltas: &[Delta], counts: &Value) -> Value {
             });
             check(
                 "pose: 3D camera at phi 1.05, turning 0.01 rad a frame from theta -pi/2",
-                first_pose.is_some_and(|(p, _)| (p - 1.05).abs() < 1e-6) && turning && poses.len() == deltas.len(),
+                first_pose.is_some_and(|(p, _)| (p - 1.05).abs() < 1e-6)
+                    && turning
+                    && poses.len() == deltas.len(),
                 json!({"views": poses.len(), "first": poses.first(), "last": poses.last()}),
             );
             if name == "arrows" {
-                let instances: Vec<&Record> =
-                    first.set.iter().filter(|r| r.kind == RecordKind::Instances).collect();
-                let members: Vec<usize> = instances
-                    .iter()
-                    .filter_map(|r| match &r.body {
-                        Body::Instances(i) => Some(i.objects.len()),
-                        _ => None,
-                    })
-                    .collect();
-                check("record: one instances record", kinds == ["instances"], json!(kinds));
-                check("count: 10,000 arrows", counts["count"] == json!(10_000), counts.clone());
-                let factored = counts["factored"].clone();
                 check(
-                    "every arrow's shape factored into the instances record",
-                    factored.as_u64().is_some_and(|f| f > 0) && counts["instances"] == json!(1),
-                    json!({"members": members, "factored": factored}),
+                    "record: one instances record",
+                    kinds == ["instances"],
+                    json!(kinds),
+                );
+                // The members decoded: each arrow its prototypes' period of members, every
+                // prototype a path the stream uploads, the placements one a member.
+                let decoded = instances_of(first).map(|i| {
+                    let record = first.set.iter().find(|r| r.kind == RecordKind::Instances);
+                    let mut prototypes: Vec<Option<Key>> = vec![record.and_then(|r| r.geometry.shape_a)];
+                    prototypes.extend(i.parts.iter().map(|p| Some(p.shape)));
+                    let paths = prototypes.iter().all(|k| {
+                        k.and_then(|k| shapes.get(&k)).is_some_and(|s| matches!(s.data(), ShapeData::Path { .. }))
+                    });
+                    let period = i.period();
+                    json!({"members": i.objects.len(), "placements": i.placements.len(), "period": period,
+                           "arrows": i.objects.len() / period.max(1),
+                           "whole_arrows": i.objects.len() % period.max(1) == 0,
+                           "prototypes_are_uploaded_paths": paths,
+                           "distinct_objects": i.objects.iter().collect::<std::collections::BTreeSet<_>>().len()})
+                });
+                let d = decoded.clone().unwrap_or(Value::Null);
+                check(
+                    "members: each arrow a whole period of uploaded path prototypes, one placement a member",
+                    d["whole_arrows"] == json!(true)
+                        && d["prototypes_are_uploaded_paths"] == json!(true)
+                        && d["members"] == d["placements"],
+                    d.clone(),
+                );
+                check(
+                    "the decoded arrows agree with the stored count and factoring",
+                    d["arrows"] == counts["count"] && d["members"] == counts["factored"],
+                    json!({"decoded": d["arrows"], "members": d["members"], "stored": counts}),
+                );
+                check(
+                    "count: 10,000 arrows (decoded)",
+                    d["arrows"] == json!(10_000),
+                    d["arrows"].clone(),
                 );
             } else {
                 let points = first.set.iter().find(|r| r.kind == RecordKind::Points);
-                let n = points.and_then(|r| r.geometry.shape_a).and_then(|k| shapes.get(&k)).map(|s| match s.data() {
-                    ShapeData::Path { points } => points.len(),
-                    _ => 0,
-                });
-                check("record: one points record", kinds == ["points"], json!(kinds));
-                check("count: 100,000 points", n == Some(100_000), json!(n));
+                let n = points
+                    .and_then(|r| r.geometry.shape_a)
+                    .and_then(|k| shapes.get(&k))
+                    .map(|s| match s.data() {
+                        ShapeData::Path { points } => points.len(),
+                        _ => 0,
+                    });
+                check(
+                    "record: one points record",
+                    kinds == ["points"],
+                    json!(kinds),
+                );
+                check(
+                    "count: 100,000 points (decoded)",
+                    n == Some(100_000),
+                    json!(n),
+                );
             }
         }
         _ => check("a scale scene this tool knows", false, json!(name)),
@@ -878,10 +1309,15 @@ fn official(run: &mut Run, name: &str, file: &Path) -> Result<Value, String> {
     let mut next = 0;
     for frame in frames {
         if frame >= deltas.len() {
-            return Err(format!("{name}: frame {frame} past its {} frames", deltas.len()));
+            return Err(format!(
+                "{name}: frame {frame} past its {} frames",
+                deltas.len()
+            ));
         }
         while next <= frame {
-            stream.apply(&deltas[next]).map_err(|e| format!("{name}: frame {next}: {e}"))?;
+            stream
+                .apply(&deltas[next])
+                .map_err(|e| format!("{name}: frame {next}: {e}"))?;
             next += 1;
         }
         for &(w, h) in &run.o.sizes.clone() {
@@ -908,7 +1344,9 @@ fn kit(run: &mut Run) -> Result<(), String> {
     for probe in probes::all() {
         let mut stream = Stream::new();
         for (frame, delta) in probe.deltas.iter().enumerate() {
-            stream.apply(delta).map_err(|e| format!("{}: frame {frame}: {e}", probe.name))?;
+            stream
+                .apply(delta)
+                .map_err(|e| format!("{}: frame {frame}: {e}", probe.name))?;
             for at in run.o.kit_sizes.clone() {
                 let (w, h) = at.unwrap_or((probe.width, probe.height));
                 let name = if at.is_none() {
@@ -966,7 +1404,8 @@ fn view() -> View {
 fn stream_of(view: View, items: &[(Shape, Record)]) -> Result<Stream, String> {
     let order: Vec<u32> = items.iter().map(|(_, r)| r.slot).collect();
     let mut s = Stream::new();
-    s.apply(&probes::first_delta(view, items, &order)).map_err(|e| e.to_string())?;
+    s.apply(&probes::first_delta(view, items, &order))
+        .map_err(|e| e.to_string())?;
     Ok(s)
 }
 
@@ -991,24 +1430,79 @@ fn stress() -> Result<Vec<(String, u32, u32, Stream)>, String> {
     add(
         "crossing-sheets",
         vec![
-            sheet(1, [[-3.0, -2.0, -1.0], [3.0, -2.0, 1.0], [3.0, 2.0, 1.0], [-3.0, 2.0, -1.0]], 3, RED),
-            sheet(2, [[-3.0, -2.0, 1.0], [3.0, -2.0, -1.0], [3.0, 2.0, -1.0], [-3.0, 2.0, 1.0]], 3, BLUE),
+            sheet(
+                1,
+                [
+                    [-3.0, -2.0, -1.0],
+                    [3.0, -2.0, 1.0],
+                    [3.0, 2.0, 1.0],
+                    [-3.0, 2.0, -1.0],
+                ],
+                3,
+                RED,
+            ),
+            sheet(
+                2,
+                [
+                    [-3.0, -2.0, 1.0],
+                    [3.0, -2.0, -1.0],
+                    [3.0, 2.0, -1.0],
+                    [-3.0, 2.0, 1.0],
+                ],
+                3,
+                BLUE,
+            ),
         ],
     )?;
     // A ground far wider than the frame, reaching behind the eye, and a sheet crossing it.
     add(
         "through-the-eye",
         vec![
-            sheet(1, [[-80.0, -80.0, 0.0], [80.0, -80.0, 0.0], [80.0, 80.0, 0.0], [-80.0, 80.0, 0.0]], 1, [0.6, 0.6, 0.6, 1.0]),
-            sheet(2, [[-2.0, 0.0, -1.5], [2.0, 0.0, -1.5], [2.0, 0.0, 1.5], [-2.0, 0.0, 1.5]], 2, BLUE),
+            sheet(
+                1,
+                [
+                    [-80.0, -80.0, 0.0],
+                    [80.0, -80.0, 0.0],
+                    [80.0, 80.0, 0.0],
+                    [-80.0, 80.0, 0.0],
+                ],
+                1,
+                [0.6, 0.6, 0.6, 1.0],
+            ),
+            sheet(
+                2,
+                [
+                    [-2.0, 0.0, -1.5],
+                    [2.0, 0.0, -1.5],
+                    [2.0, 0.0, 1.5],
+                    [-2.0, 0.0, 1.5],
+                ],
+                2,
+                BLUE,
+            ),
         ],
     )?;
     for (name, lift) in [("line-on-mesh", 0.0), ("line-off-mesh", 0.1)] {
         add(
             name,
             vec![
-                sheet(1, [[-3.0, -2.0, 0.0], [3.0, -2.0, 0.0], [3.0, 2.0, 0.0], [-3.0, 2.0, 0.0]], 2, [0.2, 0.6, 0.3, 1.0]),
-                line(2, &[[-2.5, -1.5, lift], [0.0, 0.4, lift], [2.5, 1.5, lift]], [1.0, 1.0, 1.0, 1.0], 4.0),
+                sheet(
+                    1,
+                    [
+                        [-3.0, -2.0, 0.0],
+                        [3.0, -2.0, 0.0],
+                        [3.0, 2.0, 0.0],
+                        [-3.0, 2.0, 0.0],
+                    ],
+                    2,
+                    [0.2, 0.6, 0.3, 1.0],
+                ),
+                line(
+                    2,
+                    &[[-2.5, -1.5, lift], [0.0, 0.4, lift], [2.5, 1.5, lift]],
+                    [1.0, 1.0, 1.0, 1.0],
+                    4.0,
+                ),
             ],
         )?;
     }
@@ -1017,8 +1511,28 @@ fn stress() -> Result<Vec<(String, u32, u32, Stream)>, String> {
         add(
             &format!("faces-{steps}-steps-apart"),
             vec![
-                sheet(1, [[-2.0, -1.5, z], [2.0, -1.5, z], [2.0, 1.5, z], [-2.0, 1.5, z]], 2, RED),
-                sheet(2, [[-1.5, -2.0, 0.0], [2.5, -2.0, 0.0], [2.5, 1.0, 0.0], [-1.5, 1.0, 0.0]], 2, BLUE),
+                sheet(
+                    1,
+                    [
+                        [-2.0, -1.5, z],
+                        [2.0, -1.5, z],
+                        [2.0, 1.5, z],
+                        [-2.0, 1.5, z],
+                    ],
+                    2,
+                    RED,
+                ),
+                sheet(
+                    2,
+                    [
+                        [-1.5, -2.0, 0.0],
+                        [2.5, -2.0, 0.0],
+                        [2.5, 1.0, 0.0],
+                        [-1.5, 1.0, 0.0],
+                    ],
+                    2,
+                    BLUE,
+                ),
             ],
         )?;
     }
@@ -1026,16 +1540,55 @@ fn stress() -> Result<Vec<(String, u32, u32, Stream)>, String> {
     let band = |slot: u32, turn: f64, rgba: [f64; 4]| {
         let (c, s) = (libm::cos(turn), libm::sin(turn));
         let at = |u: f64, v: f64, z: f64| [c * u - s * v, s * u + c * v, z];
-        sheet(slot, [at(-2.6, 0.5, -0.6), at(2.6, 0.5, 0.6), at(2.6, 1.3, 0.6), at(-2.6, 1.3, -0.6)], 4, rgba)
+        sheet(
+            slot,
+            [
+                at(-2.6, 0.5, -0.6),
+                at(2.6, 0.5, 0.6),
+                at(2.6, 1.3, 0.6),
+                at(-2.6, 1.3, -0.6),
+            ],
+            4,
+            rgba,
+        )
     };
     let third = std::f64::consts::TAU / 3.0;
-    add("cycle-of-three", vec![band(1, 0.0, RED), band(2, third, BLUE), band(3, 2.0 * third, GREEN)])?;
+    add(
+        "cycle-of-three",
+        vec![
+            band(1, 0.0, RED),
+            band(2, third, BLUE),
+            band(3, 2.0 * third, GREEN),
+        ],
+    )?;
     let fan = |slot: u32, turn: f64, rgba: [f64; 4]| {
         let (c, s) = (libm::cos(turn), libm::sin(turn));
-        sheet(slot, [[-2.0 * c, -2.0 * s, -1.5], [2.0 * c, 2.0 * s, -1.5], [2.0 * c, 2.0 * s, 1.5], [-2.0 * c, -2.0 * s, 1.5]], 2, rgba)
+        sheet(
+            slot,
+            [
+                [-2.0 * c, -2.0 * s, -1.5],
+                [2.0 * c, 2.0 * s, -1.5],
+                [2.0 * c, 2.0 * s, 1.5],
+                [-2.0 * c, -2.0 * s, 1.5],
+            ],
+            2,
+            rgba,
+        )
     };
-    add("fan-of-three", vec![fan(1, 0.3, RED), fan(2, 0.3 + third / 2.0, BLUE), fan(3, 0.3 + third, GREEN)])?;
-    let shared = [[-1.5, -1.0, 0.2], [1.5, -1.2, -0.1], [1.4, 1.3, 0.3], [-1.6, 1.1, 0.0]];
+    add(
+        "fan-of-three",
+        vec![
+            fan(1, 0.3, RED),
+            fan(2, 0.3 + third / 2.0, BLUE),
+            fan(3, 0.3 + third, GREEN),
+        ],
+    )?;
+    let shared = [
+        [-1.5, -1.0, 0.2],
+        [1.5, -1.2, -0.1],
+        [1.4, 1.3, 0.3],
+        [-1.6, 1.1, 0.0],
+    ];
     let a = Shape::new(ShapeData::Mesh {
         positions: shared.to_vec(),
         triangles: vec![[0, 1, 2], [0, 2, 3]],
@@ -1055,10 +1608,20 @@ fn stress() -> Result<Vec<(String, u32, u32, Stream)>, String> {
     let rec = probes::mesh_record(1, &ball, [0.1, 0.2, 0.5, 1.0], true);
     let mut white = view();
     white.background = Background::Color([1.0, 1.0, 1.0, 1.0]);
-    out.push(("inner-edges-over-white".into(), W, H, stream_of(white, &[(ball, rec)])?));
+    out.push((
+        "inner-edges-over-white".into(),
+        W,
+        H,
+        stream_of(white, &[(ball, rec)])?,
+    ));
     let (w, h, s) = grazing()?;
     out.push(("stroke-over-own-fill-edge-on".into(), w, h, s));
-    out.push(("lines-crossing-on-no-identity".into(), W, H, crossing_lines(3)?));
+    out.push((
+        "lines-crossing-on-no-identity".into(),
+        W,
+        H,
+        crossing_lines(3)?,
+    ));
     let fan = Shape::new(ShapeData::Mesh {
         positions: vec![[0.0, 0.0, 0.0], [1.0e5, -3.0e4, 0.0], [2.0e4, 1.0e5, 0.0]],
         triangles: vec![[0, 1, 2]],
@@ -1081,11 +1644,22 @@ fn stress() -> Result<Vec<(String, u32, u32, Stream)>, String> {
 }
 
 fn square_points(half: f64) -> Vec<[f64; 3]> {
-    let c = [[-half, -half, 0.0], [half, -half, 0.0], [half, half, 0.0], [-half, half, 0.0]];
+    let c = [
+        [-half, -half, 0.0],
+        [half, -half, 0.0],
+        [half, half, 0.0],
+        [-half, half, 0.0],
+    ];
     let mut points = Vec::new();
     for i in 0..4 {
         let (a, b) = (c[i], c[(i + 1) % 4]);
-        let lerp = |t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+        let lerp = |t: f64| {
+            [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t,
+                a[2] + (b[2] - a[2]) * t,
+            ]
+        };
         points.extend([a, lerp(1.0 / 3.0), lerp(2.0 / 3.0), b]);
     }
     points
@@ -1121,15 +1695,18 @@ fn crossing_lines(frame: u32) -> Result<Stream, String> {
             .map(|p| p.map(|v| (v / GRID).round() * GRID + 0.0))
             .collect()
     };
-    let items: Vec<(Shape, Record)> = [(line([c, sn], 0.71), 1u32, RED), (line([-sn, c], -0.53), 2, BLUE)]
-        .into_iter()
-        .map(|(points, slot, rgba)| {
-            let shape = Shape::new(ShapeData::Path { points });
-            let mut r = probes::stroke_record(slot, &shape, [rgba[0], rgba[1], rgba[2], 1.0], 20.0);
-            r.planes = Some(vec![arachne_core::depth::Planarity::Curve.code()]);
-            (shape, r)
-        })
-        .collect();
+    let items: Vec<(Shape, Record)> = [
+        (line([c, sn], 0.71), 1u32, RED),
+        (line([-sn, c], -0.53), 2, BLUE),
+    ]
+    .into_iter()
+    .map(|(points, slot, rgba)| {
+        let shape = Shape::new(ShapeData::Path { points });
+        let mut r = probes::stroke_record(slot, &shape, [rgba[0], rgba[1], rgba[2], 1.0], 20.0);
+        r.planes = Some(vec![arachne_core::depth::Planarity::Curve.code()]);
+        (shape, r)
+    })
+    .collect();
     stream_of(view, &items)
 }
 
@@ -1163,7 +1740,10 @@ fn grazing() -> Result<(u32, u32, Stream), String> {
     }
     let decided = arachne_core::depth::WorldPlane::decide(&points, false).code();
     let shape = Shape::new(ShapeData::Path {
-        points: points.iter().map(|p| p.map(|v| (v / grid).round_ties_even() * grid + 0.0)).collect(),
+        points: points
+            .iter()
+            .map(|p| p.map(|v| (v / grid).round_ties_even() * grid + 0.0))
+            .collect(),
     });
     let mut r = probes::stroke_record(7, &shape, [0.1, 0.2, 0.9, 1.0], 4.0);
     r.paint.fill = Paint::One([0.9, 0.1, 0.1, 1.0]);
@@ -1182,63 +1762,169 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let o = options()?;
+    // A run never joins another's files: its directory is new or empty.
+    if fs::read_dir(&o.out).is_ok_and(|mut d| d.next().is_some()) {
+        return Err(format!(
+            "{}: not empty; a run writes into a directory of its own",
+            o.out.display()
+        ));
+    }
     fs::create_dir_all(&o.out).map_err(|e| format!("{}: {e}", o.out.display()))?;
-    let mut run = Run { o, drawers: HashMap::new(), written: Vec::new() };
+    let expect_revision = o.expect_revision.clone();
+    let expect_pin = o.expect_pin.clone();
+    let expect_affinity = o.expect_affinity.clone();
+    let id = format!(
+        "{}-{}-{}",
+        &env!("ARACHNE_GPU_BUILT_AT")[..12.min(env!("ARACHNE_GPU_BUILT_AT").len())],
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    );
+    let run_id = id.clone();
+    let mut run = Run {
+        o,
+        drawers: HashMap::new(),
+        written: Vec::new(),
+        id,
+        failures: Vec::new(),
+        bindings: [0; 8],
+    };
     // The pin before anything is drawn: the device a first drawer opens (its pipelines are made
     // here, once for the process: on a software adapter that is Mesa's compile of every shader).
-    let expect_revision = run.o.expect_revision.clone();
-    let admitted = run.o.admitted.clone();
     let t = Instant::now();
     let first = run.drawer(W, H)?;
     let opened = t.elapsed();
     let pin = first.pin();
+    let largest = first.report().limits.max_storage_buffer_binding_size;
     let built_at = env!("ARACHNE_GPU_BUILT_AT");
-    println!("PIN: adapter={:?} backend={} driver={:?} wgpu={}", pin.adapter, pin.backend, pin.driver, pin.wgpu);
+    let affinity = fs::read_to_string("/proc/self/status").ok().and_then(|t| {
+        t.lines().find_map(|l| {
+            l.strip_prefix("Cpus_allowed_list:")
+                .map(|v| v.trim().to_string())
+        })
+    });
+    println!(
+        "PIN: adapter={:?} backend={} driver={:?} wgpu={}",
+        pin.adapter, pin.backend, pin.driver, pin.wgpu
+    );
     println!("BUILT AT: {built_at}");
+    println!("CPUS: {}", affinity.as_deref().unwrap_or("unknown"));
     println!("DEVICE:\n{}", first.report());
     println!("pipelines made in {:.1}s", secs(opened));
     if let Some(want) = &expect_revision
         && want != built_at
     {
-        return Err(format!("built at {built_at}, the sitting asked for {want}: refusing"));
+        return Err(format!(
+            "built at {built_at}, the sitting asked for {want}: refusing"
+        ));
     }
-    if let Some(path) = &admitted {
-        let doc: Value = fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .ok_or_else(|| format!("{}: not a pin list", path.display()))?;
-        let ours = [&pin.adapter, &pin.backend, &pin.driver, &pin.wgpu];
-        let matches = doc["pins"].as_array().is_some_and(|pins| {
-            pins.iter().any(|p| {
-                ["adapter", "backend", "driver", "wgpu"]
-                    .iter()
-                    .zip(ours)
-                    .all(|(k, v)| p[*k].as_str() == Some(v.as_str()))
-                    && p["approved_by"].as_str().is_some_and(|a| !a.is_empty())
-            })
-        });
-        if !matches {
-            return Err(format!("no approved pin of {} matches this device: refusing", path.display()));
+    if let Some(want) = &expect_pin {
+        let admitted: Value =
+            serde_json::from_str(want).map_err(|e| format!("--expect-pin: not JSON: {e}"))?;
+        let ours = [
+            ("adapter", &pin.adapter),
+            ("backend", &pin.backend),
+            ("driver", &pin.driver),
+            ("wgpu", &pin.wgpu),
+        ];
+        if !ours
+            .iter()
+            .all(|(k, v)| admitted[*k].as_str() == Some(v.as_str()))
+        {
+            return Err(format!(
+                "this drawer's device is not the admitted pin {admitted}: refusing"
+            ));
         }
-        println!("PIN ADMITTED by {}", path.display());
+        println!("PIN: the admitted pin");
+    }
+    if let Some(want) = &expect_affinity
+        && affinity.as_deref() != Some(want.as_str())
+    {
+        return Err(format!(
+            "running on CPUs {}, the sitting asked for {want}: refusing",
+            affinity.as_deref().unwrap_or("unknown")
+        ));
     }
     let _ = std::io::stdout().flush();
     let header = json!({
+        "run": run_id,
         "pin": {"adapter": pin.adapter, "backend": pin.backend, "driver": pin.driver, "wgpu": pin.wgpu},
+        "pin_admitted": expect_pin.is_some(),
         "built_at": built_at,
+        "affinity": affinity,
         "software": first.software(),
         "device": first.report().to_string(),
         "pipelines_s": secs(opened),
         "loop_bound": arachne_gpu::drawer::LOOP_BOUND,
+        "largest_binding": largest,
         "pool_records": {"exact": pool_of(first, Arm::Exact), "approximate": pool_of(first, Arm::Approximate)},
     });
     write_bytes(
         &run.o.out.join("device.json"),
-        serde_json::to_string_pretty(&header).expect("json").as_bytes(),
+        serde_json::to_string_pretty(&header)
+            .expect("json")
+            .as_bytes(),
     )?;
+    run.bindings[..PROBED.len()].copy_from_slice(&PROBED);
+    if !PROBED.contains(&largest) {
+        run.bindings[PROBED.len()] = largest;
+    }
     if run.o.pin_only {
         return Ok(());
     }
+
+    // Every case this run is to draw, before any is drawn.
+    let stressed = if run.o.stress { stress()? } else { Vec::new() };
+    let mut expected: Vec<Value> = Vec::new();
+    let mut expect = |run: &Run, name: String, group: &str, control: bool| {
+        if run.wanted(&name) {
+            expected.push(json!({"name": name, "group": group, "control": control}));
+        }
+    };
+    for (name, _) in &run.o.official {
+        for &frame in &run.o.frames {
+            for &(w, h) in &run.o.sizes {
+                expect(
+                    &run,
+                    format!("official-{name}-{frame}-{w}x{h}"),
+                    "official",
+                    run.o.control == Some((frame, (w, h))),
+                );
+            }
+        }
+    }
+    for (name, ..) in &stressed {
+        expect(&run, format!("stress-{name}"), "stress", false);
+    }
+    if run.o.kit {
+        for probe in probes::all() {
+            for frame in 0..probe.deltas.len() {
+                for at in &run.o.kit_sizes {
+                    let name = match at {
+                        None => format!("kit-{}-{frame}", probe.name),
+                        Some((w, h)) => format!("kit-{}-{frame}-{w}x{h}", probe.name),
+                    };
+                    expect(&run, name, "kit", false);
+                }
+            }
+        }
+    }
+    expected.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    expected.dedup_by(|a, b| a["name"] == b["name"]);
+    let manifest = json!({
+        "run": run.id,
+        "arms": run.o.arms.iter().map(|a| arm_name(*a)).collect::<Vec<_>>(),
+        "compare": run.o.compare.is_some(),
+        "cases": expected,
+    });
+    write_bytes(
+        &run.o.out.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest)
+            .expect("json")
+            .as_bytes(),
+    )?;
+
     let mut contracts = Vec::new();
     for (name, file) in run.o.official.clone() {
         contracts.push(official(&mut run, &name, &file)?);
@@ -1246,27 +1932,34 @@ fn run() -> Result<(), String> {
     if run.o.contract {
         write_bytes(
             &run.o.out.join("contract.json"),
-            serde_json::to_string_pretty(&json!(contracts)).expect("json").as_bytes(),
+            serde_json::to_string_pretty(&json!(contracts))
+                .expect("json")
+                .as_bytes(),
         )?;
     }
-    if run.o.stress {
-        for (name, w, h, stream) in stress()? {
-            run.case(Case {
-                name: format!("stress-{name}"),
-                group: "stress",
-                source: name.clone(),
-                frame: 0,
-                stream,
-                width: w,
-                height: h,
-                control: false,
-            })?;
-        }
+    for (name, w, h, stream) in stressed {
+        run.case(Case {
+            name: format!("stress-{name}"),
+            group: "stress",
+            source: name.clone(),
+            frame: 0,
+            stream,
+            width: w,
+            height: h,
+            control: false,
+        })?;
     }
     if run.o.kit {
         kit(&mut run)?;
     }
     eprintln!("drawer_measure: {} cases", run.written.len());
+    if !run.failures.is_empty() {
+        return Err(format!(
+            "{} cases failed:\n  {}",
+            run.failures.len(),
+            run.failures.join("\n  ")
+        ));
+    }
     Ok(())
 }
 

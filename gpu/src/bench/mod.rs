@@ -8,6 +8,7 @@
 //! in the crate's own tests. The caller opens every compositor, so these tools never choose a
 //! device: the examples take the ordinary door, and the tests the testing door.
 
+pub mod conservative;
 pub mod frameset;
 mod json;
 mod sha256;

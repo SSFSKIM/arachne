@@ -256,12 +256,12 @@ gates:
     run: >-
       bash gpu/ci/drawer_measure.sh official spheres,arrows,points --frames 0,50,100
       --sizes 854x480,1920x1080 --control 50:854x480 --arms exact,approximate --reps 1 --sweep
-      --contract
+      --contract --conservative
     timeout: 360
   - name: drawer-measure-kit
     setup: false
     on: [dispatch]
     run: >-
       bash gpu/ci/drawer_measure.sh kit none --kit --kit-sizes own,480x270 --stress
-      --arms exact,approximate --reps 3 --control none
+      --arms exact,approximate --reps 3 --control none --conservative
     timeout: 360

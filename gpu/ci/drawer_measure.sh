@@ -4,7 +4,9 @@
 # lavapipe, generates the official streams it is asked for (gpu/ci/official_streams.sh), builds the
 # measuring tool (gpu/examples/drawer_measure.rs) as the crate's release profile builds it, runs
 # it on the software adapter with the comparison after each case (gpu/ci/measure_compare.py),
-# and prints measure.json and measure.md between markers.
+# and prints measure.json and measure.md between markers. The job fails when the tool or the
+# summary finds a harness failure (a case failed or not run, a comparison missing, presence left
+# untested, a stress that did not exercise what it stands for), after printing both.
 #
 #     bash gpu/ci/drawer_measure.sh <part> <scenes or "none"> [<drawer_measure arguments>...]
 #
@@ -15,8 +17,8 @@ part=$1
 scenes=$2
 shift 2
 root=$(cd "$(dirname "$0")/../.." && pwd)
-out="${RUNNER_TEMP:-/tmp}/measure-$part"
-mkdir -p "$out/cases"
+# A directory of this run's own: the tool refuses one that holds anything.
+out=$(mktemp -d "${RUNNER_TEMP:-/tmp}/measure-$part.XXXXXX")
 export MESA_SHADER_CACHE_MAX_SIZE=8G
 start=$(date +%s)
 bash "$root/gpu/ci/software_vulkan.sh"
@@ -46,21 +48,26 @@ echo "--- the measuring tool"
 )
 # The comparator's environment: the comparator from this checkout, NumPy and SciPy.
 uv venv --quiet --python 3.12 "$out/compare-env"
-uv pip install --quiet --python "$out/compare-env/bin/python" numpy scipy "$root/compare"
+uv pip install --quiet --python "$out/compare-env/bin/python" numpy scipy pytest "$root/compare"
 python=$out/compare-env/bin/python
 "$python" -c "import arachne_compare, numpy, scipy; print('comparator', arachne_compare.__file__)"
+echo "--- the comparison's and the summary's own tests"
+"$python" -m pytest -q -p no:cacheprovider "$root/gpu/ci/test_measure.py"
 echo "--- the measurement ($part), $(( $(date +%s) - start ))s in"
 status=0
 "$root/gpu/target/release/examples/drawer_measure" --door software --out "$out/cases" \
   --compare "$python $root/gpu/ci/measure_compare.py" \
   ${official[@]+"${official[@]}"} "$@" || status=$?
 echo "--- the summary, $(( $(date +%s) - start ))s in (the tool exited $status)"
+summary=0
 "$python" "$root/gpu/ci/measure_summary.py" "$out/cases" "$out/measure.json" "$out/measure.md" \
-  --part "$part" --runner "github-hosted ubuntu, $(nproc) CPUs" --seconds "$(( $(date +%s) - start ))"
+  --part "$part" --runner "github-hosted ubuntu, $(nproc) CPUs" --seconds "$(( $(date +%s) - start ))" \
+  || summary=$?
 echo "=== BEGIN measure.md ($part)"
 cat "$out/measure.md"; echo
 echo "=== END measure.md ($part)"
 echo "=== BEGIN measure.json ($part)"
 cat "$out/measure.json"; echo
 echo "=== END measure.json ($part)"
-exit "$status"
+echo "the tool exited $status, the summary $summary"
+[ "$status" -eq 0 ] && [ "$summary" -eq 0 ]

@@ -403,6 +403,12 @@ pub struct Tuning {
     pub undercount: u64,
     /// Each draw's instances and the chunks issued in reverse: the lists arrive in another order.
     pub reverse: bool,
+    /// The per-tile count's pass submitted and waited for alone, its read-back then submitted
+    /// and waited for apart ([`DrawStats::count_pass`], [`DrawStats::count_readback`]).
+    pub split_count: bool,
+    /// Storage bindings (bytes; 0 none) at which the frame's batches are packed again from its
+    /// counts, as the drawer packs them, without drawing ([`DrawStats::binding_batches`]).
+    pub probe_bindings: [u64; 8],
 }
 
 /// What one draw took.
@@ -438,6 +444,17 @@ pub struct DrawStats {
     pub draw: Duration,
     /// The per-tile count's pass and its read-back, within `draw`.
     pub counting: Duration,
+    /// Under [`Tuning::split_count`], `counting` in three: from its start to the pass's
+    /// submission (buffers and bind groups), the pass (submission to completion), and the
+    /// read-back of the counts alone (the copy's submission to the mapped words).
+    pub count_setup: Option<Duration>,
+    pub count_pass: Option<Duration>,
+    pub count_readback: Option<Duration>,
+    /// Under [`Tuning::probe_bindings`]: per binding, its pool's records and the batches the
+    /// frame's counts pack into (whole tiles, a tile past that pool split per pixel); `None`
+    /// where the counts this draw read cannot say (a tile past that pool not counted per pixel,
+    /// or a pixel past it).
+    pub binding_batches: Vec<(u64, u64, Option<u32>)>,
 }
 
 /// A drawn frame: CE's pixel bytes (premultiplied RGBA, rows top first), each pixel's resolve as
@@ -1337,13 +1354,28 @@ impl Drawer {
             .map(|(k, c)| (c.kind, &groups[k], k, instances_of(c, &every[k][..])))
             .collect();
         self.lists_pass(&mut encoder, &draws);
-        let read = self.read(
-            encoder,
-            &[
-                (&counters, 0, tiles as u64 * 8),
-                (&self.control, 0, CONTROL_WORDS as u64 * 4),
-            ],
-        )?;
+        let sources = [
+            (&counters, 0, tiles as u64 * 8),
+            (&self.control, 0, CONTROL_WORDS as u64 * 4),
+        ];
+        let (read, count_setup, count_pass, count_readback) = if self.tuning.split_count {
+            let setup = counting.elapsed();
+            let submitted = Instant::now();
+            let index = self.opened.queue.submit(Some(encoder.finish()));
+            self.opened
+                .device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(index),
+                    timeout: None,
+                })
+                .map_err(device_error)?;
+            let pass = submitted.elapsed();
+            let t = Instant::now();
+            let read = self.read(self.encoder(), &sources)?;
+            (read, Some(setup), Some(pass), Some(t.elapsed()))
+        } else {
+            (self.read(encoder, &sources)?, None, None, None)
+        };
         self.refusal(&read[1], data)?;
         let tile_counts: Vec<u64> = count64(&read[0]).into_iter().map(counted).collect();
         let counted_in = counting.elapsed();
@@ -1353,6 +1385,8 @@ impl Drawer {
             .filter(|&t| tile_counts[t] > pool_records)
             .collect();
         let mut cut: BTreeMap<usize, Vec<(Region, u64)>> = BTreeMap::new();
+        let probing = self.tuning.probe_bindings.iter().any(|&b| b > 0);
+        let mut per_pixel: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
         if !over.is_empty() {
             let mut recount = vec![0u32; tiles];
             for (k, &t) in over.iter().enumerate() {
@@ -1403,6 +1437,9 @@ impl Drawer {
                     .iter()
                     .map(|&n| counted(n))
                     .collect();
+                if probing {
+                    per_pixel.insert(t, counts.clone());
+                }
                 let parts = tiles::split(&grid, grid.tile(t), &counts, pool_records).map_err(|(x, y, n)| {
                     unsupported(format!(
                         "pixel ({x}, {y}) holds {n} fragments, past the {pool_records} the fragment pool holds"
@@ -1420,11 +1457,45 @@ impl Drawer {
             }
         }
 
+        // The batches other bindings would give, packed from the same counts.
+        let mut binding_batches = Vec::new();
+        for binding in self.tuning.probe_bindings.into_iter().filter(|&b| b > 0) {
+            let pool_b = binding / u64::from(self.work_record_bytes());
+            let mut regions_b = Vec::new();
+            let mut known = pool_b > 0;
+            for (t, &n) in tile_counts.iter().enumerate() {
+                if !known {
+                    break;
+                }
+                if n == 0 {
+                    continue;
+                }
+                if n <= pool_b {
+                    regions_b.push((grid.tile(t), n));
+                } else if let Some(Ok(parts)) =
+                    per_pixel.get(&t).map(|c| tiles::split(&grid, grid.tile(t), c, pool_b))
+                {
+                    regions_b.extend(parts);
+                } else {
+                    known = false;
+                }
+            }
+            binding_batches.push((
+                binding,
+                pool_b,
+                known.then(|| tiles::batches(&regions_b, pool_b).len() as u32),
+            ));
+        }
+
         // Rounds of batches: as many of the batches left as one round's buffers fit
         // ([`Drawer::round`]), the batches a round throws away drawn again in a later one.
         let mut stats = DrawStats {
             split_tiles: over.len() as u32,
             counting: counted_in,
+            count_setup,
+            count_pass,
+            count_readback,
+            binding_batches,
             pool_records,
             record_bytes: self.arm.record_bytes(),
             chunks: tables.chunks.len() as u32,

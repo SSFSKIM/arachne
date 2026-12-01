@@ -314,6 +314,43 @@ fn request(door: Door) -> Result<Opened, NoGpu> {
     }
 }
 
+/// A device of its own on the adapter `door` opens, for a measurement that needs a feature outside
+/// WebGPU's core (`bench` only, never a drawer's or a compositor's device): the adapter's own
+/// limits, and of `wanted` what the adapter offers. Returns the device, its queue, the adapter's
+/// summary and the features granted.
+#[cfg(any(test, feature = "bench"))]
+pub(crate) fn bench_device(
+    door: Door,
+    wanted: wgpu::Features,
+) -> Result<(wgpu::Device, wgpu::Queue, AdapterSummary, wgpu::Features), String> {
+    this_process_owns_vulkan().map_err(|e| e.to_string())?;
+    let adapter = enumerate()
+        .into_iter()
+        .filter_map(|adapter| {
+            door.rank(adapter.get_info().device_type)
+                .map(|rank| (rank, adapter))
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, adapter)| adapter)
+        .ok_or_else(|| format!("no {} for the bench device", door.wanted()))?;
+    let granted = wanted & adapter.features();
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("arachne-gpu bench"),
+        required_features: granted,
+        required_limits: adapter.limits(),
+        experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        memory_hints: wgpu::MemoryHints::Performance,
+        trace: wgpu::Trace::Off,
+    }))
+    .map_err(|e| e.to_string())?;
+    Ok((
+        device,
+        queue,
+        AdapterSummary::of(&adapter.get_info()),
+        granted,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

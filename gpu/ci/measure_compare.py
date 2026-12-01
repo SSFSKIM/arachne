@@ -7,12 +7,23 @@ and for the control, the verdict of ``arachne_compare.compare`` in its two-rende
 (``cross``), the core's frame the reference and the drawer's the candidate, each side's object
 map reduced from its own draw's leaves by :func:`object_map`, one function of plain data, both
 maps complete, no edge budget; the cheap pass's flags; the pixels outside the drawer's flags that
-differ from the core's by more than 1 of 255 in any channel, counted and listed; and the drawer's
-flagged pixels, counted and grouped (8-connected), with the largest group against a cluster.
+differ from the core's by more than 1 of 255 in any channel, counted; and the drawer's flagged
+pixels, counted and grouped (8-connected), with the largest group against a cluster.
+
+Whenever a side has pixels past 1 of 255 or flagged pixels, every one of them is kept, losslessly,
+in ``<case>.<side>.pixels.npz`` (``past_one``: each pixel's index ``y * width + x``, its widest
+channel gap, the core's and the drawer's bytes; ``flagged``: each flagged pixel's index and its
+flags), named with its count and sha256 in the comparison; for the exact arm and the control,
+whose nonzero lists are not predicted, the file's bytes are carried in the comparison too
+(base64), so a log that prints it maps every pixel. The sides compared are the ones the case's
+record says were drawn, never files found by name, and the comparison carries the record's run.
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import io
 import json
 import sys
 from fractions import Fraction
@@ -37,8 +48,8 @@ LEAF = np.dtype(
 SHOWN, ABOVE, CROSSING = 1, 2, 4
 UNDECIDED, COVERAGE = 1, 2
 NO_BOX = (0, 0, 0, 0)
-#: Pixels apart listed per frame (all are counted).
-LISTED = 500
+#: The sides whose nonzero pixel lists the comparison carries whole.
+CARRIED = ("exact", "control")
 
 
 def object_map(
@@ -147,37 +158,61 @@ def _frame(path: Path, size: tuple[int, int]) -> np.ndarray:
 
 def _apart(
     core: np.ndarray, ours: np.ndarray, flags: np.ndarray, cluster: float
-) -> dict:
+) -> tuple[dict, dict[str, np.ndarray]]:
     """Pixels outside the drawer's flags more than 1 of 255 from the core's; the flagged
-    pixels and their largest 8-connected group.
+    pixels and their largest 8-connected group; and every such pixel, as arrays.
     """
+    width = core.shape[1]
     gap = np.abs(core.astype(np.int16) - ours.astype(np.int16)).max(axis=2)
     flagged = flags != 0
     apart = (gap > 1) & ~flagged
     ys, xs = np.nonzero(apart)
-    listed = [
-        {
-            "x": int(x),
-            "y": int(y),
-            "gap": int(gap[y, x]),
-            "core": core[y, x].tolist(),
-            "drawer": ours[y, x].tolist(),
-        }
-        for y, x in zip(ys[:LISTED], xs[:LISTED], strict=True)
-    ]
+    fys, fxs = np.nonzero(flagged)
+    lists = {
+        "past_one_index": (ys.astype(np.uint64) * width + xs).astype(np.uint32),
+        "past_one_gap": gap[ys, xs].astype(np.uint8),
+        "past_one_core": core[ys, xs],
+        "past_one_drawer": ours[ys, xs],
+        "flagged_index": (fys.astype(np.uint64) * width + fxs).astype(np.uint32),
+        "flagged_flags": flags[fys, fxs].astype(np.uint8),
+    }
     labels, groups = ndimage.label(flagged, structure=np.ones((3, 3), dtype=bool))
     largest = int(np.bincount(labels.ravel())[1:].max()) if groups else 0
     return {
         "widest_gap_unflagged": int(gap[~flagged].max()) if (~flagged).any() else 0,
         "past_one": int(apart.sum()),
-        "past_one_listed": listed,
         "undecided": int(((flags & UNDECIDED) != 0).sum()),
         "coverage": int(((flags & COVERAGE) != 0).sum()),
         "flagged_groups": int(groups),
         "largest_flagged_group": largest,
         "cluster_pixels": cluster,
         "flagged_group_past_cluster": largest > cluster,
+    }, lists
+
+
+def _keep_lists(
+    root: Path, case: str, side: str, pixels: dict, lists: dict[str, np.ndarray]
+) -> dict | None:
+    """Every pixel past 1 of 255 and every flagged pixel of a side, kept losslessly when there
+    are any; what names the file (and, for the carried sides, its bytes).
+    """
+    if not pixels["past_one"] and not len(lists["flagged_index"]):
+        return None
+    buffer = io.BytesIO()
+    np.savez_compressed(buffer, **lists)
+    data = buffer.getvalue()
+    path = root / f"{case}.{side}.pixels.npz"
+    path.write_bytes(data)
+    kept = {
+        "file": path.name,
+        "bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "past_one": int(len(lists["past_one_index"])),
+        "flagged": int(len(lists["flagged_index"])),
     }
+    if side in CARRIED:
+        kept["npz_base64"] = base64.b64encode(data).decode("ascii")
+    return kept
 
 
 def _verdict(
@@ -235,12 +270,15 @@ def main(directory: str, case: str) -> int:
         "size": [width, height],
         "objects": len(core_map.objects),
     }
+    out["run"] = record.get("run")
+    # The sides the record says were drawn (a refused arm has no frame).
+    arms = record.get("arms", {})
     sides = [
         arm
         for arm in ("exact", "approximate")
-        if (root / f"{case}.{arm}.rgba").exists()
+        if arm in arms and "reported" in arms[arm]
     ]
-    if (root / f"{case}.control.rgba").exists():
+    if "stats" in (record.get("control") or {}):
         sides.append("control")
     for side in sides:
         ours = _frame(root / f"{case}.{side}.rgba", size)
@@ -248,7 +286,8 @@ def main(directory: str, case: str) -> int:
         rows = np.fromfile(root / f"{case}.{side}.leaves", dtype=LEAF)
         our_map = object_map(rows, size, held, groups)
         found = _verdict(case, core, ours, core_map, our_map)
-        found["pixels"] = _apart(core, ours, flags, cluster)
+        found["pixels"], lists = _apart(core, ours, flags, cluster)
+        found["pixels"]["lists"] = _keep_lists(root, case, side, found["pixels"], lists)
         out[side] = found
     (root / f"{case}.compare.json").write_text(json.dumps(out, indent=1))
     for side in sides:
