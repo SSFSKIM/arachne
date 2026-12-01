@@ -680,3 +680,40 @@ class WhiteOverAnOffCentreBlackTrapezoid(Scene):
         self.add(ground, black, words("ab", 48).move_to(RIGHT * 5))
         self.wait(0.25)
         sweep()
+
+
+# -- how severe a cover is, by what covers -------------------------------------------
+
+
+class RetrievedBareImageOverText(Scene):
+    """A bare image that carries a sidecar, painted over a text."""
+
+    def construct(self):
+        image = picture(field(120), height=3.0)
+        image.sidecar = {"credit_line": CREDIT, "pixel_size": [160, 90]}
+        self.add(words("underneath", 36), image)
+        self.wait(0.25)
+        sweep()
+
+
+class FilledSquareOverText(Scene):
+    def construct(self):
+        self.add(words("underneath", 36), Square(3.0).set_fill(BLACK, 1.0))
+        self.wait(0.25)
+        sweep()
+
+
+class HoldBareImageParkedOverALabel(Scene):
+    """A bare image comes to rest over a label, stays, then leaves."""
+
+    def construct(self):
+        arm()
+        label = words("underneath", 36)
+        image = picture(field(120), height=3.0).shift(RIGHT * 9)
+        self.add(label, image)
+        self.wait(0.25)
+        self.play(image.animate.shift(LEFT * 9), run_time=0.5)
+        self.wait(1.5)
+        self.play(image.animate.shift(RIGHT * 9), run_time=0.5)
+        self.wait(0.25)
+        sweep()
