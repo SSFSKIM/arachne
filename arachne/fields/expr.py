@@ -631,17 +631,29 @@ def _named(channel: str, node: Expr) -> tuple[tuple[str, Wave], ...]:
 
 
 def _overlap(one: Box | None, other: Box | None) -> Box | None:
-    """Where both boxes are (``None`` is all of space)."""
+    """Where both boxes are (``None`` is all of space): per axis the greater
+    least coordinate, and the lesser greatest with its own face, open where
+    either box's is open at the same coordinate.
+    """
     if one is None or other is None:
         return other if one is None else one
     low = tuple(max(a, b) for a, b in zip(one.low, other.low, strict=True))
-    high = tuple(min(a, b) for a, b in zip(one.high, other.high, strict=True))
-    if any(a > b for a, b in zip(low, high, strict=True)):
+    high: list[float] = []
+    shut: list[bool] = []
+    for a, a_open, b, b_open in zip(
+        one.high, one.open_faces, other.high, other.open_faces, strict=True
+    ):
+        high.append(min(a, b))
+        shut.append(a_open if a < b else b_open if b < a else a_open or b_open)
+    if any(
+        lo > hi or (lo == hi and open_)
+        for lo, hi, open_ in zip(low, high, shut, strict=True)
+    ):
         raise ValueError(
             f"The two formulas' domains do not overlap ({one.low} to {one.high},"
             f" {other.low} to {other.high}): their sum has values nowhere."
         )
-    return Box(low, high)
+    return Box(low, tuple(high), tuple(shut))
 
 
 # The source
@@ -712,6 +724,7 @@ class Formula(Source):
         digest.update(b"formula" + bytes([dimension]))
         if box is not None:
             digest.update(struct.pack(f"<{2 * dimension}d", *box.low, *box.high))
+            digest.update(bytes(box.open_faces))
         for (name, expr), (_, spec) in zip(exprs, specs, strict=True):
             for part in (_text(name), _text(spec.rank), _text(spec.unit)):
                 digest.update(part)

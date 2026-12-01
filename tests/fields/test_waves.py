@@ -206,21 +206,102 @@ def test_a_scene_s_subclass_of_a_wave_is_refused():
     assert isinstance(PlaneWave(wavelength=1, speed=1), Wave)
 
 
+_POLARIZED = PlaneWave(wavelength=2, speed=1.5, polarization=UP)
+_RADIAL = RadialWave(wavelength=1, speed=1, falloff="inverse", core=0.2)
+_PACKET = Packet(wavelength=0.5, phase_speed=2, group_speed=1, width=0.4)
+
+
+@pytest.mark.parametrize(
+    ("one", "other"),
+    [
+        (PlaneWave(wavelength=2, speed=1.5), PlaneWave(wavelength=2, speed=1.4)),
+        (PlaneWave(wavelength=2, speed=1.5), PlaneWave(wavelength=1.9, speed=1.5)),
+        (
+            PlaneWave(wavelength=2, speed=1.5),
+            PlaneWave(wavelength=2, speed=1.5, phase=0.1),
+        ),
+        (
+            PlaneWave(wavelength=2, speed=1.5),
+            PlaneWave(wavelength=2, speed=1.5, amplitude=2),
+        ),
+        (
+            PlaneWave(wavelength=2, speed=1.5),
+            PlaneWave(wavelength=2, speed=1.5, direction=UP),
+        ),
+        (_POLARIZED, PlaneWave(wavelength=2, speed=1.5, polarization=(1, 1, 0))),
+        (_RADIAL, RadialWave(wavelength=1, speed=1, falloff="inverse_sqrt", core=0.2)),
+        (_RADIAL, RadialWave(wavelength=1, speed=1, falloff="inverse", core=0.3)),
+        (
+            _RADIAL,
+            RadialWave(wavelength=1, speed=1, falloff="inverse", core=0.2, center=UP),
+        ),
+        (_PACKET, Packet(wavelength=0.5, phase_speed=2, group_speed=1, width=0.5)),
+        (_PACKET, Packet(wavelength=0.5, phase_speed=2, group_speed=0.5, width=0.4)),
+        (
+            StandingWave(wavelength=2, frequency=0.75),
+            StandingWave(wavelength=2, frequency=0.75, phase=0.3),
+        ),
+        (
+            PlaneWave(wavelength=2, speed=1.5),
+            StandingWave(wavelength=2, frequency=0.75),
+        ),
+    ],
+    ids=lambda wave: type(wave).__name__,
+)
+def test_what_changes_a_wave_s_picture_changes_its_formula_s_key(one, other):
+    first, second = _plane(h=one), _plane(h=other)
+    assert first.key != second.key
+    points = [(x, y, 0.0) for x in (-0.7, 0.3, 1.1) for y in (-0.4, 0.6)]
+    assert not np.allclose(
+        _at(first, "h", *points, time=F(1, 5)).values,
+        _at(second, "h", *points, time=F(1, 5)).values,
+    )
+
+
 def test_a_wave_is_a_value_its_formula_is_keyed_by():
     one = PlaneWave(wavelength=2, speed=1.5)
     assert one == PlaneWave(wavelength=2, frequency=0.75)
     assert _plane(h=one).key == _plane(h=PlaneWave(speed=1.5, wavelength=2)).key
-    for other in (
-        PlaneWave(wavelength=2, speed=1.4),
-        PlaneWave(wavelength=2, speed=1.5, phase=0.1),
-        PlaneWave(wavelength=2, speed=1.5, name="a"),
-        PlaneWave(wavelength=2, speed=1.5, direction=UP),
-        StandingWave(wavelength=2, frequency=0.75),
-        RadialWave(wavelength=2, speed=1.5),
-    ):
-        assert _plane(h=other).key != _plane(h=one).key, other
+    assert (
+        _plane(h=one).key != _plane(h=PlaneWave(wavelength=2, speed=1.5, name="a")).key
+    )
     with pytest.raises(AttributeError):
         one.speed = 3  # type: ignore[misc]
+
+
+def test_a_wave_from_a_point_holds_the_power_of_its_falloff():
+    from arachne.fields import waves
+
+    wave = RadialWave(wavelength=1, speed=1, falloff="inverse")
+    assert wave.power == 1.0
+    with pytest.raises(TypeError):
+        waves.FALLOFFS["inverse"] = 3.0  # type: ignore[index]
+    assert _at(_plane(p=wave), "p", (3, 4, 0)).values[0] == pytest.approx(
+        math.cos(TAU * 5) / math.sqrt(25.01), abs=1e-14
+    )
+
+
+def test_numbers_derived_from_a_declaration_are_finite_and_above_0():
+    with pytest.raises(ValueError, match="speed"):
+        PlaneWave(wavelength=1e-200, frequency=1e-200)
+    with pytest.raises(ValueError, match="frequency"):
+        PlaneWave(wavelength=1e-300, speed=1e300)
+    with pytest.raises(ValueError, match="wavenumber"):
+        PlaneWave(wavelength=1e-308, frequency=1)
+    with pytest.raises(ValueError, match="frequency"):
+        Packet(wavelength=1e-300, phase_speed=1e300, group_speed=1, width=1)
+    with pytest.raises(ValueError, match="core"):
+        RadialWave(wavelength=1, speed=1, core=1e-200)
+    with pytest.raises(ValueError, match="width"):
+        Packet(wavelength=1, phase_speed=1, group_speed=1, width=1e-200)
+
+
+def test_a_direction_of_any_size_is_made_a_unit_vector():
+    for scale in (1e-300, 1e300):
+        wave = PlaneWave(wavelength=1, speed=1, direction=(3 * scale, 4 * scale, 0))
+        assert wave.direction == pytest.approx((0.6, 0.8, 0.0), abs=1e-15)
+    huge = PlaneWave(wavelength=1, speed=1, polarization=(1e308, 1e308, 0))
+    assert huge.polarization == pytest.approx((2**-0.5, 2**-0.5, 0.0), abs=1e-15)
 
 
 # Lengths a drawing samples by
@@ -270,6 +351,26 @@ def test_a_sum_of_formulas_keeps_the_overlap_of_their_domains():
     assert found.inside.tolist() == [True, False]
     with pytest.raises(ValueError, match="overlap"):
         _ = a + _plane(h=X, domain=((5, 6), (0, 1)))
+
+
+def test_a_sum_keeps_a_face_its_parts_leave_open():
+    from arachne.fields.source import Box
+
+    shut = _plane(h=X, domain=((-2, 2), (-2, 3)))
+    half_open = _plane(h=X, domain=Box((-1, -1), (2, 1), open_high=True))
+    total = half_open + shut
+    # x ends at 2 in both, open in one: open. y ends at 1, open, before 3.
+    assert total.domain().open_high == (True, True)
+    found = _at(total, "h", (2, 0, 0), (1.999, 0, 0), (0, 1, 0), (0, 0.999, 0))
+    assert found.inside.tolist() == [False, True, False, True]
+    # Mixed: x ends at 1.5 shut, before 2 open; y at 1, open.
+    total = half_open + _plane(h=X, domain=((-2, 1.5), (-2, 3)))
+    assert total.domain().open_high == (False, True)
+    found = _at(total, "h", (1.5, 0, 0), (0, 1, 0))
+    assert found.inside.tolist() == [True, False]
+    assert total.key != (shut + _plane(h=X, domain=((-1, 2), (-1, 1)))).key
+    with pytest.raises(ValueError, match="overlap"):
+        _ = half_open + _plane(h=X, domain=((2, 3), (0, 1)))
 
 
 def test_sources_that_do_not_match_do_not_add():
@@ -362,6 +463,18 @@ def test_a_sum_reports_its_parts_speeds_under_their_names_and_none_of_its_own(sp
     assert found["field.w1.wavelength"] == (0.4, "u")
     # A drawing of a field with no wave reports no speed.
     assert not any("speed" in name for name in _quantities(speeds, "still"))
+
+
+def test_a_drawing_reports_the_waves_of_its_own_channel_only(speeds):
+    first = _quantities(speeds, "first")
+    second = _quantities(speeds, "second")
+    assert not any("alpha" in name or "beta" in name for name in (*first, *second))
+    assert first["field.phase_speed"] == (2.0, "u/s")
+    assert first["field.wavelength"] == (1.0, "u")
+    assert first["field.frequency"] == (2.0, "1/s")
+    assert second["field.phase_speed"] == (1.5, "u/s")
+    assert second["field.wavelength"] == (0.5, "u")
+    assert second["field.frequency"] == (3.0, "1/s")
 
 
 def test_query_on_a_sum_is_the_sum_of_query_on_its_parts(speeds):

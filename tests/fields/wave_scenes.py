@@ -29,8 +29,9 @@ def _height(wave) -> Formula:
 
 class Speeds(Scene):
     """Pictures of a travelling wave, a standing wave, a packet, a wave from
-    a point, two waves from points and their sum, and a formula with no
-    wave, each eight by four cells over 2 by 1 units; for 2 s.
+    a point, two waves from points and their sum, a formula with no wave,
+    and each channel of a formula with a named wave in each of two
+    channels; each eight by four cells over 2 by 1 units; for 2 s.
     """
 
     def construct(self):
@@ -47,7 +48,16 @@ class Speeds(Scene):
         right = picture(_height(RIGHT_RIPPLE))
         pair = picture(_height(LEFT_RIPPLE) + _height(RIGHT_RIPPLE))
         still = picture(_height(sin(X - T)))
+        both = Formula(
+            dimension=2,
+            a=PlaneWave(wavelength=1, speed=2, name="alpha"),
+            b=RadialWave(wavelength=0.5, frequency=3, name="beta"),
+            units={"a": "u", "b": "u"},
+        )
+        first = FieldPicture(both, "a", (-1, 1), (-0.5, 0.5), resolution=(8, 4))
+        second = FieldPicture(both, "b", (-1, 1), (-0.5, 0.5), resolution=(8, 4))
         self.add(travelling, standing, packet, ripple, left, right, pair, still)
+        self.add(first, second)
         self.wait(2)
 
 

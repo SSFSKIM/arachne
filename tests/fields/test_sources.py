@@ -491,7 +491,7 @@ def test_a_vector_in_the_plane_stored_with_a_third_component_has_it_0():
 def test_a_grid_read_nearest_has_no_value_on_its_upper_edge():
     source = array_grid(interpolation="nearest")
     domain = source.domain()
-    assert domain.open_high
+    assert domain.open_high == (True, True)
     # The upper edges, x 0.75 and y 1.125, read the cell past the last.
     edges = np.array([(-1.25, 0.375), (0.75, 1.0), (0.0, 1.125), (0.7499, 1.1249)])
     reading = _at(source, "level", *edges)

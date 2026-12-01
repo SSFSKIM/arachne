@@ -30,7 +30,9 @@ the wave's direction (outward, for a wave from a point). A wave's three
 speeds are those of :attr:`~.Wave.phase_speed` (its crests),
 :attr:`~.Wave.group_speed` (its envelope) and :attr:`~.Wave.peak_speed` (its
 largest displacement); a standing wave's group and peak speeds are 0, its
-phase speed that of the waves it is the sum of.
+phase speed that of the waves it is the sum of. A wave from a point's peak
+speed is its phase fronts' speed by convention: with a falloff, its largest
+displacement moves only about at it.
 
 ``name`` names a wave's speeds when a channel holds several
 (``field.<name>.phase_speed``); a wave left unnamed is ``w`` and its place
@@ -47,6 +49,7 @@ import struct
 from collections.abc import Mapping
 from dataclasses import dataclass
 from numbers import Real
+from types import MappingProxyType
 from typing import Any
 
 import numpy as np
@@ -59,8 +62,11 @@ TAU = 2 * math.pi
 #: A wave's name: one segment of a quantity's name.
 _NAME = re.compile(r"[A-Za-z0-9_-]+")
 
-#: How a wave from a point falls off with distance, as a power of it.
-FALLOFFS = {"none": 0.0, "inverse_sqrt": 0.5, "inverse": 1.0}
+#: How a wave from a point falls off with distance, as a power of it. A wave
+#: holds the power it resolved, so nothing done to this table changes it.
+FALLOFFS: Mapping[str, float] = MappingProxyType(
+    {"none": 0.0, "inverse_sqrt": 0.5, "inverse": 1.0}
+)
 
 
 def _number(value: Any, what: str) -> float:
@@ -81,6 +87,34 @@ def _positive(value: Any, what: str) -> float:
     return found
 
 
+def _derived(value: float, what: str) -> float:
+    """``value``, a number computed from a wave's declared ones, which must
+    be finite and above 0 (too large or too small a declaration is refused).
+    """
+    if not (math.isfinite(value) and value > 0):
+        raise ValueError(
+            f"{what} comes to {value!r} from the numbers declared: a number"
+            " finite and above 0 is needed; declare numbers nearer each other's scale."
+        )
+    return value
+
+
+def _length(value: Any, what: str) -> float:
+    """``value``, a length above 0 whose square is too (it divides)."""
+    found = _positive(value, what)
+    if found * found == 0:
+        raise ValueError(f"{what} is too small: its square is 0, not {value!r}.")
+    return found
+
+
+def _rates(wavelength: float, frequency: float, what: str) -> None:
+    """Refuse a wavelength and frequency whose wavenumber or angular
+    frequency would not be finite.
+    """
+    _derived(TAU / wavelength, f"{what}'s wavenumber")
+    _derived(TAU * frequency, f"{what}'s angular frequency")
+
+
 def _point(value: Any, what: str) -> tuple[float, float, float]:
     """``value``, two or three finite numbers, as three."""
     array = np.asarray(value, dtype=float).ravel()
@@ -95,10 +129,13 @@ def _point(value: Any, what: str) -> tuple[float, float, float]:
 def _unit(value: Any, what: str) -> tuple[float, float, float]:
     """``value``, a vector that is not 0, scaled to length 1."""
     vector = np.array(_point(value, what))
-    length = float(np.linalg.norm(vector))
-    if length == 0:
+    largest = float(np.max(np.abs(vector)))
+    if largest == 0:
         raise ValueError(f"A {what} is a vector that is not 0.")
-    x, y, z = (float(v) + 0.0 for v in vector / length)
+    # Scaled by its largest component first, so neither a huge vector
+    # overflows nor a tiny one underflows on the way to length 1.
+    vector = vector / largest
+    x, y, z = (float(v) + 0.0 for v in vector / np.linalg.norm(vector))
     return (x, y, z)
 
 
@@ -141,15 +178,17 @@ def _declared(
                 f"A wave of wavelength {lam:g} and frequency {f:g} has speed"
                 f" {lam * f:g}, not speed {v:g}: declare two of the three."
             )
-        return lam, f, v
-    if "speed" not in numbers:
+    elif "speed" not in numbers:
         lam, f = numbers["wavelength"], numbers["frequency"]
-        return lam, f, lam * f
-    if "frequency" not in numbers:
+        v = _derived(lam * f, "A wave's speed")
+    elif "frequency" not in numbers:
         lam, v = numbers["wavelength"], numbers["speed"]
-        return lam, v / lam, v
-    f, v = numbers["frequency"], numbers["speed"]
-    return v / f, f, v
+        f = _derived(v / lam, "A wave's frequency")
+    else:
+        f, v = numbers["frequency"], numbers["speed"]
+        lam = _derived(v / f, "A wave's wavelength")
+    _rates(lam, f, "A wave")
+    return lam, f, v
 
 
 def _pack(*numbers: float) -> bytes:
@@ -296,6 +335,9 @@ class RadialWave(Wave):
     core: float
     name: str | None
     rank: str
+    #: The power of ``rho`` its amplitude falls as: ``falloff``'s, resolved
+    #: when it is made.
+    power: float
 
     def __init__(
         self,
@@ -325,9 +367,10 @@ class RadialWave(Wave):
             amplitude=_number(amplitude, "An amplitude"),
             phase=_number(phase, "A phase"),
             falloff=str(falloff),
-            core=_positive(core, "A wave's core"),
+            core=_length(core, "A wave's core"),
             name=_name(name),
             rank="scalar",
+            power=float(FALLOFFS[falloff]),
         )
 
     @property
@@ -340,6 +383,11 @@ class RadialWave(Wave):
 
     @property
     def peak_speed(self) -> float:
+        """The speed of its phase fronts outward, by convention: with no
+        falloff its crests move at it exactly; with a falloff the largest
+        displacement along a ray moves only about at it, since the amplitude
+        falls as the crest moves out.
+        """
         return self.speed
 
     def _values(self, env: Mapping[str, Any]) -> np.ndarray:
@@ -350,9 +398,8 @@ class RadialWave(Wave):
             - TAU * self.frequency * env["T"]
             + self.phase
         )
-        power = FALLOFFS[self.falloff]
-        if power:
-            found = found / (square + self.core**2) ** (power / 2)
+        if self.power:
+            found = found / (square + self.core**2) ** (self.power / 2)
         return found
 
     def _bytes(self) -> bytes:
@@ -364,6 +411,7 @@ class RadialWave(Wave):
             self.amplitude,
             self.phase,
             self.core,
+            self.power,
         )
         return _pack(*numbers) + _text(self.falloff) + _named(self.name)
 
@@ -510,14 +558,16 @@ class Packet(Wave):
             wavelength=_positive(wavelength, "A wave's wavelength"),
             phase_speed=_positive(phase_speed, "A packet's phase speed"),
             group_speed=_number(group_speed, "A packet's group speed"),
-            width=_positive(width, "A packet's width"),
+            width=_length(width, "A packet's width"),
             direction=_unit(direction, "direction"),
             amplitude=_number(amplitude, "An amplitude"),
             center=_point(center, "A centre"),
             name=_name(name),
             rank="scalar",
         )
-        _set(self, frequency=self.phase_speed / self.wavelength)
+        frequency = _derived(self.phase_speed / self.wavelength, "A packet's frequency")
+        _rates(self.wavelength, frequency, "A packet")
+        _set(self, frequency=frequency)
 
     @property
     def peak_speed(self) -> float:
