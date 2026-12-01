@@ -281,14 +281,14 @@ def _fix(detail: Mapping[str, object]) -> str:
     return line
 
 
-def _flow_message(found: BakeFinding, fluid: str, t: Fraction) -> str:
+def _flow_message(found: BakeFinding, fluid: str, t: Fraction | None) -> str:
     """What a flow's finding says: its signal, its value and limit, and
     when, a finding of the flow's lead before the first row it is kept at.
     """
     detail = found.detail
     tick = detail.get("tick")
-    shown = math.floor(t * TICK_RATE)
-    if isinstance(tick, int) and tick < shown:
+    shown = None if t is None else math.floor(t * TICK_RATE)
+    if isinstance(tick, int) and shown is not None and tick < shown:
         at = (
             f"in its lead, {shown - tick} ticks before its first row (tick"
             f" {shown}), the largest the lead saw"
@@ -309,7 +309,9 @@ def _flow_message(found: BakeFinding, fluid: str, t: Fraction) -> str:
     )
 
 
-def _message(found: BakeFinding, things: Sequence[FindingObject], t: Fraction) -> str:
+def _message(
+    found: BakeFinding, things: Sequence[FindingObject], t: Fraction | None = None
+) -> str:
     detail = found.detail
     if str(detail.get("signal")).startswith("flow_"):
         return _flow_message(found, things[0].id, t)

@@ -537,6 +537,11 @@ def test_the_committed_scene_bakes_its_committed_digests():
     assert not found, fluid_determinism.report(case, found)
 
 
+def test_the_committed_scene_finds_what_is_committed():
+    (flow,) = fluid_determinism.bake("LiteralFlow")["worlds"]
+    assert flow["found"] == fluid_determinism.FOUND[("LiteralFlow", "flow")]
+
+
 def test_the_flow_digest_is_the_crate_s_flow_bytes():
     """The rule the probe's line is read by: the SHA-256 of the crate's
     ``flow_bytes``, which the digest recomputes from a bake's rows.

@@ -337,10 +337,10 @@ class Fluid(Mobject):
         length: float,
         duration: float,
         lead: float = 0.0,
-        left: Any = None,
-        right: Any = None,
-        bottom: Any = None,
-        top: Any = None,
+        left: Any = Wall(),
+        right: Any = Wall(),
+        bottom: Any = Wall(),
+        top: Any = Wall(),
         speed_limit: float | None = None,
         velocity: Any = None,
         dimension: int = 2,
@@ -792,8 +792,6 @@ def _side(
     given: Any, name: str, x: tuple[float, float], y: tuple[float, float]
 ) -> tuple[Any, ...]:
     """The side ``name`` as the declaration holds it."""
-    if given is None:
-        given = Wall()
     what = f"The fluid's {name} side"
     if isinstance(given, Wall):
         return ("wall", stored(given.speed, f"{what}'s speed"))
