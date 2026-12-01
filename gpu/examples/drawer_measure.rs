@@ -1186,6 +1186,8 @@ fn run() -> Result<(), String> {
     let mut run = Run { o, drawers: HashMap::new(), written: Vec::new() };
     // The pin before anything is drawn: the device a first drawer opens (its pipelines are made
     // here, once for the process: on a software adapter that is Mesa's compile of every shader).
+    let expect_revision = run.o.expect_revision.clone();
+    let admitted = run.o.admitted.clone();
     let t = Instant::now();
     let first = run.drawer(W, H)?;
     let opened = t.elapsed();
@@ -1195,12 +1197,12 @@ fn run() -> Result<(), String> {
     println!("BUILT AT: {built_at}");
     println!("DEVICE:\n{}", first.report());
     println!("pipelines made in {:.1}s", secs(opened));
-    if let Some(want) = &run.o.expect_revision
+    if let Some(want) = &expect_revision
         && want != built_at
     {
         return Err(format!("built at {built_at}, the sitting asked for {want}: refusing"));
     }
-    if let Some(path) = &run.o.admitted {
+    if let Some(path) = &admitted {
         let doc: Value = fs::read_to_string(path)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
