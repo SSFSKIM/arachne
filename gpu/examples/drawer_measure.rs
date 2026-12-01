@@ -40,9 +40,11 @@
 //! resolve's loop bound against the rule that sets it (`arachne_gpu::drawer::LOOP_BOUND`): one
 //! tile drawn whole with every pixel at the ordinary depth, and for each of `--bound-depths` the
 //! same tile with one pixel at that depth and that pixel alone; at the bound also the pixel's
-//! planes a few steps of the plane grid apart, and fanned about its centre so that its orders
-//! cycle (the rank's and the leaves' slow paths). Each bound case also times the reported draw
-//! (the leaves). `--depth-probe` gives each official frame the exact arm drew a synthetic depth
+//! planes a few steps of the plane grid apart, fanned about its centre so that its leaves meet a
+//! crossing (the leaves' rank through cycles), and laid over one order point each so that its
+//! orders are weak and no one order (the rank's pick loop run to its end, in the colour and the
+//! leaves, and the leaves' placement). Each bound case also times the reported draw (the leaves),
+//! and reports what its deep pixel's ranks did, counted from a traced draw outside the timed ones. `--depth-probe` gives each official frame the exact arm drew a synthetic depth
 //! probe: one see-through pixel of the frame's deepest count drawn alone in a tile, beside the
 //! same draw of one fragment (a reference draw). It is not the frame's own deepest pixel, whose
 //! resolve is not timed apart.
@@ -54,6 +56,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use arachne_core::composite::SAMPLE_OFFSETS;
 use arachne_core::depth::PLANE_GRID;
 use arachne_core::prepared::PreparedData;
 use arachne_core::probes;
@@ -666,6 +669,27 @@ impl Run {
                 Some(json!({"x": x, "y": y, "core_leaves": leaves, "resolve": drawn.resolves[p],
                             "crossing": crossing}))
             }).flatten();
+            // What the deep pixel's own resolve did in its ranks, from a traced draw outside the
+            // timed ones: which of the rank's paths the case reaches, counted.
+            let mut deep_pixel = deep_pixel;
+            if let Some(deep) = deep_pixel.as_mut()
+                && let (Some(x), Some(y)) = (deep["x"].as_u64(), deep["y"].as_u64())
+            {
+                let (x, y) = (x as u32, y as u32);
+                match drawer.draw_resolve_traced(&data, [x, y, x + 1, y + 1]) {
+                    Ok((_, traced)) => {
+                        if let Some(t) = traced.get(&(x, y)) {
+                            let r = t.rank;
+                            deep["rank"] = json!({"calls": r.calls, "one_order": r.one_order,
+                                                  "picks": r.picks, "scans": r.scans,
+                                                  "fallbacks": r.fallbacks,
+                                                  "cycle_exits": r.cycle_exits,
+                                                  "traced_resolve": t.resolve});
+                        }
+                    }
+                    Err(e) => deep["rank"] = json!({"refused": e.to_string()}),
+                }
+            }
             write_bytes(&file(format!("{name}.rgba").as_str()), &drawn.rgba)?;
             write_bytes(&file(format!("{name}.flags").as_str()), &drawn.flags)?;
             write_leaves(&file(format!("{name}.leaves").as_str()), &ours)?;
@@ -1184,10 +1208,18 @@ enum Deep {
     /// the 32-bit tier leaves open (some of them, not every one).
     Near,
     /// Each through the pixel's centre at one depth, tilted toward its own direction of a full
-    /// turn: at each order point one order, but the pairs' orders over the pixel (by the order
-    /// points each is in front at) cycle, so the pixel's rank breaks strong cycles and its leaves
-    /// meet a crossing.
+    /// turn: at each order point one order, but the order points each pair is in front at
+    /// disagree, so its leaves meet a crossing (and their placement loop is skipped); the pixel's
+    /// rank in the colour stops at its first strong cycle.
     Fan,
+    /// Each over one order point alone, in runs of consecutive draw order per point, nearer the
+    /// later drawn, but for one triple whose depth goes against the draw order: two fragments
+    /// share no order point, so their order is weak (the later drawn in front), and the triple
+    /// makes the pixel's orders no one order, with no strong cycle. The rank's pick loop then runs
+    /// to the end, each candidate's scan finding its blocker (a later fragment of its own point)
+    /// late in what is left: cubic, without the early exit of a strong cycle; the leaves' rank and
+    /// placement likewise, with no crossing.
+    Weak,
 }
 
 /// One tile's frame, seen from straight above: `ordinary` see-through triangles at parallel
@@ -1230,6 +1262,9 @@ fn deep_pixel(ordinary: u32, deep: u32, kind: Deep) -> Result<Stream, String> {
         let depth = |dx: f64, dy: f64| match kind {
             // A slope of 0.05 world units a pixel, toward the triangle's own direction.
             Deep::Fan => 0.05 * (c * dx + s * dy),
+            // Nearer the later drawn (the camera looks down from +z), but the first of the triple
+            // nearer than its third.
+            Deep::Weak => -0.4 + 0.8 * if i == 0 { 2.5 } else { f64::from(i) } / f64::from(deep.max(1)),
             _ => -0.9 + step * f64::from(i),
         };
         let at = |dx: f64, dy: f64| {
@@ -1239,6 +1274,14 @@ fn deep_pixel(ordinary: u32, deep: u32, kind: Deep) -> Result<Stream, String> {
         };
         let corners = match kind {
             Deep::Fan => [at(-0.48, -0.48), at(0.48, -0.48), at(0.0, 0.48)],
+            Deep::Weak => {
+                // Order point `p` at (offset + 1/2) / 16 of a pixel from its centre, y down
+                // (`composite::SAMPLE_OFFSETS`); `at` takes y up.
+                let p = weak_point(i, deep);
+                let o = SAMPLE_OFFSETS[p];
+                let (ox, oy) = ((f64::from(o[0]) + 0.5) / 16.0, -(f64::from(o[1]) + 0.5) / 16.0);
+                [at(ox - 0.04, oy - 0.03), at(ox + 0.04, oy - 0.03), at(ox, oy + 0.04)]
+            }
             _ => [at(-0.4, -0.35), at(0.4, -0.35), at(0.0, 0.45)],
         };
         let slot = items.len() as u32 + 1;
@@ -1247,11 +1290,21 @@ fn deep_pixel(ordinary: u32, deep: u32, kind: Deep) -> Result<Stream, String> {
     stream_of(view, &items)
 }
 
+/// `Deep::Weak`'s order point for its `i`-th of `count` fragments: the triple first (points 15,
+/// 14, 15), then runs of consecutive fragments, one run a point.
+fn weak_point(i: u32, count: u32) -> usize {
+    match i {
+        0 | 2 => 15,
+        1 => 14,
+        _ => ((i - 3) as usize * 16) / (count.max(4) - 3) as usize,
+    }
+}
+
 /// The loop bound's price: the ordinary tile (every pixel at [`ORDINARY_DEPTH`]); for each depth
 /// of `--bound-depths`, the same tile with one pixel at that depth (`tile-deep-<d>`) and that
 /// pixel alone (`pixel-alone-<d>`); and at the bound, the deep pixel's planes a few steps of the
-/// plane grid apart (`tile-deep-near-<N>`), and fanned so that its orders cycle, in the tile and
-/// alone (`tile-deep-fan-<N>`, `pixel-alone-fan-<N>`).
+/// plane grid apart (`tile-deep-near-<N>`), fanned (`tile-deep-fan-<N>`, `pixel-alone-fan-<N>`)
+/// and weak (`tile-deep-weak-<N>`, `pixel-alone-weak-<N>`): see [`Deep`].
 fn bound_cost(depths: &[u32]) -> Result<Vec<(String, Stream)>, String> {
     use arachne_gpu::drawer::{LOOP_BOUND, ORDINARY_DEPTH};
     let mut out = vec![("tile-ordinary".to_string(), deep_pixel(ORDINARY_DEPTH, 0, Deep::Apart)?)];
@@ -1265,6 +1318,8 @@ fn bound_cost(depths: &[u32]) -> Result<Vec<(String, Stream)>, String> {
     out.push((format!("tile-deep-near-{n}"), deep_pixel(ORDINARY_DEPTH, extra, Deep::Near)?));
     out.push((format!("tile-deep-fan-{n}"), deep_pixel(ORDINARY_DEPTH, extra, Deep::Fan)?));
     out.push((format!("pixel-alone-fan-{n}"), deep_pixel(0, n, Deep::Fan)?));
+    out.push((format!("tile-deep-weak-{n}"), deep_pixel(ORDINARY_DEPTH, extra, Deep::Weak)?));
+    out.push((format!("pixel-alone-weak-{n}"), deep_pixel(0, n, Deep::Weak)?));
     Ok(out)
 }
 

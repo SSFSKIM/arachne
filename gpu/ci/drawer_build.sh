@@ -9,6 +9,8 @@ bash "$(dirname "$0")/software_vulkan.sh"
 source "$(dirname "$0")/toolchain.sh"
 export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_INCREMENTAL=0
 export ARACHNE_GPU_TEST_MODE=software
+echo "--- the measurement's A/B pairing (gpu/ci/measure_ab.py)"
+python3 ci/test_measure_ab.py
 echo "--- the GPU crate (gpu/)"
 cargo test --release --locked --no-fail-fast -- --nocapture
 echo "--- the Python feature builds (the binding's matches over the crate's errors)"

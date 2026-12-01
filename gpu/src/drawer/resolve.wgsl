@@ -71,9 +71,10 @@ override STRIDE: u32 = 12u;
 
 // The most fragments one pixel's resolve holds, N, is the drawer's constant (`LOOP_BOUND`), set
 // at the top of this module when the drawer builds it. A shader's running time must be bounded,
-// so a pixel holding more is refused by name, with its count: a ruled budget of pair work (the
-// pairs are ordered once each), not a bound on the whole resolve, whose rank and leaves' placement
-// are cubic at worst, as the core's are (the drawer's `LOOP_BOUND`). N bounds no memory of the
+// so a pixel holding more is refused by name, with its count: a ruled budget set by a nominal
+// proxy of pair work (the pairs are ordered once each), not a bound on the whole resolve, whose
+// rank and leaves' placement are cubic at worst, as the core's are (the drawer's `LOOP_BOUND`
+// says which measured case reaches which). N bounds no memory of the
 // invocation's own: every per-fragment value lives in storage, in regions sized per pool record
 // (the scratch, the rows, the fragment slots), and the resolve's private and function memory is
 // the same at any N (the drawer's unit test measures it as naga lays it out). N is even (a trace
@@ -100,7 +101,10 @@ const LEAF_WORDS: u32 = 4u;
 // the order points it covers, its depths' bound and its 16 depths (64-bit); each order point's
 // rank of every fragment covering it, front first, 16 bits each (0xffff past its end); each
 // fragment's rows of the pairwise orders.
-const TRACE_WORDS: u32 = 4u + 38u * N + 8u * N + PAIR_STRIDE * N;
+// Last, RANK_WORDS: what the pixel's own resolve did in `rank` (`rk_*`, below), before the
+// trace's ranks.
+const RANK_WORDS: u32 = 8u;
+const TRACE_WORDS: u32 = 4u + 38u * N + 8u * N + PAIR_STRIDE * N + RANK_WORDS;
 const MODE_LEAVES: u32 = 1u;
 const MODE_TRACE: u32 = 2u;
 const SPLIT: u32 = 0x80000000u;
@@ -161,6 +165,16 @@ var<private> no: u32;
 var<private> nr: u32;
 var<private> ranked_samples: bool;
 var<private> nu: u32;
+// What `rank` did for this pixel, for a trace (the cost of its paths, counted, not timed): its
+// calls; those that found one order; the picks of its pick loop (one a removal); the candidates'
+// scans of what is left (each a pair looked at); the picks through a strong cycle; and the
+// calls that stopped at a strong cycle (`through` false).
+var<private> rk_calls: u32;
+var<private> rk_one: u32;
+var<private> rk_picks: u32;
+var<private> rk_scans: u32;
+var<private> rk_fallbacks: u32;
+var<private> rk_cycle_exits: u32;
 
 // Word `w` of slot `i`.
 fn slot_word(i: u32, w: u32) -> u32 {
@@ -1165,6 +1179,7 @@ fn strong_in(mode: u32, a: u32, b: u32) -> bool {
 // through cycles (`rank_sample`), the one in front of the most left first. Returns 0 one order,
 // 1 weak, 2 strong.
 fn rank(m: u32, mode: u32, through: bool) -> u32 {
+    rk_calls += 1u;
     var len = 0u;
     for (var q = 0u; q < m; q++) {
         let i = lane(RK_IN, q);
@@ -1191,6 +1206,7 @@ fn rank(m: u32, mode: u32, through: bool) -> u32 {
         }
     }
     if (one) {
+        rk_one += 1u;
         return 0u;
     }
     var how = 1u;
@@ -1200,12 +1216,14 @@ fn rank(m: u32, mode: u32, through: bool) -> u32 {
     var left = m;
     var out = 0u;
     while (left > 0u) {
+        rk_picks += 1u;
         var pick = NONE;
         var at = 0u;
         for (var q = 0u; q < left; q++) {
             let i = lane(RK_LEFT, q);
             var free = true;
             for (var r = 0u; r < left; r++) {
+                rk_scans += 1u;
                 let j = lane(RK_LEFT, r);
                 if (j != i && strong_in(mode, j, i) && front_in(mode, j, i)) {
                     free = false;
@@ -1219,14 +1237,17 @@ fn rank(m: u32, mode: u32, through: bool) -> u32 {
         }
         if (pick == NONE) {
             if (!through) {
+                rk_cycle_exits += 1u;
                 return 2u;
             }
+            rk_fallbacks += 1u;
             how = 2u;
             var best = 0u;
             for (var q = 0u; q < left; q++) {
                 let i = lane(RK_LEFT, q);
                 var wins = 0u;
                 for (var r = 0u; r < left; r++) {
+                    rk_scans += 1u;
                     let j = lane(RK_LEFT, r);
                     if (j != i && front_in(mode, i, j)) {
                         wins += 1u;
@@ -1764,6 +1785,13 @@ fn trace(code: u32) {
     out[base + 1u] = code;
     out[base + 2u] = select(0u, 1u, flat && n > 1u);
     out[base + 3u] = 0u;
+    let rk = base + TRACE_WORDS - RANK_WORDS;
+    out[rk] = rk_calls;
+    out[rk + 1u] = rk_one;
+    out[rk + 2u] = rk_picks;
+    out[rk + 3u] = rk_scans;
+    out[rk + 4u] = rk_fallbacks;
+    out[rk + 5u] = rk_cycle_exits;
     for (var i = 0u; i < n; i++) {
         let w = base + 4u + i * 38u;
         out[w] = fr_order(i);
@@ -1923,6 +1951,12 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
         discard;
     }
     fbase = P.frag_at + first * FRAG_WORDS;
+    rk_calls = 0u;
+    rk_one = 0u;
+    rk_picks = 0u;
+    rk_scans = 0u;
+    rk_fallbacks = 0u;
+    rk_cycle_exits = 0u;
     pxu = x;
     pyu = y;
     let tracing = P.mode == MODE_TRACE && x >= P.wx0 && x < P.wx1 && y >= P.wy0 && y < P.wy1;

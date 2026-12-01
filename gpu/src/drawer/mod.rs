@@ -72,14 +72,19 @@ fn resolve_source(n: u32) -> String {
 
 /// The most fragments one pixel's resolve holds (`resolve.wgsl`'s `N`, which the drawer sets
 /// from this constant when it builds the resolve). A shader's running time must be bounded, so a
-/// pixel holding more is refused by name, with its count. The bound is a ruled budget of pair
-/// work, not a device limit and not a scene's number: one pixel of `N` fragments has as many
-/// pairs to order as a tile of `TILE x TILE` pixels of [`ORDINARY_DEPTH`] has in all, `N^2 =
-/// TILE^2 * ORDINARY_DEPTH^2`, that is `N = TILE * ORDINARY_DEPTH`. It does not bound the
-/// resolve's whole work by a square: the rank (`order::ranked` where weak orders yield or a strong
-/// cycle is broken) rescans what is left at each pick, and the reported draw's placement of leaves
-/// rescans the unplaced at each placement, so both are cubic at worst, as the core's are; the
-/// measurement times a pixel that takes those paths (`drawer_measure --bound-cost`, the fan).
+/// pixel holding more is refused by name, with its count. The bound is a ruled budget, not a
+/// device limit and not a scene's number, set by a nominal proxy of pair work: `N^2 <= TILE^2 *
+/// ORDINARY_DEPTH^2`, that is `N = TILE * ORDINARY_DEPTH`, which sets one pixel's ordered pairs
+/// near a whole tile's at the ordinary depth (130,816 unordered pairs at 512 against 114,688 for
+/// 64 x 64 pixels of 8). It does not bound the resolve's whole work by a square: the rank
+/// (`order::ranked`, where the pixel's orders are no one order) rescans what is left at each pick,
+/// and the reported draw's placement of leaves rescans the unplaced at each placement, so both are
+/// cubic at worst, as the core's are. The measurement's deep cases reach different paths
+/// (`drawer_measure --bound-cost`, each case's rank counted from a trace): the weak one runs the
+/// rank's pick loop to its end in the colour and in the leaves, and the leaves' placement; the
+/// fan stops the colour's rank at its first strong cycle, breaks cycles only in the leaves' rank,
+/// and skips their placement (a crossing); the deep pixel of one order takes neither pick loop
+/// and runs the leaves' placement.
 /// Nothing the resolve keeps per fragment is in its private or function memory (it is all in
 /// storage, per pool record), so the bound sizes no invocation's memory; it sizes the pool
 /// record's scratch ([`SCRATCH_WORDS`]), which a larger bound makes fewer.
@@ -118,7 +123,9 @@ const FRAG_WORDS: u32 = 16;
 pub const TABLE_CHUNKS: u32 = 4;
 /// One reported leaf's words, and one traced pixel's (`resolve.wgsl`'s `TRACE_WORDS`).
 const LEAF_WORDS: u32 = 4;
-const TRACE_WORDS: u32 = 4 + 38 * LOOP_BOUND + 8 * LOOP_BOUND + 2 * ROW_WORDS * LOOP_BOUND;
+const RANK_WORDS: u32 = 8;
+const TRACE_WORDS: u32 =
+    4 + 38 * LOOP_BOUND + 8 * LOOP_BOUND + 2 * ROW_WORDS * LOOP_BOUND + RANK_WORDS;
 /// The most pixels one [`Drawer::draw_resolve_traced`] window holds.
 pub const MOST_TRACED: u32 = 64;
 /// The most edges of one path layer spanning one interval of a row of the core's cover that the
@@ -525,6 +532,23 @@ pub struct TracedPixel {
     /// Each pair `a < b`: the one in front at the pixel (`None`: neither), and whether depth
     /// decided it (`Pixel::pairs`).
     pub pairs: Vec<(usize, usize, Option<usize>, bool)>,
+    /// What the pixel's own resolve did in its ranks (`order::ranked`'s port), counted: the
+    /// calls; those that found one order; the picks of the pick loop, one a removal; the pairs
+    /// its candidates' scans of what was left looked at; the picks through a strong cycle; the
+    /// calls that stopped at a strong cycle. The trace's own ranks are not counted.
+    pub rank: RankCounts,
+}
+
+/// [`TracedPixel::rank`].
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RankCounts {
+    pub calls: u32,
+    pub one_order: u32,
+    pub picks: u32,
+    pub scans: u32,
+    pub fallbacks: u32,
+    pub cycle_exits: u32,
 }
 
 /// One fragment as a pixel's list holds it: for the tests that compare lists with the core's.
@@ -632,6 +656,17 @@ fn traced_pixels(words: &[u32], win: [u32; 4]) -> BTreeMap<(u32, u32), TracedPix
                     err,
                     samples,
                     pairs,
+                    rank: {
+                        let r = &t[t.len() - RANK_WORDS as usize..];
+                        RankCounts {
+                            calls: r[0],
+                            one_order: r[1],
+                            picks: r[2],
+                            scans: r[3],
+                            fallbacks: r[4],
+                            cycle_exits: r[5],
+                        }
+                    },
                 },
             );
         }
@@ -1927,6 +1962,7 @@ mod tests {
         assert_eq!(constant(&resolve, "TABLE_CHUNKS"), TABLE_CHUNKS);
         assert_eq!(constant(&resolve, "LEAF_WORDS"), LEAF_WORDS);
         assert_eq!(constant(&resolve, "TRACE_WORDS"), TRACE_WORDS);
+        assert_eq!(constant(&resolve, "RANK_WORDS"), RANK_WORDS);
         assert_eq!(constant(&resolve, "MODE_LEAVES"), MODE_LEAVES);
         assert_eq!(constant(&resolve, "MODE_TRACE"), MODE_TRACE);
         assert_eq!(constant(&resolve, "ERROR_LEAVES"), ERROR_LEAVES);

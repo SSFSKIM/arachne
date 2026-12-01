@@ -437,6 +437,15 @@ def _brief(found: dict | None) -> dict | None:
     return brief
 
 
+def _ranks(rank: dict | None) -> str:
+    if not rank:
+        return "-"
+    if "refused" in rank:
+        return f"refused: {rank['refused']}"
+    keys = ("calls", "one_order", "picks", "scans", "fallbacks", "cycle_exits")
+    return ", ".join(str(rank.get(k)) for k in keys)
+
+
 def _fmt(value, digits: int = 3) -> str:
     if value is None:
         return "-"
@@ -555,8 +564,10 @@ def _markdown(out: dict) -> str:
             " draw, which also places the leaves, timed apart).",
             "",
             "| case | frame s | x ordinary | reported draw s | draw s | count pass s (its wait included)"
-            " | fragments | deepest | exact relations | deep pixel: resolve, crossing | verdict | past one | refused |",
-            "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+            " | fragments | deepest | exact relations | deep pixel: resolve, crossing"
+            " | its ranks (traced, untimed): calls, one order, picks, pairs scanned, cycle picks, cycle exits"
+            " | verdict | past one | refused |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
         ]
         for name, row in r["bound"]["rows"].items():
             deep = row.get("deep_pixel") or {}
@@ -564,7 +575,8 @@ def _markdown(out: dict) -> str:
                 f"| {name} | {_fmt(row.get('frame_s'))} | {_fmt(row.get('to_ordinary'), 2)}"
                 f" | {_fmt(row.get('reported_frame_s'))} | {_fmt(row.get('draw_s'))} | {_fmt(row.get('counting_s'))}"
                 f" | {_fmt(row.get('fragments'))} | {_fmt(row.get('deepest'))} | {_fmt(row.get('exact_relations'))}"
-                f" | {_fmt(deep.get('resolve'))}, {_fmt(deep.get('crossing'))} | {_fmt(row.get('verdict'))}"
+                f" | {_fmt(deep.get('resolve'))}, {_fmt(deep.get('crossing'))} | {_ranks(deep.get('rank'))}"
+                f" | {_fmt(row.get('verdict'))}"
                 f" | {_fmt(row.get('past_one'))} | {row.get('refused', '-')} |"
             )
         lines.append("")
