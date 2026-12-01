@@ -83,7 +83,8 @@ class FindingObject:
 
 @dataclass(frozen=True)
 class Finding:
-    """One finding. ``severity`` and ``fix`` default to the code's; ``cls``
+    """One finding. ``severity`` and ``fix`` default to the code's (a
+    severity may also be one the code lowers to, or a note); ``cls``
     is the code's class. ``folded`` holds the look-alikes folded into it,
     each with its own times; a finding they fold into holds over all of
     theirs and its own, which ``own_range`` keeps (``None`` for one that
@@ -107,9 +108,10 @@ class Finding:
         entry = code(self.code)
         if not self.severity:
             object.__setattr__(self, "severity", entry.severity)
-        elif self.severity not in (entry.severity, "note"):
+        elif self.severity not in (entry.severity, *entry.lowered, "note"):
+            allowed = ", ".join((entry.severity, *entry.lowered))
             raise ValueError(
-                f"A {self.code} finding is a {entry.severity}, or a note; not a"
+                f"A {self.code} finding is a {allowed}, or a note; not a"
                 f" {self.severity}."
             )
         if not self.fix:

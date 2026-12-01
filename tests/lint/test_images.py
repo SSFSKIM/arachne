@@ -140,7 +140,7 @@ def test_a_framed_image_parked_off_the_frame_is_excused_by_a_bare_exemption(run)
 
 def test_a_framed_image_painted_over_a_text_covers_it(run):
     [found] = run("FramedOverText").findings
-    assert found.code == "occlusion.glyph"
+    assert (found.code, found.severity) == ("occlusion.glyph", "error")
     assert found.objects[0].label_or_text == "underneath"
     assert found.objects[1].kind == "Framed"
 

@@ -29,9 +29,12 @@ its pixels lay paint over the text's glyphs.
 A contact that overlaps (a stroke whose centre line enters a glyph's ink,
 or anything else past touching) between a text and something drawn after
 its glyphs is ``occlusion.glyph``: a scene's pair does not excuse it, a
-bare exemption does. Any other contact is ``overlap.text`` when a text is
-in it (``gap.text`` when two texts merely sit closer than the declared gap)
-and ``contact.held`` when none is.
+bare exemption does. It is an error, but a warning where what covers is a
+bare image that carries no sidecar (:func:`_unproven`): CE's sweep never
+measured a bare image, so such a cover never failed a render there. Any
+other contact is ``overlap.text`` when a text is in it (``gap.text`` when
+two texts merely sit closer than the declared gap) and ``contact.held``
+when none is.
 
 Under a ThreeDCamera a pair is measured as projected, and a projected
 overlap is a contact only where neither lies wholly in front of the other.
@@ -177,6 +180,7 @@ def _pair(
             f"text {text.object.label_or_text!r} is drawn under"
             f" {_called(over)}, which lies over its glyphs by {depth:.3f} units.",
             {"covered": round(depth, 4)},
+            severity="warning" if _unproven(over) else "",
         )
     if excused or _layered(a, b) or _reads_clean(parts, units, terms, a, b, required):
         return None
@@ -215,10 +219,28 @@ def _finding(
     units: tuple[Measured, Measured],
     message: str,
     detail: dict[str, float],
+    severity: str = "",
 ) -> Finding:
     t = Fraction(parts.t)
     return Finding(
-        code, t, t, tuple(u.object for u in units), message=message, detail=detail
+        code,
+        t,
+        t,
+        tuple(u.object for u in units),
+        message=message,
+        detail=detail,
+        severity=severity,
+    )
+
+
+def _unproven(over: Measured) -> bool:
+    """Whether a cover by ``over`` is a warning: a bare image that carries
+    no sidecar, which CE's sweep never measured and so never failed a render
+    over. A framed image's panel, a retrieved image and any shape cover as
+    an error.
+    """
+    return over.bare and not any(
+        leaf.picture is not None and leaf.picture.retrieved for leaf in over.leaves
     )
 
 

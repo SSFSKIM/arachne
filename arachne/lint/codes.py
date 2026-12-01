@@ -68,8 +68,10 @@ class Code:
     """One lint code: its string, severity, class, meaning and fix, the
     names of the ``detail`` fields its findings may carry (besides
     ``folded``, which a report adds to any finding look-alikes fold into),
-    and whether look-alikes of it fold: a code whose every finding is an
-    event of its own, at a time of its own, never does.
+    whether look-alikes of it fold (a code whose every finding is an event
+    of its own, at a time of its own, never does), and the severities below
+    its own one of its findings may carry instead (``lowered``; any may be a
+    note), where its rule says which of its findings are less sure.
     """
 
     code: str
@@ -79,6 +81,7 @@ class Code:
     fix: str
     detail: tuple[str, ...] = ()
     folds: bool = True
+    lowered: tuple[str, ...] = ()
 
 
 _CLEARANCE = "Clearance"
@@ -125,6 +128,9 @@ _TABLE = (
         "Draw the text after what covers it, raise it in the paint order, or move"
         " the covering shape off it.",
         ("covered", "clock_margin"),
+        # A bare image's cover is a warning: CE's sweep never measured one,
+        # so it never failed a render (:mod:`.rules._pairs`).
+        lowered=("warning",),
     ),
     Code(
         "label.left_behind",
