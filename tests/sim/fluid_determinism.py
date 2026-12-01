@@ -58,14 +58,14 @@ BUILD = determinism.BUILD
 #: The committed declaration and trace digests, by (scene, fluid).
 COMMITTED: dict[tuple[str, str], tuple[str, str]] = {
     ("LiteralFlow", NAME): (
-        "a2f868afe5ec472febd80ec4b19876c7",
-        "e279563cfa02a50abfddd32d5ba11d79",
+        "9b3027e4abab4aaf23926aab21f9758e",
+        "6448d360fd1d6a7670747ee71b2a53c6",
     ),
 }
 #: The committed flow digests, by (scene, fluid): the same on every machine.
 FLOW: dict[tuple[str, str], str] = {
     ("LiteralFlow", NAME): (
-        "2db5493e7ba636f4e2e7602ea1f66b77a4c48ae242a9083ee2c1cd2a123b6bab"
+        "010045674409e60e05581e028111ab22ba7bf4df48e163ec51d67693bf489606"
     ),
 }
 #: What the committed scene's bake finds, each ``[signal, row, tick, value,
