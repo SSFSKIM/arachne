@@ -60,7 +60,7 @@ from ...constants import UP
 from ...fields.source import Source
 from ..mobject import Mobject
 from ..types.vectorized_mobject import VGroup, VMobject
-from .drawing import FieldDrawing, PlacedPoints, finite_values
+from .drawing import FieldDrawing, PlacedPoints, derived, finite_values
 
 #: Where a curve's four points sit along it: each the share of the curve's
 #: end anchor's displacement it takes.
@@ -91,7 +91,6 @@ def _displacements(
         rows,
         drawing="A Displaced",
         channel=channel,
-        time=time,
     )
     if along is None:
         found = scale * values
@@ -144,7 +143,9 @@ def _moved_shape(drawing: Any) -> np.ndarray:
     a row's mark) at its shown time, in the source's coordinates.
     """
     positions, along, scale, mark = drawing._field_moved_by
-    moves = _displacements(
+    moves = derived(
+        drawing,
+        _displacements,
         drawing._field_shows(),
         drawing._field_channel,
         positions,

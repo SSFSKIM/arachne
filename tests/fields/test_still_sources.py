@@ -38,7 +38,7 @@ from arachne.session import Session
 from arachne.timeline import admission
 
 from . import plane_scenes
-from .plane_scenes import line
+from .plane_scenes import line, row
 
 #: Ticks a drawing runs for.
 TICKS = 30
@@ -213,3 +213,21 @@ def test_a_scene_s_static_field_lines_are_traced_once_and_report_each_tick():
         assert lines._field_lines.cache_info().misses == 1
     finally:
         session.close()
+
+
+def test_a_value_that_is_not_finite_is_reported_at_the_shown_time_of_a_still_source():
+    # sqrt(X) is still, and has no value left of 0: shown at source time 1,
+    # derived at the one time a still source is derived at.
+    root = Formula(dimension=2, h=sqrt(X))
+    level = FieldContours(
+        root, "h", (-1, 1), (-1, 1), levels=[0.5], resolution=(5, 5), start=-1
+    )
+    shown = Displaced(line(), root, "h", start=-1)
+    for drawing, member in ((level, level.submobjects[0]), (shown, shown)):
+        assert drawing.time == 1
+        with pytest.raises(ValueError, match="no finite number") as raised:
+            _ = member.points
+        assert "source time 1 s" in str(raised.value)
+    marks = Displaced(row(), root, "h", start=-F(5, 2))
+    with pytest.raises(ValueError, match="source time 2.5 s"):
+        _ = marks.submobjects[0].points
