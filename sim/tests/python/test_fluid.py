@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 import threading
+import time
 
 import arachne_sim
 import numpy as np
@@ -74,8 +75,10 @@ def test_what_a_fluid_refuses_is_a_value_error_that_says_why():
         channel(sides=[("inflow", f32(1.0)), ("outflow",), ("slip",), ("lid",)])
     with pytest.raises(ValueError, match='"capsule"'):
         channel(obstacles=[("disc", f32(0.1), vec(0.0, 0.0), f32(0.0))])
-    with pytest.raises(ValueError, match="on the left side"):
+    with pytest.raises(ValueError, match="obstacle 0 reaches the left side"):
         channel(obstacles=[("ball", f32(0.2), vec(-2.0, 0.0), f32(0.0))])
+    with pytest.raises(ValueError, match="obstacle 0 covers no cell's centre"):
+        channel(obstacles=[("ball", f32(0.01), vec(0.0, 0.0), f32(0.0))])
 
 
 def test_a_bake_is_bytes_of_the_declared_sizes_and_a_fluid_bakes_once():
@@ -93,6 +96,11 @@ def test_a_bake_is_bytes_of_the_declared_sizes_and_a_fluid_bakes_once():
         fluid.bake(20)
     with pytest.raises(ValueError, match="one row or more"):
         channel().bake(0)
+    for rows in (2**60, 2**40):
+        with pytest.raises(ValueError, match="more than memory can hold"):
+            channel().content_bytes(rows)
+        with pytest.raises(ValueError, match="more than memory can hold"):
+            channel().flow_bytes(rows)
 
 
 def test_the_bytes_are_the_crate_s_however_they_are_asked_for():
@@ -181,6 +189,62 @@ def test_other_threads_run_while_a_fluid_bakes():
         raise failed[0]
     assert ran_during, "the main thread ran only after bake returned"
     assert fluid.ticks == fluid.lead + 299
+
+
+def test_a_thread_that_waits_on_a_baking_fluid_lets_the_others_run():
+    """A getter and a second ``bake`` on a fluid that is baking wait for it with the
+    interpreter's lock released: the main thread runs while both, and the bake, are still
+    waiting; then the getter reads the ticks the bake ended on and the second bake is refused.
+    """
+    fluid = channel(cells=(128, 64), cell=f32(1.0 / 32.0), origin=vec(-2.0, -1.0))
+    entering = threading.Event()
+    returned = threading.Event()
+    seen: dict[str, object] = {}
+
+    def bake() -> None:
+        entering.set()
+        try:
+            fluid.bake(300)
+        except BaseException as error:
+            seen["bake"] = error
+        returned.set()
+
+    def ticks() -> None:
+        seen["ticks"] = fluid.ticks
+
+    def again() -> None:
+        try:
+            fluid.bake(10)
+        except BaseException as error:
+            seen["again"] = error
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1000.0)
+    try:
+        worker = threading.Thread(target=bake)
+        worker.start()
+        assert entering.wait(timeout=60), "the worker never started"
+        # Long enough for the worker to be inside the bake, short against the bake itself.
+        time.sleep(0.05)
+        waiters = [threading.Thread(target=ticks), threading.Thread(target=again)]
+        for waiter in waiters:
+            waiter.start()
+        ran_during = (
+            not returned.is_set() and "ticks" not in seen and "again" not in seen
+        )
+        assert returned.wait(timeout=120), "bake did not return within two minutes"
+        for thread in [worker, *waiters]:
+            thread.join(timeout=60)
+    finally:
+        sys.setswitchinterval(interval)
+    if "bake" in seen:
+        raise seen["bake"]
+    assert ran_during, (
+        "the main thread ran only after the bake and its waiters returned"
+    )
+    assert seen["ticks"] == fluid.lead + 299
+    assert isinstance(seen["again"], ValueError)
+    assert "bakes once" in str(seen["again"])
 
 
 # The record's own container, where the engine is installed (its test run, not the crate's

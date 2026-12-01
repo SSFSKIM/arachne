@@ -4,7 +4,7 @@
 //! A bake's rows leave as two `bytes` objects made at their final size and filled in place, with
 //! the interpreter's lock released while the fluid computes.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -116,8 +116,16 @@ pub(crate) struct PyFluid {
 }
 
 impl PyFluid {
-    fn fluid(&self) -> PyResult<MutexGuard<'_, Fluid>> {
-        self.inner.lock().map_err(|_| earlier())
+    /// The fluid, locked. While a bake holds it, the wait is spent with the interpreter's lock
+    /// released, so that other threads run meanwhile and the bake can take that lock back.
+    fn fluid(&self, py: Python<'_>) -> PyResult<MutexGuard<'_, Fluid>> {
+        loop {
+            match self.inner.try_lock() {
+                Ok(fluid) => return Ok(fluid),
+                Err(TryLockError::Poisoned(_)) => return Err(earlier()),
+                Err(TryLockError::WouldBlock) => py.detach(|| drop(self.inner.lock())),
+            }
+        }
     }
 
     /// Runs `f` on the fluid with the interpreter's lock released.
@@ -241,20 +249,20 @@ impl PyFluid {
 
     /// The steps a tick takes, from the declaration alone.
     #[getter]
-    fn substeps(&self) -> PyResult<u32> {
-        Ok(self.fluid()?.substeps())
+    fn substeps(&self, py: Python<'_>) -> PyResult<u32> {
+        Ok(self.fluid(py)?.substeps())
     }
 
     /// The ticks run before row 0.
     #[getter]
-    fn lead(&self) -> PyResult<u32> {
-        Ok(self.fluid()?.lead())
+    fn lead(&self, py: Python<'_>) -> PyResult<u32> {
+        Ok(self.fluid(py)?.lead())
     }
 
     /// The ticks run since the declaration.
     #[getter]
-    fn ticks(&self) -> PyResult<u64> {
-        Ok(self.fluid()?.ticks())
+    fn ticks(&self, py: Python<'_>) -> PyResult<u64> {
+        Ok(self.fluid(py)?.ticks())
     }
 
     /// Runs the lead, then ``rows`` rows; returns the ``velocity`` rows (``[rows, nx, ny, 2]``)
@@ -266,7 +274,7 @@ impl PyFluid {
         py: Python<'py>,
         rows: usize,
     ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
-        self.fluid()?.can_bake(rows).map_err(value_error)?;
+        self.fluid(py)?.can_bake(rows).map_err(value_error)?;
         let n = self.cells.0 * self.cells.1;
         let size = |width: usize| {
             rows.checked_mul(n * width * 4)
@@ -301,7 +309,7 @@ impl PyFluid {
 
     /// What was found, as little-endian uint32 bytes (``row, kind, lead, 0``), and its count.
     fn _findings<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyBytes>, usize)> {
-        let fluid = self.fluid()?;
+        let fluid = self.fluid(py)?;
         let found = fluid.findings();
         let data: Vec<u8> = found
             .iter()
@@ -314,7 +322,7 @@ impl PyFluid {
     /// The value of each finding, as little-endian float32 bytes.
     fn _finding_values<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let data: Vec<u8> = self
-            .fluid()?
+            .fluid(py)?
             .finding_values()
             .iter()
             .flat_map(|x| x.to_le_bytes())
@@ -329,14 +337,17 @@ impl PyFluid {
 
     /// The declaration bytes: everything the fluid was given, in a fixed order.
     fn declaration_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        Ok(PyBytes::new(py, self.fluid()?.declaration_bytes()))
+        Ok(PyBytes::new(py, self.fluid(py)?.declaration_bytes()))
     }
 
     /// What computes its rows: producer, producer version, solver, solver version, integrator,
     /// build, and the features that change numbers.
     #[allow(clippy::type_complexity)]
-    fn identity(&self) -> PyResult<(String, String, String, String, String, String, Vec<String>)> {
-        let id = self.fluid()?.identity();
+    fn identity(
+        &self,
+        py: Python<'_>,
+    ) -> PyResult<(String, String, String, String, String, String, Vec<String>)> {
+        let id = self.fluid(py)?.identity();
         Ok((
             id.producer,
             id.producer_version,

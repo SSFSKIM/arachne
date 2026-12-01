@@ -112,10 +112,12 @@ same clock: a region of `nx` by `ny` square cells (each a multiple of 8 and at l
 `CELL_LIMIT` = 65,536 together, a limit provisional until a tick at it is timed on the production
 CPU class), its four sides (a wall, moving along itself or not; a slip side; an inflow of one
 speed carrying bands of dye; an outflow), obstacles (the world's shape kinds, at rest, their
-surface not slipping, a cell solid when its centre is inside one), dye painted by shapes, a
+surface not slipping, a cell solid when its centre is inside one; one that covers no cell's
+centre, or reaches an inflow or outflow side, is refused), dye painted by shapes, a
 viscosity, a reference speed and length (the Reynolds number's, in the declaration though they
 move no number), a speed limit, a start in motion on the faces, and a lead: ticks run before row
-0 and not stored.
+0 and not stored, nor counted in the dye that crosses the sides (`dye_crossed`, `dye_left`
+count from row 0).
 
 - **The scheme.** The state is staggered: velocities on the faces, pressure and dye at the
   centres, all `f32`. Momentum is advected in flux form with a third-order upwind-biased face

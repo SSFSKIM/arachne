@@ -288,10 +288,15 @@ fn the_grid_scale_mode_decays_at_every_tick() {
     );
     // The diffusion term sets the count: 0.01 / (diff h^2) against 0.08 / (cfl h), a tick each.
     assert_eq!(steps, 2);
-    assert_eq!(
-        rose, 0,
+    assert!(
+        energies.iter().all(|e| e.is_finite()),
+        "an energy is not finite: {energies:?}"
+    );
+    assert!(
+        energies.windows(2).all(|e| e[1] < e[0]),
         "the energy did not fall at every tick: {energies:?}"
     );
+    assert_eq!(rose, 0);
 }
 
 #[test]
@@ -440,7 +445,35 @@ fn what_a_fluid_cannot_compute_is_refused_with_its_numbers() {
                 obstacles: vec![region(ball(0.1), 4.0, 0.5)],
                 ..channel(region(ball(0.1), 2.0, 0.5))
             },
-            "on the right side",
+            "obstacle 0 reaches the right side",
+        ),
+        (
+            "a ball a quarter of a cell across, centred on the outflow's edge between two cells' \
+             centres",
+            Spec {
+                obstacles: vec![region(ball(0.25 / 32.0), 4.0, 0.5)],
+                ..channel(region(ball(0.1), 2.0, 0.5))
+            },
+            "obstacle 0 reaches the right side",
+        ),
+        (
+            "a ball smaller than a cell between cells' centres",
+            Spec {
+                obstacles: vec![
+                    region(ball(0.1), 0.25, 0.25),
+                    region(ball(0.25 / 32.0), 0.5, 0.5),
+                ],
+                ..closed()
+            },
+            "obstacle 1 covers no cell's centre",
+        ),
+        (
+            "an obstacle outside the region",
+            Spec {
+                obstacles: vec![region(ball(0.1), 3.0, 0.5)],
+                ..closed()
+            },
+            "obstacle 0 covers no cell's centre",
         ),
         (
             "no fluid cell",
@@ -636,6 +669,69 @@ fn a_fluid_bakes_once_and_refuses_a_buffer_of_the_wrong_length_before_any_work()
         .0;
     println!("a second bake: {message}");
     assert!(message.contains("bakes once"), "{message}");
+}
+
+#[test]
+fn content_and_flow_bytes_refuse_too_many_rows_and_a_used_fluid_before_any_work() {
+    type Bytes = fn(&mut Fluid, usize) -> Result<Vec<u8>, arachne_sim::Error>;
+    let kinds: [(&str, Bytes); 2] = [
+        ("content", Fluid::content_bytes),
+        ("flow", Fluid::flow_bytes),
+    ];
+    for (what, bytes) in kinds {
+        let mut fl = fluid(everything());
+        for (rows, words) in [
+            (usize::MAX, "more than memory can hold"),
+            (1usize << 40, "more than memory can hold"),
+            (0, "one row or more"),
+        ] {
+            let message = bytes(&mut fl, rows).expect_err("refused").0;
+            println!("{what} bytes of {rows} rows: {message}");
+            assert!(message.contains(words), "{what}, {rows}: {message}");
+            assert_eq!(fl.ticks(), 0, "{what}: the fluid ran before the refusal");
+        }
+        fl.step();
+        let message = bytes(&mut fl, 1).expect_err("a used fluid").0;
+        println!("{what} bytes of a used fluid: {message}");
+        assert!(message.contains("bakes once"), "{what}: {message}");
+        assert_eq!(fl.ticks(), 1);
+    }
+}
+
+#[test]
+fn what_crosses_the_sides_counts_from_row_0() {
+    let lead = 40;
+    let mut fl = fluid(Spec {
+        lead,
+        ..channel(region(cuboid(0.125, 0.125), 1.0, 0.5))
+    });
+    for _ in 0..lead - 1 {
+        fl.step();
+    }
+    let in_lead = fl.dye_crossed();
+    fl.step();
+    let at_row_0 = (fl.dye_crossed(), fl.dye_left(), fl.dye_drift());
+    let total = fl.dye_total();
+    fl.step();
+    let crossed = fl.dye_crossed();
+    let change = fl.dye_total() - total;
+    println!(
+        "crossed in the lead {in_lead:.4e}; at row 0 crossed, left and drift {at_row_0:?}; a \
+         tick later crossed {crossed:.4e}, the total's change {change:.4e}"
+    );
+    assert!(in_lead > 0.0, "no dye entered in the lead");
+    assert_eq!(at_row_0, (0.0, 0.0, 0.0));
+    assert!(crossed > 0.0, "no dye entered after row 0");
+    // The tick's change is what crossed and its steps' residuals, each within 1e-6 of the total.
+    let drift = fl.dye_drift();
+    assert!(
+        (change - crossed - drift).abs() <= 1e-12,
+        "the total changed by {change}, {crossed} crossed, drift {drift}"
+    );
+    assert!(
+        drift.abs() <= 1e-6 * fl.substeps() as f64 * fl.dye_total(),
+        "the drift of one tick is {drift}"
+    );
 }
 
 fn u32_at(bytes: &[u8], at: &mut usize) -> u32 {
@@ -1005,13 +1101,17 @@ fn crossings(xs: &[f64], level: f64) -> Vec<f64> {
     out
 }
 
-/// The lag from `low` to `high` ticks at which `b` follows `a` most closely (means removed).
-fn best_lag(a: &[f64], b: &[f64], low: usize, high: usize) -> usize {
+/// The lag from `low` to `high` ticks, either sign, at which `b` follows `a` most closely (means
+/// removed): `b` at `t + lag` against `a` at `t`, over the same ticks of `a` for every lag.
+fn best_lag(a: &[f64], b: &[f64], low: i64, high: i64) -> i64 {
     let (ma, mb) = (mean(a), mean(b));
-    let n = a.len().min(b.len()) - high;
+    let first = (-low).max(0) as usize;
+    let end = a.len().min(b.len()) - high.max(0) as usize;
     let mut best = (f64::NEG_INFINITY, low);
     for lag in low..=high {
-        let s: f64 = (0..n).map(|t| (a[t] - ma) * (b[t + lag] - mb)).sum();
+        let s: f64 = (first..end)
+            .map(|t| (a[t] - ma) * (b[(t as i64 + lag) as usize] - mb))
+            .sum();
         if s > best.0 {
             best = (s, lag);
         }
@@ -1019,12 +1119,12 @@ fn best_lag(a: &[f64], b: &[f64], low: usize, high: usize) -> usize {
     best.1
 }
 
-/// What a run past the obstacle recorded at every tick: the y velocity two and four diameters behind the
-/// obstacle's centre on its centreline, and the vorticity half a diameter above and below it,
-/// three diameters behind.
+/// What a run past the obstacle recorded at every tick: the y velocity two and three diameters
+/// behind the obstacle's centre on its centreline, and the vorticity half a diameter above and
+/// below it, three diameters behind.
 struct Downstream {
     at2: Vec<f64>,
-    at4: Vec<f64>,
+    at3: Vec<f64>,
     above: Vec<f64>,
     below: Vec<f64>,
     fastest: f32,
@@ -1038,15 +1138,15 @@ fn downstream(re: f64, ticks: usize) -> Downstream {
     let cell = |x: f64, y: f64| ((x / CELL).floor() as usize, (y / CELL).floor() as usize);
     let corner = |x: f64, y: f64| ((x / CELL).round() as usize, (y / CELL).round() as usize);
     let p2 = cell(xc + 2.0 * DIAMETER, yc);
-    let p4 = cell(xc + 4.0 * DIAMETER, yc);
+    let p3 = cell(xc + 3.0 * DIAMETER, yc);
     let up = corner(xc + 3.0 * DIAMETER, yc + 0.5 * DIAMETER);
     let down = corner(xc + 3.0 * DIAMETER, yc - 0.5 * DIAMETER);
-    let (mut at2, mut at4, mut above, mut below) = (vec![], vec![], vec![], vec![]);
+    let (mut at2, mut at3, mut above, mut below) = (vec![], vec![], vec![], vec![]);
     let (mut fastest, mut divergence) = (0.0f32, 0.0f32);
     for _ in 0..ticks {
         fl.step();
         at2.push(fl.cell_velocity(p2.0, p2.1)[1] as f64);
-        at4.push(fl.cell_velocity(p4.0, p4.1)[1] as f64);
+        at3.push(fl.cell_velocity(p3.0, p3.1)[1] as f64);
         above.push(fl.corner_vorticity(up.0, up.1) as f64);
         below.push(fl.corner_vorticity(down.0, down.1) as f64);
         fastest = fastest.max(fl.max_speed());
@@ -1054,7 +1154,7 @@ fn downstream(re: f64, ticks: usize) -> Downstream {
     }
     Downstream {
         at2,
-        at4,
+        at3,
         above,
         below,
         fastest,
@@ -1104,21 +1204,25 @@ fn the_flow_past_a_round_obstacle_sheds_eddies_at_a_reynolds_number_of_150() {
     let strouhal = DIAMETER / (t * TICK);
     // Over the last eight periods: the vorticity's sign above and below the centreline, the lag
     // between its two signals' peaks as a fraction of the period, and how fast the pattern
-    // travels from two diameters behind to four.
+    // travels from two diameters behind to three: a diameter, crossed in well under half a
+    // period, so the lag is found with its sign, searched from half a period back to half a
+    // period on.
     let window = (8.0 * t).round() as usize;
     let last = |xs: &[f64]| xs[n - window..].to_vec();
     let (above, below) = (last(&w.above), last(&w.below));
     let (va, vb) = (mean(&above), mean(&below));
     let flipped: Vec<f64> = above.iter().map(|x| -x).collect();
     let tp = t.round() as usize;
-    let lag = best_lag(&flipped, &below, 0, tp - 1) as f64 / t;
-    let travel = best_lag(&last(&w.at2), &last(&w.at4), 1, tp) as f64 * TICK;
-    let pattern = 2.0 * DIAMETER / travel;
+    let lag = best_lag(&flipped, &below, 0, tp as i64 - 1) as f64 / t;
+    let half = (tp / 2) as i64;
+    let ticks = best_lag(&last(&w.at2), &last(&w.at3), -half, half);
+    let pattern = DIAMETER / (ticks as f64 * TICK);
     let (steps, fastest, divergence) = (w.fluid.substeps(), w.fastest, w.divergence);
     println!(
         "obstacle at 150: amplitude {amplitude:.3} U (over 0.1); eight periods within {:.2}% \
          (2%); St {strouhal:.4} (0.16 to 0.22); vorticity above {va:.3} (negative), below \
          {vb:.3} (positive); their peaks {lag:.2} of a period apart (0.4 to 0.6); the pattern \
+         takes {ticks} ticks from 2 D to 3 D (later, searched over -{half} to {half}), so \
          travels at {pattern:.2} U (0.4 to 1.0); {steps} steps a tick; largest speed \
          {fastest:.3}; divergence {divergence:.2e}",
         100.0 * spread
@@ -1134,6 +1238,10 @@ fn the_flow_past_a_round_obstacle_sheds_eddies_at_a_reynolds_number_of_150() {
     assert!(
         (0.4..=0.6).contains(&lag),
         "their peaks are {lag} of a period apart"
+    );
+    assert!(
+        ticks > 0,
+        "the pattern is seen at 3 D before 2 D: {ticks} ticks"
     );
     assert!(
         (0.4..=1.0).contains(&pattern),

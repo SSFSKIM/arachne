@@ -59,6 +59,7 @@ const NONE: u32 = u32::MAX;
 const LEFT: usize = 0;
 const RIGHT: usize = 1;
 const BOTTOM: usize = 2;
+const SIDE_NAMES: [&str; 4] = ["left", "right", "bottom", "top"];
 
 /// What a fluid's tick can find, as the kinds of its findings ([`Fluid::findings`]); apart
 /// from a world's kinds.
@@ -482,6 +483,97 @@ impl<'a> Placed<'a> {
     }
 }
 
+impl Placed<'_> {
+    /// A point of the region's own frame, from the shape's.
+    fn place(&self, (lx, ly): (f64, f64)) -> (f64, f64) {
+        let (c, s) = (self.cos, self.sin);
+        (
+            self.region.position[0] as f64 + c * lx - s * ly,
+            self.region.position[1] as f64 + s * lx + c * ly,
+        )
+    }
+
+    /// Whether the shape reaches the segment from `a` to `b` (touching it counts): the shape is
+    /// the set of points within a radius of a convex polygon (a ball: a point; a capsule: its
+    /// axis; a box or a hull: its corners, radius 0).
+    fn reaches(&self, a: (f64, f64), b: (f64, f64)) -> bool {
+        let (corners, radius): (Vec<(f64, f64)>, f64) = match &self.region.kind {
+            ShapeKind::Ball { radius } => (vec![(0.0, 0.0)], *radius as f64),
+            ShapeKind::Capsule {
+                half_height,
+                radius,
+            } => {
+                let hh = *half_height as f64;
+                (vec![(0.0, -hh), (0.0, hh)], *radius as f64)
+            }
+            ShapeKind::Cuboid { half_extents } => {
+                let (hx, hy) = (half_extents[0] as f64, half_extents[1] as f64);
+                (vec![(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)], 0.0)
+            }
+            ShapeKind::ConvexHull { .. } => (self.hull.clone(), 0.0),
+        };
+        let corners: Vec<(f64, f64)> = corners.into_iter().map(|p| self.place(p)).collect();
+        polygon_to_segment(&corners, a, b) <= radius
+    }
+}
+
+/// The distance from a convex polygon (counter-clockwise corners; one corner a point, two a
+/// segment) to the segment from `a` to `b`: zero where they meet.
+fn polygon_to_segment(corners: &[(f64, f64)], a: (f64, f64), b: (f64, f64)) -> f64 {
+    let n = corners.len();
+    let edges: Vec<((f64, f64), (f64, f64))> = match n {
+        1 => Vec::new(),
+        2 => vec![(corners[0], corners[1])],
+        _ => (0..n).map(|e| (corners[e], corners[(e + 1) % n])).collect(),
+    };
+    if edges.iter().any(|&(p, q)| crosses(p, q, a, b)) {
+        return 0.0;
+    }
+    if n >= 3
+        && [a, b]
+            .iter()
+            .all(|&e| (0..n).all(|k| cross(corners[k], corners[(k + 1) % n], e) >= 0.0))
+    {
+        return 0.0;
+    }
+    let mut d = corners
+        .iter()
+        .map(|&p| point_to_segment(p, a, b))
+        .fold(f64::INFINITY, f64::min);
+    for &(p, q) in &edges {
+        d = d
+            .min(point_to_segment(a, p, q))
+            .min(point_to_segment(b, p, q));
+    }
+    d
+}
+
+fn point_to_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let length = dx * dx + dy * dy;
+    let t = if length > 0.0 {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / length).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (ex, ey) = (a.0 + t * dx - p.0, a.1 + t * dy - p.1);
+    (ex * ex + ey * ey).sqrt()
+}
+
+/// Whether the segments `p`-`q` and `a`-`b` meet.
+fn crosses(p: (f64, f64), q: (f64, f64), a: (f64, f64), b: (f64, f64)) -> bool {
+    let (d1, d2) = (cross(p, q, a), cross(p, q, b));
+    let (d3, d4) = (cross(a, b, p), cross(a, b, q));
+    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+        && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+    {
+        return true;
+    }
+    // Touching or collinear: an end on the other segment.
+    let on = |o: (f64, f64), e: (f64, f64), x: (f64, f64)| point_to_segment(x, o, e) == 0.0;
+    on(p, q, a) || on(p, q, b) || on(a, b, p) || on(a, b, q)
+}
+
 fn cross(o: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
     (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
 }
@@ -553,6 +645,21 @@ fn check_shape(what: &str, region: &Region) -> Result<(), Error> {
              of two half extents, a hull of three corners or more): {kind:?}"
         ))
     }
+}
+
+/// Room for `len` more items in `v`, or the refusal: an allocation that cannot be had is an
+/// error, not an abort.
+fn reserve<T>(v: &mut Vec<T>, len: usize, rows: usize) -> Result<(), Error> {
+    v.try_reserve_exact(len)
+        .or_else(|_| error(format!("{rows} rows are more than memory can hold")))
+}
+
+/// `len` zeros, allocated as [`reserve`] does.
+fn zeros(len: usize, rows: usize) -> Result<Vec<f32>, Error> {
+    let mut v = Vec::new();
+    reserve(&mut v, len, rows)?;
+    v.resize(len, 0.0);
+    Ok(v)
 }
 
 /// The declaration bytes (layout [`DECLARATION_LAYOUT`]); every number as its bits,
@@ -827,16 +934,54 @@ impl Fluid {
             )
         };
 
+        // An obstacle may not reach a side fluid enters or leaves by, whether or not it covers
+        // a cell's centre there.
+        let (x0, y0) = (spec.origin[0] as f64, spec.origin[1] as f64);
+        let (x1, y1) = (x0 + nx as f64 * h as f64, y0 + ny as f64 * h as f64);
+        let segments = [
+            ((x0, y0), (x0, y1)),
+            ((x1, y0), (x1, y1)),
+            ((x0, y0), (x1, y0)),
+            ((x0, y1), (x1, y1)),
+        ];
+        for (s, side) in spec.sides.iter().enumerate() {
+            if !matches!(side, Side::Inflow { .. } | Side::Outflow) {
+                continue;
+            }
+            let (a, b) = segments[s];
+            if let Some(n) = obstacles.iter().position(|o| o.reaches(a, b)) {
+                let name = SIDE_NAMES[s];
+                return error(format!(
+                    "obstacle {n} reaches the {name} side, which fluid enters or leaves by: move \
+                     it into the region"
+                ));
+            }
+        }
+
         // Solid cells: a cell whose centre is inside an obstacle.
         let mut cell = vec![false; len];
+        let mut covered = vec![0usize; obstacles.len()];
         let mut fluid_cells = 0usize;
         for j in 0..ny {
             for i in 0..nx {
                 let (x, y) = centre(i, j);
-                let solid = obstacles.iter().any(|o| o.contains(x, y));
+                let mut solid = false;
+                for (n, o) in obstacles.iter().enumerate() {
+                    if o.contains(x, y) {
+                        covered[n] += 1;
+                        solid = true;
+                    }
+                }
                 cell[at(i, j)] = !solid;
                 fluid_cells += usize::from(!solid);
             }
+        }
+        if let Some(n) = covered.iter().position(|&k| k == 0) {
+            return error(format!(
+                "obstacle {n} covers no cell's centre, so the flow would not see it: it is \
+                 smaller than a cell of {h} or outside the region; declare it larger or leave it \
+                 out"
+            ));
         }
         if fluid_cells == 0 {
             return error(format!(
@@ -856,7 +1001,7 @@ impl Fluid {
                     _ => at(n, ny - 1),
                 };
                 if !cell[k] {
-                    let name = ["left", "right", "bottom", "top"][s];
+                    let name = SIDE_NAMES[s];
                     let (x, y) = centre(k % w - G, k / w - G);
                     return error(format!(
                         "an obstacle covers the cell at ({x}, {y}) on the {name} side, which \
@@ -1268,17 +1413,19 @@ impl Fluid {
         self.dye_total
     }
 
-    /// The net dye that has entered through the sides since the fluid was made.
+    /// The net dye that has entered through the sides since row 0 (after the lead), in dye
+    /// times area.
     pub fn dye_crossed(&self) -> f64 {
         self.dye_crossed
     }
 
-    /// The dye that has left through the sides since the fluid was made.
+    /// The dye that has left through the sides since row 0.
     pub fn dye_left(&self) -> f64 {
         self.dye_left
     }
 
-    /// The sum of the steps' residuals: the change of the total less what crossed the sides.
+    /// The sum of the steps' residuals since row 0: the change of the total less what crossed
+    /// the sides.
     pub fn dye_drift(&self) -> f64 {
         self.dye_drift
     }
@@ -1498,10 +1645,9 @@ impl Fluid {
     /// record computes them (channels `dye`, rows `[nx, ny]`, and `velocity`, rows `[nx, ny,
     /// 2]`; no event table). They hold the build, so they belong to it; for tests.
     pub fn content_bytes(&mut self, rows: usize) -> Result<Vec<u8>, Error> {
-        let (velocity, dye) = self.baked(rows)?;
+        let (mut w, velocity, dye) = self.baked(rows)?;
         let id = self.identity();
         let (nx, ny) = (self.nx as u32, self.ny as u32);
-        let mut w = Writer::default();
         w.0.extend_from_slice(b"ARBK");
         w.u32(CONTENT_LAYOUT);
         for text in [
@@ -1540,9 +1686,8 @@ impl Fluid {
     /// on every build that computes the same numbers: for `dye` then `velocity`, its name, the
     /// shape of its row (`u32` each) and its values, little-endian.
     pub fn flow_bytes(&mut self, rows: usize) -> Result<Vec<u8>, Error> {
-        let (velocity, dye) = self.baked(rows)?;
+        let (mut w, velocity, dye) = self.baked(rows)?;
         let (nx, ny) = (self.nx as u32, self.ny as u32);
-        let mut w = Writer::default();
         for (name, shape, values) in [
             ("dye", &[nx, ny][..], &dye),
             ("velocity", &[nx, ny, 2][..], &velocity),
@@ -1558,12 +1703,34 @@ impl Fluid {
         Ok(w.0)
     }
 
-    fn baked(&mut self, rows: usize) -> Result<(Vec<f32>, Vec<f32>), Error> {
+    /// The numbers `rows` rows hold, the velocity's and the dye's, and the bytes they and a
+    /// head of names, shapes and the identity take; once the fluid is known to be able to bake
+    /// them, and checked, so that no count wraps.
+    fn counts(&self, rows: usize) -> Result<(usize, usize, usize), Error> {
+        self.can_bake(rows)?;
         let n = self.nx * self.ny;
-        let mut velocity = vec![0.0f32; rows * n * 2];
-        let mut dye = vec![0.0f32; rows * n];
+        let (v, d) = (rows.checked_mul(2 * n), rows.checked_mul(n));
+        let bytes = v
+            .zip(d)
+            .and_then(|(v, d)| v.checked_add(d))
+            .and_then(|count| count.checked_mul(4))
+            .and_then(|b| b.checked_add(1024));
+        match (v, d, bytes) {
+            (Some(v), Some(d), Some(bytes)) => Ok((v, d, bytes)),
+            _ => error(format!("{rows} rows are more than memory can hold")),
+        }
+    }
+
+    /// The buffer for content or flow bytes of `rows` rows, reserved before any work, and the
+    /// rows baked.
+    fn baked(&mut self, rows: usize) -> Result<(Writer, Vec<f32>, Vec<f32>), Error> {
+        let (v, d, bytes) = self.counts(rows)?;
+        let mut w = Writer::default();
+        reserve(&mut w.0, bytes, rows)?;
+        let mut velocity = zeros(v, rows)?;
+        let mut dye = zeros(d, rows)?;
         self.bake(rows, &mut velocity, &mut dye)?;
-        Ok((velocity, dye))
+        Ok((w, velocity, dye))
     }
 
     /// The ghost values outside each side, from the side's kind.
@@ -1950,6 +2117,12 @@ impl Fluid {
             return;
         }
         let row = (self.tick - lead) as u32;
+        if row == 0 {
+            // What crosses the sides, and the drift, count from row 0: the lead's are not in them.
+            self.dye_crossed = 0.0;
+            self.dye_left = 0.0;
+            self.dye_drift = 0.0;
+        }
         let mut rows: Vec<([u32; 4], f32)> = found
             .into_iter()
             .map(|(kind, value)| ([row, kind, 0, 0], value))
