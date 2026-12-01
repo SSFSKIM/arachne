@@ -332,6 +332,37 @@ def _space_rule(interpolation: str) -> str:
     return interpolation
 
 
+def _plain_text(value: Any) -> Any:
+    """``value`` as an exact ``str`` when it is a string (a subclass's
+    instance made again as the engine's own); anything else as it is, for
+    the check it meets to refuse.
+    """
+    return str.__str__(value) if isinstance(value, str) else value
+
+
+def _plainly_named(mapping: Mapping[Any, Any], what: str) -> dict[str, Any]:
+    """``mapping`` with each key an exact ``str``; a key that is not a
+    string, or two that are one, refused.
+    """
+    named: dict[str, Any] = {}
+    for key, value in mapping.items():
+        if not isinstance(key, str):
+            raise TypeError(f"{what} is a string, not {key!r}.")
+        plain = _plain_text(key)
+        if plain in named:
+            raise ValueError(f"{what} {plain!r} is given twice.")
+        named[plain] = value
+    return named
+
+
+def _plain_time(value: Any, what: str) -> Fraction:
+    """``value``, a time or a time step, as an exact ``Fraction`` of exact
+    integers, whatever class it came as.
+    """
+    found = exact_time(value, what)
+    return Fraction(int.__index__(found.numerator), int.__index__(found.denominator))
+
+
 def _text(text: str) -> bytes:
     data = text.encode()
     return len(data).to_bytes(4, "big") + data
@@ -378,12 +409,20 @@ class ArraySource(GriddedSource):
         _exact_grid(grid, "An ArraySource")
         if not channels:
             raise ValueError("An ArraySource holds at least one channel.")
-        _space_rule(interpolation)
+        # What it keeps is the engine's own: a str or Fraction of a class of
+        # the caller's would keep its class's code, and whatever it carries.
+        interpolation = _space_rule(_plain_text(interpolation))
+        between = _plain_text(between)
         if between not in TIME_RULES:
             raise ValueError(
                 f"Steps are read between by 'previous', 'nearest' or 'linear',"
                 f" not {between!r}."
             )
+        channels = _plainly_named(channels, "A channel's name")
+        units = {
+            name: _plain_text(unit)
+            for name, unit in _plainly_named(units, "A unit's channel").items()
+        }
         missing = sorted(set(channels) - set(units))
         extra = sorted(set(units) - set(channels))
         if missing or extra:
@@ -394,11 +433,11 @@ class ArraySource(GriddedSource):
         stepped = step is not None
         if not stepped and start is not None:
             raise ValueError("A start is the first step's time: give the step too.")
-        step_time = exact_time(step, "A step") if stepped else None
+        step_time = _plain_time(step, "A step") if stepped else None
         if step_time is not None and step_time <= 0:
             raise ValueError(f"A step is above 0, not {step}.")
         start_time = (
-            exact_time(start if start is not None else 0, "A start")
+            _plain_time(start if start is not None else 0, "A start")
             if stepped
             else None
         )
@@ -579,31 +618,33 @@ def sampled(
         )
     if step is None and start is not None:
         raise ValueError("A start is the first instant's time: give the step too.")
-    instants: list[float | None] = [None]
+    instants = 1
+    first = step_time = Fraction(0)
     if step is not None:
         if isinstance(count, bool) or not isinstance(count, (int, np.integer)):
             raise TypeError(f"A count of instants is a whole number, not {count!r}.")
-        if count < 1:
+        instants = int(count)
+        if instants < 1:
             raise ValueError(f"A sampled source has at least one instant, not {count}.")
         step_time = exact_time(step, "A step")
         if step_time <= 0:
             raise ValueError(f"A step is above 0, not {step}.")
         first = exact_time(start if start is not None else 0, "A start")
-        instants = [float(first + k * step_time) for k in range(int(count))]
     components = 1
     if spec.rank == "vector":
         components = 2 if grid.dimension == 2 else 3
-    size = 8 * len(instants) * math.prod(grid.shape) * components
+    size = 8 * instants * math.prod(grid.shape) * components
     if size > SAMPLED_CEILING:
         raise ValueError(
-            f"Sampling {_named(func)} on a grid of {grid.shape} at"
-            f" {len(instants)} instants holds {size / 2**20:.0f} MiB, over the"
-            f" {SAMPLED_CEILING // 2**20} MiB a sampled source may hold: sample on a"
-            " coarser grid or at fewer instants, or bring the values in as a"
-            " simulation's cache (CacheSource)."
+            f"Sampling {_named(func)} on a grid of {grid.shape} at {instants}"
+            f" instants holds {_mib(size)} MiB, over the {_mib(SAMPLED_CEILING)} MiB"
+            " a sampled source may hold: sample on a coarser grid or at fewer"
+            " instants, or bring the values in as a simulation's cache"
+            " (CacheSource)."
         )
-    values = np.empty((len(instants), *grid.shape, components))
-    for k, t in enumerate(instants):
+    values = np.empty((instants, *grid.shape, components))
+    for k in range(instants):
+        t = None if step is None else float(first + k * step_time)
         for index in np.ndindex(grid.shape):
             position = np.array(grid.from_grid(index))
             value = func(position) if t is None else func(position, t)
@@ -623,6 +664,13 @@ def sampled(
     )
 
 
+def _mib(size: int) -> str:
+    """``size`` bytes in MiB, to the 8 bytes a sample is: never rounded onto
+    the ceiling.
+    """
+    return f"{size / 2**20:.6f}".rstrip("0").rstrip(".")
+
+
 def _named(func: Any) -> str:
     return getattr(func, "__qualname__", None) or repr(func)
 
@@ -638,7 +686,19 @@ def _sample(
     if t is not None:
         where += f" and source time {t:g}"
     try:
-        found = np.asarray(value, dtype=np.float64)
+        raw = np.asarray(value)
+    except (TypeError, ValueError) as error:
+        raise TypeError(
+            f"{_named(func)} returned {value!r} {where}, not a number."
+        ) from error
+    if raw.dtype.kind == "c":
+        raise TypeError(
+            f"{_named(func)} returned {value!r} {where}: a complex value, which a"
+            " field's channel is not. Sample its real part, its imaginary part or"
+            " its modulus, each as a source of its own."
+        )
+    try:
+        found = raw.astype(np.float64)
     except (TypeError, ValueError) as error:
         raise TypeError(
             f"{_named(func)} returned {value!r} {where}, not a number."

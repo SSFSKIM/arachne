@@ -46,13 +46,17 @@ def test_a_frame_shows_the_kept_samples_between_instants_by_each_rule():
             expected = _colour(expected_level(rule, (2, 1), Fraction(1)))
             assert _pixel(held, *sample_position(rule, (2, 1))) == expected
         counters = session.scene.counters
-        assert [c.late for c in counters] == [0] * 4
-        assert [c.calls for c in counters] == [12 * 5] * 4
+        assert [len(c.late) for c in counters] == [0] * 4
+        assert [len(c.calls) for c in counters] == [12 * 5] * 4
     finally:
         session.close()
 
 
 def test_a_render_calls_the_function_only_as_its_source_is_made(tmp_path):
+    """A render with the default of one worker draws every frame in this
+    process, so the scene's guard sees any call a frame makes. A render
+    with workers (which would draw in other processes) is not asked here.
+    """
     media = tmp_path / "media"
     settings = {
         "pixel_width": WIDTH,
@@ -63,6 +67,6 @@ def test_a_render_calls_the_function_only_as_its_source_is_made(tmp_path):
     with tempconfig(settings):
         scene = sampled_scenes.SampledDrawings()
         scene.render()
-    assert [c.calls for c in scene.counters] == [12 * 5] * 4
-    assert [c.late for c in scene.counters] == [0] * 4
+    assert [len(c.calls) for c in scene.counters] == [12 * 5] * 4
+    assert [len(c.late) for c in scene.counters] == [0] * 4
     assert list(media.rglob("SampledDrawings.mp4"))
