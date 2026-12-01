@@ -39,6 +39,13 @@ def vector_step(grid: Grid, step: int) -> np.ndarray:
     return np.stack([index[0] + step, index[1], np.zeros(grid.shape)], axis=-1)
 
 
+def flat_step(grid: Grid, step: int) -> np.ndarray:
+    """``vector_step`` stored with two components, ``(i + step, j)``: a
+    vector in the plane that leaves out its zero third component.
+    """
+    return vector_step(grid, step)[..., :2]
+
+
 def array_grid(grid: Grid = PLANE, steps: int = 3, step: float = 0.5, **kwargs):
     """An :class:`ArraySource` on ``grid``: ``level`` (scalar, in K) and, in
     the plane, ``flow`` (vector, in u/s), ``steps`` steps ``step`` apart.
@@ -66,23 +73,26 @@ def bake_grid(grid: Grid = PLANE, ticks: int = 241, **kwargs) -> BakeSource:
 
 def bake_flow(grid: Grid = PLANE, ticks: int = 241) -> BakeSource:
     """A :class:`BakeSource` of ``flow`` (a vector, in u/s) on ``grid`` in the
-    plane, tick ``k``'s row ``vector_step(k) / 64``, its bake put into the record
-    of the scene running now.
+    plane, tick ``k``'s row ``flat_step(k) / 64`` (stored with two components,
+    as a plane solver's are), its bake put into the record of the scene
+    running now.
     """
-    rows = np.stack([vector_step(grid, k) / 64 for k in range(ticks)])
+    rows = np.stack([flat_step(grid, k) / 64 for k in range(ticks)])
     ref = bake_rows(rows, channel="flow", unit="u/s")
     return BakeSource(
         ref, grid, {"flow": "flow"}, units={"flow": "u/s"}, ranks={"flow": "vector"}
     )
 
 
-def sealed_bakes(rows: np.ndarray, *, first_tick: int = 0) -> tuple[Bakes, BakeRef]:
-    """A record's bakes holding ``rows`` as the channel ``level`` in K, sealed,
-    made with no scene.
+def sealed_bakes(
+    rows: np.ndarray, *, first_tick: int = 0, channel: str = "level", unit: str = "K"
+) -> tuple[Bakes, BakeRef]:
+    """A record's bakes holding ``rows`` as the channel ``channel`` in
+    ``unit`` (``level`` in K by default), sealed, made with no scene.
     """
     bakes = Bakes()
     content = BakeContent(
-        IDENTITY, len(rows), {"level": Channel("f64", "K", np.asarray(rows))}
+        IDENTITY, len(rows), {channel: Channel("f64", unit, np.asarray(rows))}
     )
     ordinal = bakes.begin()
     bakes.seal(

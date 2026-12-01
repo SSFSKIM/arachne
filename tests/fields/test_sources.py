@@ -44,8 +44,10 @@ from .fixtures import (
     SPACE,
     array_grid,
     bake_grid_rows,
+    flat_step,
     scalar_step,
     sealed_bakes,
+    vector_step,
 )
 
 
@@ -234,6 +236,58 @@ def test_a_vector_layout_has_three_trailing_components():
     found = _at(flow, "flow", (0.0, 1.0), cells=True)
     assert found.values.shape == (1, 3)
     assert found.values[0].tolist() == [2.0, 2.0, 0.0]
+
+
+def _storage(array: np.ndarray) -> object:
+    while isinstance(array, np.ndarray) and array.base is not None:
+        array = array.base
+    return array
+
+
+def test_a_plane_vector_stored_with_two_components_reads_with_three():
+    """A vector channel on a plane grid may leave out its third component,
+    ``[nx, ny, 2]``; it reads, and comes back whole, with three, z 0, as an
+    array grid and as a bake's rows, which the drawing holds uncopied.
+    """
+    held = ArraySource(
+        PLANE,
+        {"flow": np.stack([flat_step(PLANE, k) for k in range(3)])},
+        units={"flow": "u/s"},
+        step=0.5,
+    )
+    bakes, ref = sealed_bakes(
+        np.stack([flat_step(PLANE, k) for k in range(4)]), channel="flow", unit="u/s"
+    )
+    baked = BakeSource(
+        ref, PLANE, {"flow": "flow"}, units={"flow": "u/s"}, ranks={"flow": "vector"}
+    )
+    rows = baked.resolved(Fraction(2, 60), bakes)
+    for source, time, step in (
+        (held, 1, 2),
+        (baked, Fraction(2, 60), 2),
+        (rows, Fraction(2, 60), 2),
+    ):
+        assert source.channels()["flow"].rank == "vector"
+        found = _at(
+            source, "flow", (0.0, 1.0), (-1.0, 0.5), time=time, bakes=bakes, cells=True
+        )
+        assert found.values.shape == (2, 3)
+        assert found.values.tolist() == [[2.0 + step, 2.0, 0.0], [0.0 + step, 0.0, 0.0]]
+        whole = source.grid_values("flow", Fraction(time), bakes=bakes)
+        assert whole.shape == (4, 3, 3)
+        assert not whole.flags.writeable
+        np.testing.assert_array_equal(whole, vector_step(PLANE, step))
+    # Between two steps, linear in time, still three components.
+    between = _at(held, "flow", (0.0, 1.0), time=Fraction(3, 4))
+    assert between.values.tolist() == [[3.5, 2.0, 0.0]]
+    # The rows a drawing records keep the bake's two components, a view of
+    # the content's bytes: no padded copy is stored.
+    ((name, stored),) = rows._arrays
+    assert stored.shape == (4, 3, 2)
+    assert isinstance(_storage(stored), bytes)
+    # Two components are the plane's only: in space a vector has three.
+    with pytest.raises(ValueError, match="vector one"):
+        ArraySource(SPACE, {"v": np.zeros((4, 3, 2, 2))}, units={"v": "u"})
 
 
 def test_a_grid_in_space_reads_its_three_unequal_axes():

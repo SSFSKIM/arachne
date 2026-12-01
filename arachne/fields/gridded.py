@@ -3,7 +3,10 @@ are read.
 
 **The layout.** A channel's values at one instant are an array of shape
 ``grid.shape`` (``(nx, ny)`` in the plane, ``(nx, ny, nz)`` in space), with
-three trailing components for a vector. Sample ``[i, j, k]`` sits at
+three trailing components for a vector. On a plane grid a vector may be
+stored with two, ``(nx, ny, 2)``, its third component 0: it is kept so
+(a bake's rows uncopied) and every read, and a whole array asked for, has
+the three, z 0, put back. Sample ``[i, j, k]`` sits at
 ``origin + (i, j, k) * spacing``: the origin is the centre of the first
 cell, not its corner. Read ``"nearest"``, a source's domain is its cells'
 extents (half a spacing past the outermost centres); read ``"linear"``, the
@@ -158,6 +161,25 @@ def _layout(values: np.ndarray, grid: Grid) -> np.ndarray:
     return array
 
 
+def _three(values: np.ndarray, vector: bool) -> np.ndarray:
+    """``values`` with a plane vector's left-out third component, 0, put
+    back; anything else as it is.
+    """
+    if not vector or values.shape[-1] == 3:
+        return values
+    return np.concatenate([values, np.zeros((*values.shape[:-1], 1))], axis=-1)
+
+
+def _whole(values: np.ndarray, grid: Grid) -> np.ndarray:
+    """A channel's whole array in the layout: a plane vector stored with two
+    components comes back with three, a read-only copy; any other as it is.
+    """
+    found = _three(values, values.ndim > grid.dimension)
+    if found is not values:
+        found.flags.writeable = False
+    return found
+
+
 def _empty(n: int, vector: bool) -> np.ndarray:
     return np.full((n, 3) if vector else (n,), np.nan)
 
@@ -178,7 +200,7 @@ def read_nearest(
     vector = array.ndim > grid.dimension
     out = _empty(len(points), vector)
     hit = index[inside]
-    out[inside] = array[tuple(hit.T)]
+    out[inside] = _three(array[tuple(hit.T)], vector)
     out.flags.writeable = False
     named: tuple[tuple[tuple[int, ...], ...], ...] = ()
     if cells:
@@ -220,7 +242,7 @@ def read_linear(
             step = np.array(corner)
             weight = np.prod(np.where(step == 1, part, 1.0 - part), axis=1)
             index = np.minimum(low + step, shape - 1)
-            sampled = array[tuple(index.T)]
+            sampled = _three(array[tuple(index.T)], vector)
             # A corner of no weight adds nothing: not even a NaN it holds.
             contribution = np.where(
                 (weight > 0)[:, np.newaxis] if vector else weight > 0,
@@ -271,7 +293,8 @@ class ArraySource(GriddedSource):
     """A gridded source holding its arrays (see the module's docs).
 
     ``channels`` maps a name to an array of shape ``grid.shape`` (a scalar)
-    or ``grid.shape + (3,)`` (a vector), copied in; with ``step`` given,
+    or ``grid.shape + (3,)`` (a vector; in the plane also ``+ (2,)``),
+    copied in; with ``step`` given,
     each array has a leading axis of steps, which sit at
     ``start + k * step`` of source time (``start`` 0 by default) and are
     read between by ``between``. With no ``step`` the source has its one
@@ -413,11 +436,11 @@ class ArraySource(GriddedSource):
         if steps is None:
             raise ValueError(f"The time {time} is outside the source's {self.span()}.")
         if len(steps) == 1:
-            return self._array(channel, steps[0][0])
+            return _whole(self._array(channel, steps[0][0]), self.grid)
         (low, a), (high, b) = steps
         blended = a * self._array(channel, low) + b * self._array(channel, high)
         blended.flags.writeable = False
-        return blended
+        return _whole(blended, self.grid)
 
     def read(
         self,
@@ -563,7 +586,7 @@ class BakeSource(GriddedSource):
         row = self._rows(time, bakes)
         if row is None:
             raise ValueError(f"The bake holds no row at the time {time}.")
-        return self._row_array(row, channel)
+        return _whole(self._row_array(row, channel), self.grid)
 
     def read(
         self,
@@ -670,7 +693,7 @@ class _BakeTick(GriddedSource):
         if not self._here(time):
             raise ValueError(f"These rows are of the tick {self.tick}, not of {time}.")
         assert self._arrays is not None
-        return dict(self._arrays)[channel]
+        return _whole(dict(self._arrays)[channel], self.grid)
 
     def read(
         self,

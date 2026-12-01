@@ -336,7 +336,11 @@ def test_arrows_sit_on_their_feet_and_end_at_the_source_s_vector(fixtures):
             tips = tips_scene - place[:, 3]
             values = shown.read("flow", feet, time).values
             assert np.allclose(tips - feet, values, atol=1e-12, rtol=0)
-    assert fixtures.scene.drawings[3]._field_time == 2
+    baked = fixtures.scene.drawings[3]
+    assert baked._field_time == 2
+    # The bake's rows are stored with two components, and held so.
+    ((_, row),) = baked._field_shows()._arrays
+    assert row.shape == (4, 3, 2)
 
 
 def test_uniform_arrows_in_one_colour_are_one_band():

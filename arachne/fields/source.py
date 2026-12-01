@@ -369,14 +369,18 @@ def plain_value(value: np.ndarray) -> float | tuple[float, ...]:
 def check_rank(found: Sequence[int], grid_shape: tuple[int, ...], what: str) -> str:
     """The rank of an array of shape ``found`` laid out on a grid of
     ``grid_shape``: its shape for a scalar, with three trailing components
-    for a vector.
+    for a vector; on a plane grid a vector may be stored with two, its
+    third component 0, which a read supplies.
     """
     found = tuple(found)
     if found == grid_shape:
         return "scalar"
-    if found == (*grid_shape, 3):
+    if found == (*grid_shape, 3) or (
+        len(grid_shape) == 2 and found == (*grid_shape, 2)
+    ):
         return "vector"
+    flat = f" (or {(*grid_shape, 2)})" if len(grid_shape) == 2 else ""
     raise ValueError(
         f"{what} has shape {found}; on a grid of {grid_shape} a scalar channel"
-        f" has shape {grid_shape} and a vector one {(*grid_shape, 3)}."
+        f" has shape {grid_shape} and a vector one {(*grid_shape, 3)}{flat}."
     )
