@@ -236,14 +236,14 @@ class LineProbe(Scene):
 
 
 class RowProbe(Scene):
-    """``WAVE`` on a red row of 13 dots 0.5 apart, and on a red line above it,
-    1.5 up: both displaced by its height, each at once.
+    """``WAVE`` on a red row of 13 dots 0.5 apart, and on a red line 8 wide
+    above it, 1.5 up: both displaced by its height, each at once.
     """
 
     def construct(self):
         dots = row()
         dots.set_color("#FF0000")
-        rest = line().shift(UP * 1.5).set_color("#FF0000")
+        rest = line().shift(UP * 1.5).set_stroke("#FF0000", width=8)
         self.add(Displaced(dots, WAVE, "h"), Displaced(rest, WAVE, "h"))
         self.wait(1)
 

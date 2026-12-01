@@ -122,6 +122,9 @@ def test_a_wave_on_a_row_of_dots_and_on_a_line_is_drawn_where_it_puts_them(t):
             assert _red(_at_pixel(pixels, x, height)), (x, "dot")
             assert not _red(_at_pixel(pixels, x, height + 0.25)), (x, "above the dot")
             assert not _red(_at_pixel(pixels, x, height - 0.25)), (x, "below the dot")
+            if abs(x) == 3:
+                # A pixel on the line's end is half covered by its butt.
+                continue
             assert _red(_at_pixel(pixels, x, 1.5 + height)), (x, "line")
             assert not _red(_at_pixel(pixels, x, 1.8 + height)), (x, "above the line")
     finally:
