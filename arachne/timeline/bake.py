@@ -54,6 +54,7 @@ __all__ = [
 
 import hashlib
 import math
+import operator
 import struct
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
@@ -84,6 +85,8 @@ _NAN_BITS = {
     "f32": (np.dtype("<u4"), 0x7FC00000),
     "f64": (np.dtype("<u8"), 0x7FF8000000000000),
 }
+#: How many values :meth:`Channel.adopt` checks at once (4 MiB of ``f32``).
+_ADOPT_PIECE = 2**20
 
 
 class _Frozen:
@@ -178,6 +181,77 @@ class Channel(_Frozen):
         object.__setattr__(self, "unit", unit)
         object.__setattr__(self, "_data", stored.tobytes())
         object.__setattr__(self, "_shape", tuple(int(n) for n in stored.shape))
+
+    @classmethod
+    def adopt(
+        cls, dtype: str, unit: str, data: bytes, shape: tuple[int, ...]
+    ) -> Channel:
+        """A channel that keeps ``data`` itself as its values, with no copy:
+        for a producer that writes its rows in place into a ``bytes`` object
+        of their final size, a bake too large to hold twice.
+
+        ``shape`` is ``(rows, *row_shape)``. ``data`` is exactly that many
+        values of ``dtype``, little-endian, every non-finite value already
+        the type's one quiet NaN. That is checked in pieces, so that the
+        check holds no second copy, and data that is not so is refused, never
+        rewritten. Only ``f32`` is adopted for now. In every other way the
+        channel is the one :class:`Channel` makes of the same values.
+        """
+        if dtype != "f32":
+            raise ValueError(f"A channel adopts f32 values only, not {dtype!r}.")
+        if not isinstance(unit, str):
+            raise TypeError("A channel's unit is a string.")
+        if type(data) is not bytes:
+            # What could change would change under the content's key.
+            raise TypeError(
+                f"A channel adopts a bytes object, not a {type(data).__name__}."
+            )
+        try:
+            kept = tuple(operator.index(n) for n in shape)
+        except TypeError:
+            raise TypeError(
+                f"A channel's shape is a tuple of integers, not {shape!r}."
+            ) from None
+        if not kept:
+            raise ValueError("A channel's values have a row axis first.")
+        if min(kept) < 0:
+            raise ValueError(f"A channel's shape has no negative length: {kept}.")
+        stored = DTYPES[dtype][1]
+        size = math.prod(kept) * stored.itemsize
+        if len(data) != size:
+            raise ValueError(
+                f"{dtype} values of shape {kept} are {size} bytes; "
+                f"these are {len(data)} bytes."
+            )
+        values = np.frombuffer(data, dtype=stored)
+        try:
+            # The view :attr:`values` will make; some shapes no array can take.
+            values.reshape(kept)
+        except ValueError as error:
+            raise ValueError(
+                f"A channel's shape {kept} is not an array's: {error}"
+            ) from None
+        bits, nan = _NAN_BITS[dtype]
+        words = np.frombuffer(data, dtype=bits)
+        for start in range(0, values.size, _ADOPT_PIECE):
+            end = start + _ADOPT_PIECE
+            odd = np.isfinite(values[start:end])
+            np.logical_not(odd, out=odd)
+            odd &= words[start:end] != nan
+            if odd.any():
+                index = start + int(odd.argmax())
+                raise ValueError(
+                    f"Value {index} is non-finite and not the one quiet NaN "
+                    f"(0x{int(words[index]):0{2 * stored.itemsize}X}); "
+                    "a channel adopts canonical values only."
+                )
+        channel = cls.__new__(cls)
+        setting = object.__setattr__
+        setting(channel, "dtype", dtype)
+        setting(channel, "unit", unit)
+        setting(channel, "_data", data)
+        setting(channel, "_shape", kept)
+        return channel
 
     @property
     def values(self) -> np.ndarray:

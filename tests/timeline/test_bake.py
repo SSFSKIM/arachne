@@ -406,3 +406,131 @@ def test_a_feature_is_one_unambiguous_name(features):
 def test_an_identitys_fields_are_strings():
     with pytest.raises(TypeError, match="are strings"):
         dataclasses.replace(IDENTITY, solver_version=2.0)
+
+
+def _f32_bytes(values) -> bytes:
+    return np.asarray(values, dtype="<f4").tobytes()
+
+
+def test_an_adopted_channel_keeps_the_bytes_it_is_handed():
+    data = _f32_bytes(np.arange(24).reshape(4, 2, 3))
+    channel = Channel.adopt("f32", "u", data, (4, 2, 3))
+    assert channel._data is data
+    row = channel.values[2]
+    owner = row
+    while isinstance(owner, np.ndarray):
+        owner = owner.base
+    assert owner is data
+    assert not row.flags.writeable
+    assert row.tolist() == [[12.0, 13.0, 14.0], [15.0, 16.0, 17.0]]
+
+
+def test_an_adopted_channel_is_a_channel_made_the_landed_way():
+    import pickle
+
+    values = np.arange(4 * 2 * 3, dtype=np.float32).reshape(4, 2, 3) - 7.5
+    values[1, 0, 2] = np.nan
+    landed = Channel("f32", "u", values)
+    adopted = Channel.adopt("f32", "u", _f32_bytes(landed.values), (4, 2, 3))
+    assert (adopted.dtype, adopted.unit) == (landed.dtype, landed.unit)
+    assert (adopted.shape, adopted.rows) == (landed.shape, landed.rows) == ((2, 3), 4)
+    assert adopted.values.dtype == landed.values.dtype
+    assert adopted.values.tobytes() == landed.values.tobytes()
+    assert repr(adopted) == repr(landed)
+    assert pickle.dumps(adopted) == pickle.dumps(landed)
+    again = pickle.loads(pickle.dumps(adopted))
+    assert again.values.tobytes() == landed.values.tobytes()
+
+    def content(pose: Channel) -> BakeContent:
+        energy = Channel("f64", "1", np.linspace(0, 1, 4))
+        return BakeContent(IDENTITY, 4, {"pose": pose, "energy": energy})
+
+    assert content(adopted).canonical_bytes() == content(landed).canonical_bytes()
+    assert content(adopted).key == content(landed).key
+    with pytest.raises(AttributeError, match="immutable"):
+        adopted.unit = "m"
+
+
+@pytest.mark.parametrize(
+    ("dtype", "unit", "data", "shape", "error", "words"),
+    [
+        ("f32", "1", _f32_bytes(np.zeros(6)), (2, 4), ValueError, "24 bytes"),
+        ("f32", "1", _f32_bytes(np.zeros(6)), (7,), ValueError, "28 bytes"),
+        ("f64", "1", np.zeros(3).tobytes(), (3,), ValueError, "f32"),
+        ("f16", "1", _f32_bytes(np.zeros(3)), (3,), ValueError, "f32"),
+        ("f32", 1, _f32_bytes(np.zeros(3)), (3,), TypeError, "unit"),
+        ("f32", "1", bytearray(12), (3,), TypeError, "bytes"),
+        ("f32", "1", memoryview(bytes(12)), (3,), TypeError, "bytes"),
+        ("f32", "1", np.zeros(3, dtype=np.float32), (3,), TypeError, "bytes"),
+        ("f32", "1", bytes(12), (), ValueError, "row axis"),
+        ("f32", "1", bytes(12), (3, -1), ValueError, "shape"),
+        ("f32", "1", bytes(12), (3.0,), TypeError, "shape"),
+        ("f32", "1", bytes(4), (1,) * 65, ValueError, "not an array's"),
+        ("f32", "1", b"", (0, 2**63), ValueError, "not an array's"),
+    ],
+    ids=[
+        "too short",
+        "too long",
+        "f64",
+        "an unknown type",
+        "a unit that is no string",
+        "a bytearray",
+        "a memoryview",
+        "an array",
+        "no row axis",
+        "a negative length",
+        "a float length",
+        "more axes than an array has",
+        "an empty shape too large for an array",
+    ],
+)
+def test_an_adoption_refuses_what_is_not_a_channel_s_bytes(
+    dtype, unit, data, shape, error, words
+):
+    with pytest.raises(error, match=words):
+        Channel.adopt(dtype, unit, data, shape)
+
+
+def test_an_adopted_channel_may_hold_no_rows():
+    channel = Channel.adopt("f32", "u", b"", (0, 2))
+    assert (channel.rows, channel.shape) == (0, (2,))
+    assert channel.values.shape == (0, 2)
+
+
+@pytest.mark.parametrize(
+    "bits",
+    [0xFFC00000, 0x7FC00001, 0x7F800001, 0x7F800000, 0xFF800000],
+    ids=["negative nan", "nan with a payload", "signalling nan", "inf", "-inf"],
+)
+def test_an_adoption_refuses_a_non_finite_value_that_is_not_the_one_quiet_nan(bits):
+    values = np.zeros(10, dtype="<f4")
+    values.view("<u4")[3] = 0x7FC00000
+    assert Channel.adopt("f32", "1", values.tobytes(), (5, 2)).rows == 5
+    values.view("<u4")[7] = bits
+    with pytest.raises(ValueError, match="quiet NaN"):
+        Channel.adopt("f32", "1", values.tobytes(), (5, 2))
+
+
+def test_an_adoption_finds_a_non_canonical_value_in_the_last_piece():
+    # Past several of the pieces the check reads, in a short last one.
+    values = np.zeros(2**22 + 5, dtype="<f4")
+    values.view("<u4")[-1] = 0xFFC00000
+    with pytest.raises(ValueError, match="quiet NaN"):
+        Channel.adopt("f32", "1", values.tobytes(), (values.size,))
+
+
+def test_adopting_32_mib_copies_none_of_it():
+    import tracemalloc
+
+    values = np.ones((8, 1024, 1024), dtype="<f4")
+    values.view("<u4")[::3, ::5, ::7] = 0x7FC00000
+    data = values.tobytes()
+    del values
+    tracemalloc.start()
+    try:
+        channel = Channel.adopt("f32", "u/s", data, (8, 1024, 1024))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 12 * 2**20
+    assert channel._data is data
