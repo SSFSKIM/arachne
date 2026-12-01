@@ -17,12 +17,20 @@ from arachne import (
     DensityPlot,
     ErrorBars,
     FadeIn,
+    FieldPicture,
+    FieldVectors,
+    Formula,
     Histogram,
     ListLinePlot,
     RegionPlot,
     ScatterPlot,
     Scene,
     Still,
+    T,
+    X,
+    Y,
+    sin,
+    vec,
 )
 
 
@@ -66,4 +74,23 @@ class PlotFamilies(Scene):
         self.play(domain.animate.shift(DOWN), run_time=0.5)
 
 
-SCENES = (ManifestStill, PlotFamilies)
+class FieldDrawings(Scene):
+    """A wave's colour picture and a field's arrows on the scene's clock, moved:
+    an image and paths Cairo draws, derived from their sources at each frame.
+    """
+
+    def construct(self):
+        wave = Formula(dimension=2, height=sin(2 * X - 3 * T), units={"height": "u"})
+        swirl = Formula(dimension=2, flow=vec(-Y, X) * (1 + 0.5 * sin(T)))
+        picture = FieldPicture(wave, "height", (-3, 3), (-2, 2), resolution=(48, 32))
+        arrows = FieldVectors(
+            swirl, "flow", (-2, 2), (-1.5, 1.5), step=0.5, length_scale=0.3
+        )
+        picture.shift(3 * LEFT)
+        arrows.shift(3 * RIGHT)
+        self.add(picture, arrows)
+        self.wait(0.5)
+        self.play(arrows.animate.shift(DOWN).scale(0.75), run_time=0.5)
+
+
+SCENES = (ManifestStill, PlotFamilies, FieldDrawings)

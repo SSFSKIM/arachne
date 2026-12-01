@@ -160,6 +160,12 @@ MADE_WITH_ARGUMENTS = {
     "ListLinePlot": lambda: ListLinePlot([(0, 0), (1, 1)]),
     "Histogram": lambda: Histogram([0, 1, 1, 2], bins=2),
     "ErrorBars": lambda: ErrorBars([(0, 0), (1, 1)], [0.5, 0.25]),
+    "FieldPicture": lambda: FieldPicture(
+        Formula(dimension=2, h=sin(X - T)), "h", (0, 1), (0, 1), resolution=(4, 4)
+    ),
+    "FieldVectors": lambda: FieldVectors(
+        Formula(dimension=2, v=vec(-Y, X)), "v", (0, 1), (0, 1), bands=4
+    ),
     "DensityPlot": lambda: DensityPlot(
         lambda x, y: x, (0, 1), (0, 1), resolution=(4, 4)
     ),

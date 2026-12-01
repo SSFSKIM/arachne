@@ -1475,6 +1475,8 @@ PURE_ENGINE_CACHES = {
     "arachne.lint.parts._backdrop_type",
     "arachne.lint.parts._unit_types",
     "arachne.lint.parts._text_like_types",
+    "arachne.mobject.fields.picture._picture_pixels",
+    "arachne.mobject.fields.vectors._arrow_bands",
     "arachne.mobject.types.vectorized_mobject._bezier_parameters",
     "arachne.timeline.dispatch._all_engine_classes",
     "arachne.timeline.dispatch.draw_methods",
