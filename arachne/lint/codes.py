@@ -629,10 +629,12 @@ _TABLE = (
         " scene, recorded at the instant it would show the source there, the"
         " drawing holding the nearest end of the source's time, and every frame"
         " of the scene refused, so nothing is drawn with a hole in it",
-        "Keep the drawing's region inside the source's domain, and its clock"
-        " inside the source's time: start the drawing where the source begins"
-        " (start=), slow it (rate=), end its stay before the source ends, or stop"
-        " it (running = False).",
+        "Keep the drawing inside its source's domain and time: its region inside"
+        " the domain, and its clock inside the source's time (start it where the"
+        " source begins with start=, slow it with rate=, end its stay before the"
+        " source ends, or stop it with running = False); for a path whose state"
+        " stops being finite, change the law or the starting state so the path"
+        " stays finite over the play.",
         ("subject", "t", "source_time", "span", "domain", "positions"),
     ),
     Code(
