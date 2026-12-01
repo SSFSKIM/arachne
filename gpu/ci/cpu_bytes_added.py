@@ -7,10 +7,14 @@ here: drawn with and without the GPU build at one revision, and never at the bas
 from __future__ import annotations
 
 from arachne import (
+    BLUE,
     DOWN,
     LEFT,
+    RED,
     RIGHT,
     UP,
+    VX,
+    VY,
     Axes,
     BoxShape,
     CacheSource,
@@ -29,6 +33,7 @@ from arachne import (
     Formula,
     Histogram,
     Inflow,
+    Law,
     Line,
     ListLinePlot,
     Outflow,
@@ -40,6 +45,7 @@ from arachne import (
     Slip,
     Still,
     T,
+    Trajectory,
     VGroup,
     X,
     Y,
@@ -195,6 +201,25 @@ class PlaneFieldDrawings(Scene):
         self.play(contours.animate.shift(DOWN).scale(0.75), run_time=0.5)
 
 
+class FieldPaths(Scene):
+    """Paths through laws on the scene's clock: two from one point under a turn
+    proportional to speed, one of them moved, and a fall placed on axes: paths
+    Cairo draws, derived from their integrated tables at each frame.
+    """
+
+    def construct(self):
+        turning = Law(vec(-1.5 * VY, 1.5 * VX))
+        right = Trajectory(turning, (0, 0), (1.5, 0), duration=2, color=RED)
+        up = Trajectory(turning, (0, 0), (0, 1.5), duration=2, color=BLUE)
+        axes = Axes(x_range=[0, 2, 1], y_range=[-1, 1, 1], x_length=3, y_length=2)
+        axes.shift(4 * RIGHT)
+        fall = Trajectory(Law((0, -1)), (0, 0.5), (1, 0), duration=2, axes=axes)
+        self.add(axes, right, up, fall)
+        self.wait(0.5)
+        self.play(up.animate.shift(LEFT), run_time=0.5)
+        self.wait(0.5)
+
+
 SCENES = (
     ManifestStill,
     PlotFamilies,
@@ -202,4 +227,5 @@ SCENES = (
     CacheDrawings,
     FluidDrawings,
     PlaneFieldDrawings,
+    FieldPaths,
 )

@@ -18,8 +18,10 @@ once (``math``'s for a number, numpy's for an array), so a name a scene
 star-imports from here still does what ``math``'s or numpy's did.
 
 A node of an expression is a value of a registered node class (this
-module's, and the waves'), checked when it is made; a vector has three components, built by :func:`vec`, and
-an expression's rank (scalar or vector) is checked as it is built.
+module's, the waves' and a law's), checked when it is made; a vector has three components, built by :func:`vec`, and
+an expression's rank (scalar or vector) is checked as it is built. A law's
+nodes (a velocity, a reading of a source: :mod:`.law`) are refused in a
+:class:`Formula`.
 """
 
 from __future__ import annotations
@@ -267,6 +269,24 @@ class Wave(Expr):
 
     def _in_plane(self) -> bool:
         """Whether nothing it declares leaves the plane."""
+        raise NotImplementedError
+
+
+class LawNode(Expr):
+    """A node only a law holds (:mod:`.law`): a velocity, a source's reading,
+    a metric's straightest path. It evaluates itself, from the positions,
+    velocities and time of the law's evaluation, and gives its own bytes. A
+    formula, a field of the position and the time alone, holds none.
+    """
+
+    __slots__ = ()
+
+    def _evaluate(self, env: Mapping[str, Any]) -> Any:
+        """Its values at ``env``'s positions, velocities and time."""
+        raise NotImplementedError
+
+    def _bytes(self) -> bytes:
+        """Its declaration, the same bytes in every process."""
         raise NotImplementedError
 
 
@@ -550,6 +570,8 @@ def _value(node: Expr, env: Mapping[str, Any]) -> Any:
     if isinstance(node, Wave):
         with np.errstate(all="ignore"):
             return node._values(env)
+    if isinstance(node, LawNode):
+        return node._evaluate(env)
     assert type(node) is Op
     values = [_value(arg, env) for arg in node.args]
     with np.errstate(all="ignore"):
@@ -564,6 +586,8 @@ def _canonical(node: Expr) -> bytes:
         return b"C" + struct.pack("<d", node.value)
     if isinstance(node, Wave):
         return b"W" + _text(type(node).__name__) + node._bytes()
+    if isinstance(node, LawNode):
+        return b"L" + _text(type(node).__name__) + node._bytes()
     assert type(node) is Op
     parts = [_canonical(arg) for arg in node.args]
     return (
@@ -585,6 +609,13 @@ def _symbols(node: Expr) -> set[str]:
     if type(node) is Op:
         return set().union(*(_symbols(arg) for arg in node.args))
     return set()
+
+
+def _law_nodes(node: Expr) -> bool:
+    """Whether ``node`` holds a node only a law holds."""
+    if isinstance(node, LawNode):
+        return True
+    return type(node) is Op and any(_law_nodes(arg) for arg in node.args)
 
 
 def _in_plane(node: Expr) -> bool:
@@ -730,6 +761,12 @@ class Formula(Source):
         exprs = tuple((name, _term(value)) for name, value in channels.items())
         named = units_of(channels, units)
         for name, expr in exprs:
+            if _law_nodes(expr):
+                raise ValueError(
+                    f"The channel {name!r} holds a velocity or a reading of a"
+                    " source, which only a law holds: a formula is a field of the"
+                    " position and the time (arachne.fields.law)."
+                )
             if dimension == 2 and "Z" in _symbols(expr):
                 raise ValueError(
                     f"The channel {name!r} reads Z, which a formula in the plane has not."

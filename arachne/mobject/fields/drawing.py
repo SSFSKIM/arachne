@@ -95,19 +95,21 @@ quantities.register(
     PREFIX, owner="arachne.mobject.fields", units=("s", "u", "1", "u/s", "1/s")
 )
 
-#: The placement that leaves a source's coordinates as the scene's.
-IDENTITY = np.array(
-    [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
-)
-IDENTITY.flags.writeable = False
-
 _NO_POINTS = adopt(np.zeros((0, 3)), FrozenPoints)
 
 
-def _read_only(array: Any) -> np.ndarray:
-    found = np.array(array, dtype=np.float64)
-    found.flags.writeable = False
-    return found
+def _read_only(array: Any) -> FrozenPoints:
+    """A copy of ``array``, read-only, and read-only in every copy of the
+    drawing too (a copy shares it), as the record needs of what a frame
+    reads.
+    """
+    return adopt(np.array(array, dtype=np.float64), FrozenPoints)
+
+
+#: The placement that leaves a source's coordinates as the scene's.
+IDENTITY = _read_only(
+    [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+)
 
 
 def place_points(
@@ -301,6 +303,15 @@ def _running_bakes() -> Bakes | None:
     return None if recorder is None else recorder.ensure_record().bakes
 
 
+def clock_of(start: Any, rate: Any) -> tuple[Fraction, Fraction]:
+    """A drawing's ``start`` and ``rate``, exactly; a rate of 0 is refused."""
+    start = _exact(start, "A start")
+    rate = _exact(rate, "A rate")
+    if rate == 0:
+        raise ValueError("A rate is not 0: hold a drawing still with running = False.")
+    return start, rate
+
+
 def _exact(value: Any, what: str) -> Fraction:
     if isinstance(value, bool) or not isinstance(value, (int, float, Fraction)):
         raise TypeError(f"{what} is a number, not {value!r}.")
@@ -369,18 +380,12 @@ class FieldDrawing:
         present instant, before anything is sampled.
         """
         source = checked_source(source, f"A {type(self).__name__}")
-        start = _exact(start, "A start")
-        rate = _exact(rate, "A rate")
-        if rate == 0:
-            raise ValueError(
-                "A rate is not 0: hold a drawing still with running = False."
-            )
+        start, rate = clock_of(start, rate)
         if isinstance(source, BakeSource) and (start != 0 or rate != 1):
             raise ValueError(
                 "A drawing of a bake runs on scene time: its start is 0 and its rate 1."
             )
         self._field_showable(source, channel)
-        now = _present()
         own = self.__dict__
         own["_field_source"] = source
         own["_field_source_key"] = source.key
@@ -388,15 +393,7 @@ class FieldDrawing:
         own["_field_sampling"] = sampling
         own["_field_samples"] = tuple(int(n) for n in samples)
         own["_field_spacing"] = tuple(float(s) for s in spacing)
-        own["_field_start"] = start
-        own["_field_rate"] = rate
-        own["_field_running"] = True
-        own["_field_driven"] = False
-        own["_field_place"] = IDENTITY if place is None else place
-        tick = Fraction(0) if now is None else tick_time(now)
-        own["_field_time"] = rate * (tick - start)
-        own["_field_shown"] = None
-        own["_field_shown_key"] = None
+        self._init_clock(place=place, start=start, rate=rate)
         bakes = _running_bakes() if source.needs_bakes() else None
         self._field_within_span(own["_field_time"], bakes)
         self._field_resolve(bakes)
@@ -404,6 +401,26 @@ class FieldDrawing:
         if not self._field_part:
             self._field_check_sampling()
         _notice(self)
+
+    def _init_clock(
+        self, *, place: np.ndarray | None, start: Fraction, rate: Fraction
+    ) -> None:
+        """Put the drawing in its place (``place``, or the identity) and on
+        its clock (``start`` and ``rate``, exact, from :func:`clock_of`),
+        running and not yet driven, showing the source time of the scene's
+        present tick: the state every drawing records, whatever it shows.
+        """
+        now = _present()
+        tick = Fraction(0) if now is None else tick_time(now)
+        own = self.__dict__
+        own["_field_start"] = start
+        own["_field_rate"] = rate
+        own["_field_running"] = True
+        own["_field_driven"] = False
+        own["_field_place"] = IDENTITY if place is None else place
+        own["_field_time"] = rate * (tick - start)
+        own["_field_shown"] = None
+        own["_field_shown_key"] = None
 
     def _field_showable(self, source: Source, channel: str) -> None:
         """Refuse, as ``field.unshowable``, a channel the source does not

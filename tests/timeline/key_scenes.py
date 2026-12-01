@@ -184,6 +184,9 @@ MADE_WITH_ARGUMENTS = {
     "Displaced": lambda: Displaced(
         VGroup(Dot(LEFT), Dot(RIGHT)), Formula(dimension=2, h=sin(X - T)), "h"
     ),
+    "Trajectory": lambda: Trajectory(
+        Law(vec(-VY, VX)), (0, 0), (1, 0), duration=0.5, start=-0.25
+    ),
     "DensityPlot": lambda: DensityPlot(
         lambda x, y: x, (0, 1), (0, 1), resolution=(4, 4)
     ),
