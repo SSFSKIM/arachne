@@ -69,6 +69,7 @@ HIDDEN = [
     "assets",
     "compose",
     "effects",
+    "fields",
     "layers",
     "lint",
     "quantities",
@@ -125,18 +126,27 @@ def test_the_star_binds_every_public_name_but_the_new_modules():
 
 
 def test_the_subpackages_are_reached_by_their_paths():
-    from arachne import assets, compose, effects, quantities, routing, simulation
+    from arachne import (
+        assets,
+        compose,
+        effects,
+        fields,
+        quantities,
+        routing,
+        simulation,
+    )
 
     assert arachne.simulation is simulation
-    for module in (assets, compose, effects, quantities, routing, simulation):
+    assert arachne.fields is fields
+    for module in (assets, compose, effects, fields, quantities, routing, simulation):
         assert isinstance(module, types.ModuleType)
         assert sys.modules[module.__name__] is module
     assert callable(arachne.quantities.register)
 
 
-@pytest.mark.parametrize("module", ["assets", "effects", "simulation"])
+@pytest.mark.parametrize("module", ["assets", "effects", "fields", "simulation"])
 def test_every_name_a_star_imported_subpackage_exports_is_in_the_star(module):
-    """The package star-imports these three: their classes and functions stay."""
+    """The package star-imports these four: their classes and functions stay."""
     star = _star()
     package = getattr(arachne, module)
     exported = getattr(package, "__all__", None) or [

@@ -198,6 +198,27 @@ IMMUTABLE_TYPES: dict[str, str] = {
     "arachne.mobject.media.objects._Made": (
         "The line that made a media object, a frozen dataclass of one number."
     ),
+    "fractions.Fraction": (
+        "An exact number: a field drawing's source time and clock. Python's "
+        "fractions are immutable."
+    ),
+    "arachne.mobject.three_d.coloring.ScaleColoring": (
+        "A field picture's or arrows' colouring: a frozen dataclass of tuples of "
+        "floats."
+    ),
+    **{
+        f"arachne.fields.{name}": (
+            "A field source a drawing holds and reads as it is drawn: an immutable "
+            "value of an engine class, its fields set once when it is made and its "
+            "arrays read-only (copied in, or views over a sealed bake's bytes)."
+        )
+        for name in (
+            "expr.Formula",
+            "gridded.ArraySource",
+            "gridded.BakeSource",
+            "gridded._BakeTick",
+        )
+    },
 }
 
 #: A value of a recorded state whose drawing inputs the record keeps apart.
