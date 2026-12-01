@@ -126,18 +126,25 @@ def make_case(
             for arm in ("exact", "approximate")
         },
     }
+    record["arms"]["exact"]["split_lap"] = {"wall_s": 0.3, "stats": STATS}
     if control:
         record["control"] = {"object": 3, "shown_pixels": 9, "stats": STATS}
     (d / f"{name}.json").write_text(json.dumps(record))
 
 
-def manifest(d: Path, cases: list[tuple[str, str, bool]], run: str = RUN) -> None:
+def manifest(
+    d: Path,
+    cases: list[tuple[str, str, bool]],
+    run: str = RUN,
+    only: list[str] | None = None,
+) -> None:
     (d / "manifest.json").write_text(
         json.dumps(
             {
                 "run": run,
                 "arms": ["exact", "approximate"],
                 "compare": True,
+                "only": only or [],
                 "cases": [{"name": n, "group": g, "control": c} for n, g, c in cases],
             }
         )
@@ -268,6 +275,102 @@ def test_the_kit_subset_is_the_declared_one(tmp_path):
     )
     counted = {r["case"]: r["counted"] for r in out["rules"]["2"]["rows"]}
     assert counted == {"kit-plain-0": True, "kit-paint-0": False}
+
+
+def edit_record(d: Path, name: str, change) -> None:
+    path = d / f"{name}.json"
+    record = json.loads(path.read_text())
+    change(record)
+    path.write_text(json.dumps(record))
+
+
+def test_a_device_error_is_a_failure_not_a_refusal(tmp_path):
+    make_case(tmp_path, "official-x-0-300x200")
+
+    def lost(record):
+        record["arms"]["exact"] = {"error": "the device failed: lost", "wall_s": 1.0}
+
+    edit_record(tmp_path, "official-x-0-300x200", lost)
+    measure_compare.main(str(tmp_path), "official-x-0-300x200")
+    manifest(tmp_path, [("official-x-0-300x200", "official", True)])
+    out = summarise(tmp_path)
+    state = out["harness"]["statuses"]["official-x-0-300x200"]["exact"]
+    assert state == {"state": "failed", "why": "the device failed: lost"}
+    assert any(
+        "exact: failed: the device failed" in f for f in out["harness"]["failures"]
+    )
+    assert (
+        out["rules"]["2"]["stop_reading"] == "no stop on compared frames; 1 unavailable"
+    )
+
+
+def test_a_typed_refusal_is_no_failure(tmp_path):
+    make_case(tmp_path, "official-x-0-300x200", control=False)
+
+    def refused(record):
+        for arm in ("exact", "approximate"):
+            record["arms"][arm] = {"refused": "render.unsupported: deep", "wall_s": 1.0}
+
+    edit_record(tmp_path, "official-x-0-300x200", refused)
+    manifest(tmp_path, [("official-x-0-300x200", "official", False)])
+    out = summarise(tmp_path)
+    assert out["harness"]["failures"] == []
+    states = out["harness"]["statuses"]["official-x-0-300x200"]
+    assert states["exact"]["state"] == "refused"
+
+
+def test_a_failed_extra_lap_is_a_failure(tmp_path):
+    make_case(tmp_path, "official-x-0-300x200")
+
+    def split_failed(record):
+        record["arms"]["exact"]["split_lap"] = {"error": "the device failed: lost"}
+
+    edit_record(tmp_path, "official-x-0-300x200", split_failed)
+    measure_compare.main(str(tmp_path), "official-x-0-300x200")
+    manifest(tmp_path, [("official-x-0-300x200", "official", True)])
+    out = summarise(tmp_path)
+    assert any("the split lap failed" in f for f in out["harness"]["failures"])
+
+
+def test_a_conservative_device_error_is_a_failure_and_an_absence_is_not(tmp_path):
+    make_case(tmp_path, "official-x-0-300x200")
+    measure_compare.main(str(tmp_path), "official-x-0-300x200")
+    manifest(tmp_path, [("official-x-0-300x200", "official", True)])
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | {"conservative": True}))
+
+    def with_triangles(reading):
+        def change(record):
+            record["core"]["rows"] = {"triangles": 2}
+            record["conservative"] = reading
+
+        return change
+
+    absent = {"unavailable": "the adapter does not offer CONSERVATIVE_RASTERIZATION"}
+    edit_record(tmp_path, "official-x-0-300x200", with_triangles(absent))
+    assert summarise(tmp_path)["harness"]["failures"] == []
+    edit_record(tmp_path, "official-x-0-300x200", with_triangles({"error": "lost"}))
+    failures = summarise(tmp_path)["harness"]["failures"]
+    assert any("conservative bench device failed" in f for f in failures)
+    unreconciled = {
+        "box_pixels": 10,
+        "boxes": {"fragments": 9, "laps_s": [0.1]},
+        "conservative": {"fragments": 8, "laps_s": [0.1]},
+        "plain": {"fragments": 6, "laps_s": [0.1]},
+        "triangles": 2,
+    }
+    edit_record(tmp_path, "official-x-0-300x200", with_triangles(unreconciled))
+    failures = summarise(tmp_path)["harness"]["failures"]
+    assert any("do not reconcile" in f for f in failures)
+
+
+def test_an_unmatched_only_measures_nothing_and_fails(tmp_path):
+    manifest(tmp_path, [], only=["official-nope"])
+    out = summarise(tmp_path)
+    assert (
+        "--only official-nope matches no case of this run" in out["harness"]["failures"]
+    )
+    assert any("names no case" in f for f in out["harness"]["failures"])
 
 
 def test_markdown_renders(tmp_path):

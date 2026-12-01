@@ -430,8 +430,9 @@ fn find_cycle(next: &[Vec<usize>]) -> Option<Vec<usize>> {
 /// front and behind, read as one object in front of another. The three bands each pass over the
 /// next and under the one before, so no one order of the three holds across the frame: the
 /// witness is a cycle of three objects among the pairs the resolve decided, each edge at a pixel
-/// named. A pixel whose own pairs cycle is recorded too where one is found; this geometry is not
-/// built to make one.
+/// named: a counterexample to a global sort, not a cyclic resolve in one pixel. A pixel whose own
+/// pairs cycle is recorded too where one is found; this geometry is not built to make one (that
+/// proof is task 5's deep non-transitive probe).
 fn cycle_witness(
     drawer: &mut Drawer,
     data: &PreparedData,
@@ -672,6 +673,12 @@ fn control_object(core: &[LeafRow], held: &[u32], cluster: f64) -> Option<(u32, 
     pick.map(|(n, o)| (o, n))
 }
 
+/// Whether the drawer's error is a typed refusal of the workload (`render.unsupported`), recorded
+/// by name and no failure; any other (the device's, malformed input) is the harness's failure.
+fn refused_by_drawer(e: &arachne_gpu::DrawError) -> bool {
+    matches!(e, arachne_gpu::DrawError::Unsupported(_))
+}
+
 fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
@@ -776,8 +783,15 @@ impl Run {
         let prepared = match case.stream.prepared(w, h) {
             Ok(p) => p,
             Err(e) => {
-                record["core"] =
-                    json!({"refused": e.to_string(), "prepare_wall_s": secs(t.elapsed())});
+                let key = if matches!(e, arachne_core::stream::DrawError::Unsupported(_)) {
+                    "refused"
+                } else {
+                    self.failures
+                        .push(format!("{}: the core's preparation: {e}", case.name));
+                    "error"
+                };
+                record["core"] = json!({"prepare_wall_s": secs(t.elapsed())});
+                record["core"][key] = json!(e.to_string());
                 return self.finish(&case.name, record, started, false);
             }
         };
@@ -818,6 +832,7 @@ impl Run {
         // with nothing).
         let mut core: Option<Vec<LeafRow>> = None;
         let mut arms = serde_json::Map::new();
+        let mut failed: Vec<String> = Vec::new();
         let bindings = self.bindings;
         for arm in self.o.arms.clone() {
             let name = arm_name(arm);
@@ -830,10 +845,15 @@ impl Run {
             let reported = match reported {
                 Ok(r) => r,
                 Err(e) => {
-                    arms.insert(
-                        name.into(),
-                        json!({"refused": e.to_string(), "wall_s": secs(wall)}),
-                    );
+                    let key = if refused_by_drawer(&e) {
+                        "refused"
+                    } else {
+                        failed.push(format!("{} {name}: {e}", case.name));
+                        "error"
+                    };
+                    let mut entry = json!({"wall_s": secs(wall)});
+                    entry[key] = json!(e.to_string());
+                    arms.insert(name.into(), entry);
                     continue;
                 }
             };
@@ -844,7 +864,11 @@ impl Run {
                 match drawer.draw_data(&data) {
                     Ok(d) => timings
                         .push(json!({"wall_s": secs(t.elapsed()), "stats": stats_json(&d.stats)})),
-                    Err(e) => timings.push(json!({"refused": e.to_string()})),
+                    // The frame drew once: a lap of it that does not is the harness's failure.
+                    Err(e) => {
+                        failed.push(format!("{} {name}: a timed lap: {e}", case.name));
+                        timings.push(json!({"error": e.to_string()}))
+                    }
                 }
             }
             // One lap more, apart from the timed ones: the count's pass and its read-back
@@ -860,11 +884,17 @@ impl Run {
                 let t = Instant::now();
                 split_lap = match drawer.draw_data(&data) {
                     Ok(d) => json!({"wall_s": secs(t.elapsed()), "stats": stats_json(&d.stats)}),
-                    Err(e) => json!({"refused": e.to_string()}),
+                    Err(e) => {
+                        failed.push(format!("{} {name}: the split lap: {e}", case.name));
+                        json!({"error": e.to_string()})
+                    }
                 };
                 drawer.tune(Tuning::default());
                 if case.name.starts_with("stress-cycle-of-three") {
                     witness = cycle_witness(drawer, &data, &reported.leaves);
+                    if let Some(e) = witness.get("error") {
+                        failed.push(format!("{} the witness's trace: {e}", case.name));
+                    }
                 }
             }
             if core.is_none() {
@@ -923,7 +953,13 @@ impl Run {
                 rows.push(match drawer.draw_data(&data) {
                     Ok(d) => json!({"pool_records": full / share, "wall_s": secs(t.elapsed()),
                                     "stats": stats_json(&d.stats)}),
-                    Err(e) => json!({"pool_records": full / share, "refused": e.to_string()}),
+                    Err(e) if refused_by_drawer(&e) => {
+                        json!({"pool_records": full / share, "refused": e.to_string()})
+                    }
+                    Err(e) => {
+                        failed.push(format!("{} the sweep at {}: {e}", case.name, full / share));
+                        json!({"pool_records": full / share, "error": e.to_string()})
+                    }
                 });
             }
             drawer.tune(arachne_gpu::drawer::Tuning::default());
@@ -932,32 +968,34 @@ impl Run {
 
         if self.o.conservative && !data.triangles.is_empty() {
             let software = self.o.door == DoorKind::Software;
-            record["conservative"] =
-                match arachne_gpu::bench::conservative::measure(&data, software, 3) {
-                    Ok(arachne_gpu::bench::conservative::Reading::Unavailable {
-                        reason,
-                        adapter,
-                    }) => {
-                        json!({"unavailable": reason, "adapter": adapter})
-                    }
-                    Ok(arachne_gpu::bench::conservative::Reading::Measured {
-                        adapter,
-                        triangles,
-                        box_pixels,
-                        boxes,
-                        conservative,
-                        plain,
-                    }) => {
-                        let side = |v: &arachne_gpu::bench::conservative::Visited| {
-                            json!({"fragments": v.fragments,
+            record["conservative"] = match arachne_gpu::bench::conservative::measure(
+                &data, software, 3,
+            ) {
+                Ok(arachne_gpu::bench::conservative::Reading::Unavailable { reason, adapter }) => {
+                    json!({"unavailable": reason, "adapter": adapter})
+                }
+                Ok(arachne_gpu::bench::conservative::Reading::Measured {
+                    adapter,
+                    triangles,
+                    box_pixels,
+                    boxes,
+                    conservative,
+                    plain,
+                }) => {
+                    let side = |v: &arachne_gpu::bench::conservative::Visited| {
+                        json!({"fragments": v.fragments,
+                               "timing": "draw submission to completion; excludes its counter read-back",
                                "laps_s": v.laps.iter().map(|d| secs(*d)).collect::<Vec<_>>()})
-                        };
-                        json!({"adapter": adapter, "triangles": triangles, "box_pixels": box_pixels,
+                    };
+                    json!({"adapter": adapter, "triangles": triangles, "box_pixels": box_pixels,
                            "boxes": side(&boxes), "conservative": side(&conservative),
                            "plain": side(&plain)})
-                    }
-                    Err(e) => json!({"error": e}),
-                };
+                }
+                Err(e) => {
+                    failed.push(format!("{} the conservative bench device: {e}", case.name));
+                    json!({"error": e})
+                }
+            };
         }
 
         let cluster = 0.0002 * f64::from(w) * f64::from(h);
@@ -980,12 +1018,19 @@ impl Run {
                     json!({"object": object, "shown_pixels": shown, "rows_removed": rows,
                            "wall_s": secs(t.elapsed()), "stats": stats_json(&r.drawn.stats)})
                 }
-                Err(e) => json!({"object": object, "refused": e.to_string()}),
+                Err(e) if refused_by_drawer(&e) => {
+                    json!({"object": object, "refused": e.to_string()})
+                }
+                Err(e) => {
+                    failed.push(format!("{} the control: {e}", case.name));
+                    json!({"object": object, "error": e.to_string()})
+                }
             };
         } else if case.control {
             record["control"] = json!({"refused": "no object the core shows"});
         }
         let drawn = core.is_some();
+        self.failures.extend(failed);
         self.finish(&case.name, record, started, drawn)
     }
 
@@ -1155,7 +1200,7 @@ fn contract(name: &str, deltas: &[Delta], counts: &Value) -> Value {
         .map(|(k, _)| k)
         .collect();
     check(
-        "view: every frame's view the first's but for the camera's theta",
+        "view invariance: every frame's view the first's but for the camera's theta",
         changed.is_empty(),
         json!({"views": poses.len(), "differing_frames": changed}),
     );
@@ -1224,7 +1269,7 @@ fn contract(name: &str, deltas: &[Delta], counts: &Value) -> Value {
                     && m["indices_valid"] == json!(true)
             });
             check(
-                "geometry: a UV sphere of 144 vertices (9 rings of 16 on one sphere) and 224 triangles",
+                "decoded counts and index bounds: 144 vertices on one sphere in 9 rings of 16, 224 triangles, every index in bounds",
                 ok,
                 json!(sphere),
             );
@@ -1246,7 +1291,7 @@ fn contract(name: &str, deltas: &[Delta], counts: &Value) -> Value {
                 }
             }
             check(
-                "every frame sets every placement anew (each placement differs from its previous frame's)",
+                "placement updates: each placement differs from its previous frame's, every frame",
                 unchanged == 0 && unset == 0 && n_sets == deltas.len(),
                 json!({"frames_setting_the_record": n_sets, "frames_without": unset, "placements_unchanged": unchanged}),
             );
@@ -1287,7 +1332,7 @@ fn contract(name: &str, deltas: &[Delta], counts: &Value) -> Value {
                 });
                 let d = decoded.clone().unwrap_or(Value::Null);
                 check(
-                    "members: each arrow a whole period of uploaded path prototypes, one placement a member",
+                    "decoded counts: a whole period of members an arrow, one placement a member, each prototype an uploaded path",
                     d["whole_arrows"] == json!(true)
                         && d["prototypes_are_uploaded_paths"] == json!(true)
                         && d["members"] == d["placements"],
@@ -1325,6 +1370,20 @@ fn contract(name: &str, deltas: &[Delta], counts: &Value) -> Value {
             }
         }
         _ => check("a scale scene this tool knows", false, json!(name)),
+    }
+    // What these checks do not reach: that the decoded geometry is the one the scene builds.
+    let unverified = match name {
+        "spheres" => Some("sphere connectivity: which vertices the triangles join"),
+        "arrows" => {
+            Some("arrow prototype identity: that the prototypes are the arrow's shaft and tip")
+        }
+        _ => None,
+    };
+    if let Some(what) = unverified {
+        checks.push(
+            json!({"check": format!("geometry identity unverified: {what}"), "ok": null,
+                           "found": "not checked"}),
+        );
     }
     json!({"stream": name, "counts": counts, "checks": checks})
 }
@@ -1958,10 +2017,26 @@ fn run() -> Result<(), String> {
     }
     expected.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     expected.dedup_by(|a, b| a["name"] == b["name"]);
+    // A run that draws nothing, or an --only that names nothing, measures nothing it was asked to.
+    let names: Vec<&str> = expected.iter().filter_map(|c| c["name"].as_str()).collect();
+    if let Some(p) = run
+        .o
+        .only
+        .iter()
+        .find(|p| !names.iter().any(|n| n.starts_with(p.as_str())))
+    {
+        return Err(format!("--only {p} matches no case of this run: refusing"));
+    }
+    if names.is_empty() {
+        return Err("this run is to draw no case: refusing".into());
+    }
     let manifest = json!({
         "run": run.id,
         "arms": run.o.arms.iter().map(|a| arm_name(*a)).collect::<Vec<_>>(),
         "compare": run.o.compare.is_some(),
+        "only": run.o.only,
+        "sweep": run.o.sweep,
+        "conservative": run.o.conservative,
         "cases": expected,
     });
     write_bytes(

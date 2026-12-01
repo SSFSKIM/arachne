@@ -97,12 +97,15 @@ def _status(
         return dict.fromkeys(every, ("failed", record["error"]))
     for arm in arms:
         drawn = record.get("arms", {}).get(arm)
+        core = record.get("core", {})
         if drawn is None:
             sides[arm] = (
-                ("refused", record["core"]["refused"])
-                if "refused" in record.get("core", {})
-                else ("failed", "the arm has no record")
+                ("refused", core["refused"])
+                if "refused" in core
+                else ("failed", core.get("error") or "the arm has no record")
             )
+        elif "error" in drawn:
+            sides[arm] = ("failed", drawn["error"])
         elif "refused" in drawn:
             sides[arm] = ("refused", drawn["refused"])
         elif not manifest.get("compare"):
@@ -116,7 +119,9 @@ def _status(
             sides[arm] = ("compared", None)
     if want.get("control"):
         control = record.get("control") or {}
-        if "refused" in control:
+        if "error" in control:
+            sides["control"] = ("failed", control["error"])
+        elif "refused" in control:
             sides["control"] = ("refused", control["refused"])
         elif "stats" not in control:
             sides["control"] = ("failed", "the control has no record")
@@ -127,12 +132,70 @@ def _status(
     return sides
 
 
+def _required(c: dict, manifest: dict) -> list[str]:
+    """What a drawn case had to measure and did not: a timed lap or the split lap that failed
+    (the frame drew once), the sweep or the conservative reading where asked, the witness's
+    trace; a typed refusal of the workload is none of these.
+    """
+    out = []
+    name = c["name"]
+    for arm, a in c.get("arms", {}).items():
+        if "reported" not in a:
+            continue
+        out.extend(
+            f"{name} {arm}: a timed lap failed: {t['error']}"
+            for t in a.get("timings", [])
+            if "error" in t
+        )
+        if arm == "exact":
+            lap = a.get("split_lap") or {}
+            if "stats" not in lap:
+                out.append(
+                    f"{name} exact: the split lap failed: {lap.get('error', 'no record')}"
+                )
+            if "error" in (a.get("cycle_witness") or {}):
+                out.append(
+                    f"{name}: the witness's trace failed: {a['cycle_witness']['error']}"
+                )
+    exact_drawn = "reported" in (c.get("arms", {}).get("exact") or {})
+    sweep = c.get("sweep")
+    if (
+        manifest.get("sweep")
+        and exact_drawn
+        and c["group"] == "official"
+        and c["size"] == [1920, 1080]
+    ):
+        if not sweep:
+            out.append(f"{name}: the sweep did not run")
+        out.extend(
+            f"{name}: the sweep at {row['pool_records']} failed: {row['error']}"
+            for row in sweep or []
+            if "error" in row
+        )
+    triangles = (c.get("core", {}).get("rows") or {}).get("triangles", 0)
+    if manifest.get("conservative") and triangles:
+        cons = c.get("conservative")
+        if cons is None:
+            out.append(f"{name}: the conservative reading did not run")
+        elif "error" in cons:
+            out.append(f"{name}: the conservative bench device failed: {cons['error']}")
+        elif (
+            "unavailable" not in cons
+            and cons["boxes"]["fragments"] != cons["box_pixels"]
+        ):
+            out.append(
+                f"{name}: the drawn boxes ({cons['boxes']['fragments']}) do not reconcile with"
+                f" the boxes' pixel sum ({cons['box_pixels']})"
+            )
+    return out
+
+
 def _frame_times(chosen: list[dict]) -> dict:
     times = []
     not_drawn = []
     for c in chosen:
         exact = c.get("arms", {}).get("exact")
-        if exact is None or "refused" in exact:
+        if exact is None or "reported" not in exact:
             not_drawn.append(c["name"])
             continue
         t = _median(_warm_times(exact))
@@ -175,6 +238,14 @@ def summarise(root: Path, part: str, runner: str, seconds: float) -> dict:
         manifest = {"run": None, "arms": [], "compare": False, "cases": []}
         failures.append("no manifest.json: the run declared nothing it was to draw")
     run = manifest["run"]
+    names = [c["name"] for c in manifest["cases"]]
+    if not names:
+        failures.append("the manifest names no case: the run measured nothing")
+    failures.extend(
+        f"--only {p} matches no case of this run"
+        for p in manifest.get("only", [])
+        if not any(n.startswith(p) for n in names)
+    )
     if device.get("run") != run:
         failures.append("device.json is not this run's")
 
@@ -214,6 +285,7 @@ def summarise(root: Path, part: str, runner: str, seconds: float) -> dict:
             for side in ("exact", "approximate", "control")
             if side in found and found[side]["counts"]["presence_untested"]
         )
+        failures.extend(_required(c, manifest))
         exact = c.get("arms", {}).get("exact") or {}
         if (
             c["name"] == "stress-cycle-of-three-from-above"
@@ -221,7 +293,8 @@ def summarise(root: Path, part: str, runner: str, seconds: float) -> dict:
             and not (exact.get("cycle_witness") or {}).get("exercised")
         ):
             failures.append(
-                f"{c['name']}: no pixel's traced resolve holds a cycle of three objects"
+                f"{c['name']}: no counterexample to a global sort (no three objects each"
+                " decided over the next across the frame's pixels)"
             )
         # Rule 5's stress: the pixel ends in the bounded refusal, the tile splits and draws.
         if c["name"] == "stress-pixel-of-2000" and "one pixel's resolve holds" not in (
@@ -360,7 +433,7 @@ def summarise(root: Path, part: str, runner: str, seconds: float) -> dict:
         rows = []
         for c in cases:
             a = c.get("arms", {}).get(arm)
-            if a is None or "refused" in a:
+            if a is None or "reported" not in a:
                 continue
             stats = a["reported"]["stats"]
             f = (c.get("compare") or {}).get(arm)
@@ -495,8 +568,10 @@ def _rule5_row(c: dict) -> dict:
     if "refused" in c.get("core", {}):
         row["refused"] = {"core": c["core"]["refused"]}
     exact = c.get("arms", {}).get("exact")
-    if exact is not None and "refused" in exact:
-        row.setdefault("refused", {})["exact"] = exact["refused"]
+    if exact is not None and "reported" not in exact:
+        row.setdefault("refused", {})["exact"] = exact.get("refused") or exact.get(
+            "error"
+        )
     elif exact is not None:
         stats = exact["reported"]["stats"]
         lap = (exact.get("split_lap") or {}).get("stats") or {}
@@ -611,10 +686,17 @@ def _markdown(out: dict) -> str:
             f"{e['front']} over {e['behind']} at {e['at']}"
             for e in w.get("decided", [])
         )
+        found = (
+            "a counterexample to a global sort (three objects each over the next, at three"
+            " pixels)"
+            if w.get("exercised")
+            else "no counterexample to a global sort"
+        )
         lines.append(
-            f"- cycle witness, {c['name']}: {'a cycle' if w.get('exercised') else 'no cycle'}"
-            f" ({w.get('cycle') or '-'}); pairs decided: {edges or '-'}; a pixel whose own"
-            f" pairs cycle: {w.get('pixel_cycle') or 'none found'}"
+            f"- cycle stress, {c['name']}: {found} ({w.get('cycle') or '-'}); pairs decided:"
+            f" {edges or '-'}; a pixel whose own pairs cycle: {w.get('pixel_cycle') or 'none'}"
+            " (a cyclic resolve in one pixel is not proved here: pending, task 5's deep"
+            " non-transitive probe)"
         )
     lines += [
         "",
@@ -681,12 +763,16 @@ def _markdown(out: dict) -> str:
         lines += [
             "## The official streams against the fixture contract",
             "",
-            "Every clause is checked on the decoded stream; the stored counts are compared "
+            "Checked on the decoded stream: decoded counts, view invariance, placement updates,"
+            " index bounds; geometry identity (arrow prototypes, sphere connectivity) is not"
+            " verified. The stored counts are compared "
             "with it, not trusted.",
             "",
         ]
         lines += [
-            f"- {c['stream']}: {'PASS' if check['ok'] else 'FAIL'} {check['check']}"
+            f"- {c['stream']}:"
+            f" {'PASS' if check['ok'] is True else 'FAIL' if check['ok'] is False else 'UNVERIFIED'}"
+            f" {check['check']}"
             f" ({check['found']})"
             for c in out["contract"]
             for check in c["checks"]
@@ -733,7 +819,9 @@ def _rule5_markdown(r5: dict) -> list[str]:
             lines += [
                 "",
                 "The box against native conservative rasterisation (a bench device of its"
-                " own; a measurement outside WebGPU's core):",
+                " own; a measurement outside WebGPU's core; each time is a draw's submission"
+                " to completion and excludes its counter read-back, unlike the drawer's"
+                " frame times, which include the read-back's wait):",
                 "",
             ]
         for row in conservative:

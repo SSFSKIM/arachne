@@ -16,8 +16,16 @@
 # - the process is pinned to CPUs 0 and 1 (rule 4 reads the core's preparation on two pinned
 #   threads): the wrapper fails if the affinity cannot be set, and the tool records the CPUs it
 #   observes and refuses any other set;
-# - `<out dir>` must be new or empty: a sitting's pin check, pilot and full run each write into
-#   a directory of their own.
+# - `<out dir>` must be new or empty: a sitting's pin check, pilots and full run each write into
+#   a directory of their own;
+# - the forwarded arguments may not name the revision, the pin, the door, the CPUs, the core's
+#   threads or the output: those are this wrapper's.
+#
+# A sitting runs, each into its own empty directory: `--pin-only`; the mesh pilot
+# `--only kit-orbit-0` (a kit fixture of meshes: it reaches the raster pipeline, gives the
+# conservative reading or its named absence, and its drawn boxes reconcile with their pixel sum
+# or the summary fails); the arrows pilot `--only official-arrows-50-1920x1080` (no triangles);
+# then the full run with no `--only`.
 #
 # `<streams dir>` holds spheres.xf, arrows.xf and points.xf with their counts (spheres.json, ...),
 # as gpu/ci/official_streams.sh writes them. Exits nonzero when the tool or the summary found a
@@ -41,6 +49,15 @@ if [ -z "$revision" ] || [ -z "$admitted" ]; then
   echo "$usage" >&2
   exit 2
 fi
+# The checked provenance is this wrapper's to set: a forwarded argument may not replace the
+# revision, the admitted pin, the door, the CPUs, the core's two threads, or where the run writes.
+for arg in "$@"; do
+  case $arg in
+    --expect-revision|--expect-pin|--expect-affinity|--admitted|--door|--threads|--out|--compare)
+      echo "measure_entry: $arg is set by this wrapper and may not be forwarded" >&2
+      exit 2 ;;
+  esac
+done
 if [ -e "$out" ] && [ -n "$(ls -A "$out")" ]; then
   echo "measure_entry: $out is not empty; each run writes into a directory of its own" >&2
   exit 2
@@ -72,7 +89,7 @@ taskset -c 0,1 "$tool" --door gpu --out "$out/cases" \
   --compare "$python $root/gpu/ci/measure_compare.py" \
   --official "spheres=$streams/spheres.xf" --official "arrows=$streams/arrows.xf" \
   --official "points=$streams/points.xf" --contract --kit --stress --sweep --conservative \
-  --expect-revision "$revision" --expect-pin "$pin" --expect-affinity 0-1 "$@" || status=$?
+  --threads 2 --expect-revision "$revision" --expect-pin "$pin" --expect-affinity 0-1 "$@" || status=$?
 summary=0
 if [ -f "$out/cases/manifest.json" ]; then
   "$python" "$root/gpu/ci/measure_summary.py" "$out/cases" "$out/measure.json" "$out/measure.md" \
