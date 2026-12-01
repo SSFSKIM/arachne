@@ -1,10 +1,12 @@
 //! Path layers, paints and point blocks drawn by the drawer against the core, both from the same
 //! prepared frame in this run. For a stream of one layer over a clear background the frame's
-//! alpha is the layer's coverage: the exact arm's is the core's at every pixel it does not flag
-//! `COVERAGE`, on outlines made to break a port, each again after the view has turned, and each
-//! listed record's cells and area are the core's; a flagged record's area lies at one of the
-//! core's thresholds, or its pixel past the exact port's bounds. The approximate arm (masks only)
-//! is drawn on the same outlines and its numbers printed, not asserted.
+//! alpha is the layer's coverage: the exact arm's is the core's at every pixel, none flagged
+//! `COVERAGE`, on outlines made to break a port, each again after the view has turned; every
+//! pixel the core lists the drawer lists, and no other, with the core's cells and area, on those
+//! outlines and on ones past the old port's bounds (many edges, many crossings in one interval,
+//! many entries in one row) and a long, nearly flat edge; a pixel past the replay's one bound is
+//! refused by name. The approximate arm (masks only) is drawn on the same outlines and its
+//! numbers printed, not asserted.
 
 mod drawer_support;
 
@@ -15,7 +17,7 @@ use arachne_core::xf::*;
 use arachne_gpu::drawer::{Arm, COVERAGE, UNDECIDED};
 use drawer_support::core_common::streams::every_state;
 use drawer_support::core_common::{flat_view, three_d_view};
-use drawer_support::{core_frame, drawer, gap, unsure_is_meant};
+use drawer_support::{core_frame, drawer, gap, no_coverage_flags};
 
 const W: u32 = 240;
 const H: u32 = 135;
@@ -182,7 +184,7 @@ fn one_layer_s_coverage_is_the_core_s_on_outlines_made_to_break_a_port() {
                 );
                 if arm == Arm::Exact {
                     assert_eq!((g.widest, g.resolve), (0, 0), "{name}: {g:?}");
-                    assert_eq!(drawn.stats.coverage, g.flagged, "{name}: the flags counted");
+                    no_coverage_flags(&name, &drawn);
                 }
             }
             if !name.starts_with("collapsed") {
@@ -287,6 +289,11 @@ fn point_blocks_lie_within_one_level_of_the_core_and_coincident_points_draw_as_t
 /// 1e-9 and 3e-10 of a pixel high across the frame, a quarter of the way into a pixel row: no edge
 /// reaches into the pixels along them, their sides end inside the row, and their areas lie above,
 /// at and below the core's snap (1e-9) to empty; each listed, or not, as the core lists it.
+/// Past the old port's bounds (24 edges near a pixel, 32 crossings in an interval, 96 entries in a
+/// row): a star of 21 points, whose lines all pass within three pixels of its centre; a stroke
+/// round a flat ellipse of 240 segments, as an orbit is drawn, many of them in one pixel row. And
+/// a fill with an edge 60,000 pixels long inside the guard band whose ends' y lie 1e-7 of a pixel
+/// apart (one 32-bit float).
 fn cell_outlines() -> Vec<(&'static str, Shape, Record)> {
     let mut out = outlines();
     let (s, r) = record(
@@ -311,6 +318,35 @@ fn cell_outlines() -> Vec<(&'static str, Shape, Record)> {
         );
         out.push((name, s, r));
     }
+    let star: Vec<[f64; 3]> = (0..22)
+        .map(|i| {
+            let a = 0.1 + (i * 10 % 21) as f64 * std::f64::consts::TAU / 21.0;
+            [0.3 + 2.6 * libm::cos(a), 0.2 + 2.6 * libm::sin(a), 0.0]
+        })
+        .collect();
+    let (s, r) = record(1, lines(&star), None);
+    out.push(("star-of-21", s, r));
+    let ellipse: Vec<[f64; 3]> = (0..=240)
+        .map(|i| {
+            let a = i as f64 * std::f64::consts::TAU / 240.0;
+            [5.5 * libm::cos(a), 1.6 * libm::sin(a), 0.0]
+        })
+        .collect();
+    let (s, r) = record(1, lines(&ellipse), Some(4.0));
+    out.push(("orbit-of-240", s, r));
+    // Pixel x at CE x: x / 16.875 - 7.111; pixel row 60.3 at CE y 0.4267.
+    let ce_x = |px: f64| px * 8.0 / f64::from(H) - 4.0 * f64::from(W) / f64::from(H);
+    let y = 4.0 - 60.3 * 8.0 / f64::from(H);
+    let (s, r) = record(
+        1,
+        ring(&[
+            [ce_x(-60000.0), y, 0.0],
+            [ce_x(200.0), y - 1e-7 * 8.0 / f64::from(H), 0.0],
+            [ce_x(200.0), y - 1.5, 0.0],
+        ]),
+        None,
+    );
+    out.push(("long-flat-edge", s, r));
     out
 }
 
@@ -324,7 +360,7 @@ fn on_an_edge(edges: &[Edge], x: u32, y: u32, s: usize, near: f64) -> bool {
 }
 
 #[test]
-fn a_path_s_traced_cells_and_area_are_the_core_s_and_its_flags_mean_what_they_say() {
+fn a_path_s_traced_cells_and_area_are_the_core_s_at_every_pixel() {
     for (name, shape, record) in cell_outlines() {
         let stream = stream_of(flat_view(W, H, CLEAR), shape, record);
         let core = core_frame(&stream, W, H).unwrap_or_else(|| panic!("{name}: refused"));
@@ -347,7 +383,8 @@ fn a_path_s_traced_cells_and_area_are_the_core_s_and_its_flags_mean_what_they_sa
             })
             .collect();
         let every: Vec<u32> = (0..edges.len() as u32).collect();
-        let (mut both, mut unsure, mut no_point, mut masks_off_edge) = (0, 0, 0, 0);
+        no_coverage_flags(name, &drawn);
+        let (mut both, mut no_point, mut masks_off_edge) = (0, 0, 0);
         let pixels: std::collections::BTreeSet<(u32, u32)> =
             trace.keys().chain(lists.keys()).copied().collect();
         for (x, y) in pixels {
@@ -355,19 +392,6 @@ fn a_path_s_traced_cells_and_area_are_the_core_s_and_its_flags_mean_what_they_sa
                 .get(&(x, y))
                 .and_then(|p| Some((p.entries.first()?, p.reads.as_ref()?.coverage8[0])));
             let g = lists.get(&(x, y)).and_then(|l| l.first());
-            let flagged = drawn.flags[(y * W + x) as usize] & COVERAGE != 0;
-            if let Some(g) = g {
-                assert_eq!(g.unsure, flagged, "{name} ({x}, {y}): the record's flag and the pixel's");
-                if g.unsure {
-                    unsure += 1;
-                    assert!(
-                        unsure_is_meant(g, &edges, x, y),
-                        "{name} ({x}, {y}): flagged at area {:?}, far from every threshold",
-                        g.area
-                    );
-                    continue;
-                }
-            }
             match (c, g) {
                 (Some((entry, area8)), Some(g)) => {
                     both += 1;
@@ -398,17 +422,16 @@ fn a_path_s_traced_cells_and_area_are_the_core_s_and_its_flags_mean_what_they_sa
                     entry.coverage
                 ),
                 (None, Some(g)) => panic!(
-                    "{name} ({x}, {y}): the drawer lists it unflagged ({:?}, {:?}), the core not",
+                    "{name} ({x}, {y}): the drawer lists it ({:?}, {:?}), the core not",
                     g.area, g.cells
                 ),
                 (None, None) => {}
             }
         }
         println!(
-            "{name}: {both} pixels both, {unsure} flagged; {no_point} covered with no order point; \
+            "{name}: {both} pixels both; {no_point} covered with no order point; \
              {masks_off_edge} mask bits apart on an edge"
         );
-        assert_eq!(drawn.stats.coverage, unsure as u64, "{name}: the flags counted");
         assert_eq!(drawn.stats.undecided, 0, "{name}: an order undecided");
         // The collapsed stroke covers nothing on either side (the existing test's own case).
         if name != "collapsed" && !name.starts_with("strip-") {
@@ -420,17 +443,38 @@ fn a_path_s_traced_cells_and_area_are_the_core_s_and_its_flags_mean_what_they_sa
                 "{name}: {no_point} pixels with no order point"
             );
         }
-        // The strips off the snap are decided without a flag: the margin is the sums' rounding,
-        // far below their distance from it. The one on it may be flagged, for what the flag says.
-        if name == "strip-1e-6" || name == "strip-3e-10" {
-            assert_eq!(unsure, 0, "{name}: {unsure} flagged");
-        }
         if name == "strip-1e-6" {
             assert!(both > 150, "{name}: {both} pixels listed");
         }
         if name == "strip-3e-10" {
             assert_eq!(both, 0, "{name}: {both} pixels listed below the snap");
         }
+    }
+}
+
+/// Forty upright strips in one tile, a pixel and a half apart: at a pixel right of them its tile
+/// row's cover has 80 edges spanning the row, past the 64 the replay sorts. The draw is refused,
+/// naming the pixel's count and the bound; nothing is drawn in the replay's stead.
+#[test]
+fn a_pixel_past_the_replay_s_one_bound_is_refused_by_name() {
+    let ce_x = |px: f64| px * 8.0 / f64::from(H) - 4.0 * f64::from(W) / f64::from(H);
+    let mut comb = Vec::new();
+    for i in 0..40 {
+        let x = ce_x(2.0 + 1.5 * f64::from(i));
+        comb.extend(ring(&[[x, -1.0, 0.0], [x + 0.04, -1.0, 0.0], [x + 0.04, 1.0, 0.0], [x, 1.0, 0.0]]));
+    }
+    let (shape, record) = record(1, comb, None);
+    let stream = stream_of(flat_view(W, H, CLEAR), shape, record);
+    let core = core_frame(&stream, W, H).expect("the core draws the comb");
+    match drawer(W, H).draw_data(&core.data) {
+        Err(arachne_gpu::DrawError::Unsupported(why)) => {
+            println!("comb: {why}");
+            assert!(
+                why.contains("span one interval") && why.contains("past the 64"),
+                "the refusal names its cause: {why}"
+            );
+        }
+        other => panic!("the comb drawn: {:?}", other.map(|d| d.stats)),
     }
 }
 

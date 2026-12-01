@@ -3,10 +3,9 @@
 //!
 //! **What it draws.** Every item of the prepared frame as a box of whole pixels: a mesh triangle
 //! with its exact integer mask at the 16 order points (`mesh.wgsl`), one quad per tile row of a
-//! path layer's box with the core's coverage of each of the pixel's 16 cells, computed as the core
-//! computes it in soft binary64, and what the core decides on its area (`cells.wgsl`, where no
-//! edge can reach into the pixel `coverage.wgsl`; [`Arm::Approximate`] keeps only the mask), a
-//! point's block. Each fragment is
+//! path layer's box with the core's coverage of the pixel and of each of its 16 cells, replayed as
+//! the core computes them in soft binary64 (`cells.wgsl`; where no edge can reach into the pixel,
+//! `coverage.wgsl`; [`Arm::Approximate`] keeps only the mask), a point's block. Each fragment is
 //! published into its pixel's list (`lists.wgsl`), and a full-frame pass resolves each pixel's
 //! list as the core's `resolve_pixel_traced` does, compositing with Cairo's 8-bit "over"
 //! (`resolve.wgsl`). The resolve's **ordering step** (each fragment's depth at the order points,
@@ -100,20 +99,19 @@ const LEAF_WORDS: u32 = 4;
 const TRACE_WORDS: u32 = 4 + 38 * LOOP_BOUND + 4 * LOOP_BOUND + 2 * ROW_WORDS * LOOP_BOUND;
 /// The most pixels one [`Drawer::draw_resolve_traced`] window holds.
 pub const MOST_TRACED: u32 = 64;
-/// The most edges of one path layer reaching into one pixel that the exact arm sorts
-/// (`coverage.wgsl`'s `MOST_EDGES`).
-pub const MOST_EDGES: u32 = 128;
+/// The most edges of one path layer spanning one interval of a row of the core's cover that the
+/// exact arm's replay sorts (`cells.wgsl`'s `SPAN_MOST`): its workspace for them, 68 bytes an edge,
+/// is what the list pass's private memory leaves within WGSL's guaranteed 8,192 bytes (the unit
+/// test measures it). A pixel needing more is refused by name, with the count.
+pub const SPAN_MOST: u32 = 64;
 /// A pixel whose order the resolve could not decide as the core's would. The ordering step
 /// evaluates every decision in the core's own arithmetic, so no pixel carries it; it is kept apart
 /// from [`COVERAGE`] for the counts that read both ([`DrawStats::undecided`]).
 pub const UNDECIDED: u8 = 1;
-/// A pixel holding a fragment whose coverage the exact arm could not decide as the core's: a path
-/// layer's cells are the core's own (`scanline::cell_areas` in soft binary64), but its area is the
-/// core's sum along its tile row, read as the mean of the cells' sums before their snap within a
-/// bound on the two sums' rounding; where the bound holds two readings of a decision the core
-/// takes on the area (listed or not, whole or not, its 8-bit coverage), or the pixel is past the
-/// port's bounds (24 edges, 32 crossings in an interval, 96 entries in a row) and read in 32 bits,
-/// the pixel is flagged. Its colour is the drawer's.
+/// A pixel holding a fragment whose coverage the exact arm could not decide as the core's. The
+/// exact arm replays the core's own sums for a path layer's area and cells (`scanline::cover` over
+/// the tile's row, `scanline::cell_areas`, in soft binary64) and decides on them as the core does,
+/// so no pixel carries it; it is kept for the counts that read it ([`DrawStats::coverage`]).
 pub const COVERAGE: u8 = 2;
 
 const PARAM_BYTES: u64 = 64;
@@ -122,7 +120,6 @@ const MODE_COUNT_PIXELS: u32 = 1;
 const MODE_LIST: u32 = 2;
 const ERROR_BOUND: u32 = 1;
 const ERROR_EDGES: u32 = 2;
-const ERROR_BANDS: u32 = 3;
 const ERROR_LEAVES: u32 = 4;
 const MODE_FRAME: u32 = 0;
 const MODE_LEAVES: u32 = 1;
@@ -414,6 +411,9 @@ pub struct DrawStats {
     /// Pixels flagged [`UNDECIDED`], and [`COVERAGE`].
     pub undecided: u64,
     pub coverage: u64,
+    /// Relations of a pair at an order point the resolve decided in 64 bits, where the 32-bit
+    /// tier left them open.
+    pub exact_relations: u64,
     pub pool_records: u64,
     pub record_bytes: u32,
     /// Storage buffers the producers' rows took.
@@ -504,11 +504,9 @@ pub struct Listed {
     pub sub: u32,
     pub colour: [u8; 4],
     pub mask: u16,
-    /// A path layer's area and its cells' 8-bit areas, in order-point order (the exact arm), and
-    /// whether they may not be the core's (the pixel is flagged [`COVERAGE`]).
+    /// A path layer's area and its cells' 8-bit areas, in order-point order (the exact arm).
     pub area: Option<f32>,
     pub cells: Option<[u8; 16]>,
-    pub unsure: bool,
 }
 
 /// Whether a batch's attempts on the pool's 32-bit allocation counter stay below 2^32 under the
@@ -774,8 +772,9 @@ impl Drawer {
     /// `data` drawn. Refused (`render.unsupported`) for a layout version other than the one it
     /// reads, a need it does not know, labels placed, a producer's row past a storage binding, a
     /// resolve table past its [`TABLE_CHUNKS`] storage bindings, a pixel past
-    /// the pool or past [`LOOP_BOUND`] fragments, a path layer with more than [`MOST_EDGES`] edges
-    /// reaching into one pixel; [`DrawError::SizeMismatch`] for a frame of another size.
+    /// the pool or past [`LOOP_BOUND`] fragments, a pixel whose path layer has more than
+    /// [`SPAN_MOST`] edges spanning one interval of a row of its cover; [`DrawError::SizeMismatch`]
+    /// for a frame of another size.
     pub fn draw_data(&mut self, data: &PreparedData) -> Result<Drawn, DrawError> {
         Ok(self.draw_inner(data, None, Ask::Frame)?.drawn)
     }
@@ -1116,8 +1115,8 @@ impl Drawer {
                 let layer = control[5] as usize;
                 let order = data.layers.get(layer).map_or(0, |l| l.order);
                 Err(unsupported(format!(
-                    "pixel ({x}, {y}): {} edges of path layer {layer} (order {order}) reach into it, past \
-                     the {MOST_EDGES} the exact coverage sorts",
+                    "pixel ({x}, {y}): {} edges of path layer {layer} (order {order}) span one interval \
+                     of a row its coverage is summed over, past the {SPAN_MOST} the exact coverage sorts",
                     control[4]
                 )))
             }
@@ -1125,15 +1124,6 @@ impl Drawer {
                 "pixel ({x}, {y}): its {} leaves pass the room read back for its round's leaves",
                 control[4]
             ))),
-            ERROR_BANDS => {
-                let layer = control[5] as usize;
-                let order = data.layers.get(layer).map_or(0, |l| l.order);
-                Err(unsupported(format!(
-                    "pixel ({x}, {y}): the exact coverage of path layer {layer} (order {order}) \
-                     takes more than the {} bands its edges bound",
-                    control[4]
-                )))
-            }
             code => Err(DrawError::Device(format!("a pass reported error {code}"))),
         }
     }
@@ -1549,6 +1539,7 @@ impl Drawer {
             stats.deepest = stats.deepest.max(read[1][8]);
             stats.undecided = u64::from(read[1][6]);
             stats.coverage = u64::from(read[1][7]);
+            stats.exact_relations = u64::from(read[1][10]);
             if let Some(out) = &leaves_out {
                 let count = u64::from(read[1][9]);
                 let words = &self.read(self.encoder(), &[(out, 0, count * u64::from(LEAF_WORDS) * 4)])?[0];
@@ -1786,7 +1777,6 @@ impl Drawer {
                             }
                             c
                         }),
-                        unsure: r[4] & 0x40000 != 0,
                     });
                     next = r[0];
                 }
@@ -1894,10 +1884,9 @@ mod tests {
         assert_eq!(constant(&resolve, "REG_WORDS") as usize, upload::REG_WORDS);
         assert_eq!(constant(&resolve, "H_END") as usize + 1, upload::HEAD_WORDS);
         let lists = naga::front::wgsl::parse_str(LISTS).expect("the lists parse");
-        assert_eq!(constant(&lists, "MOST_EDGES"), MOST_EDGES);
+        assert_eq!(constant(&lists, "SPAN_MOST"), SPAN_MOST);
         assert_eq!(constant(&lists, "EDGE_WORDS") as usize, upload::EDGE_WORDS);
         assert_eq!(constant(&lists, "ERROR_EDGES"), ERROR_EDGES);
-        assert_eq!(constant(&lists, "ERROR_BANDS"), ERROR_BANDS);
         assert_eq!(constant(&resolve, "ERROR_BOUND"), ERROR_BOUND);
     }
 

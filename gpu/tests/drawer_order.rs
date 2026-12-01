@@ -5,9 +5,8 @@
 //! stroke over its own fill seen nearly edge-on; two meshes sharing a face; a surface's inner
 //! edges over a bright background; two strokes crossing on no identity, which `lines` ties; a
 //! see-through triangle fanned past the guard band. In each, the frame lies within one level of the core's and
-//! takes its resolves outside the pixels the drawer flags; no pixel is flagged for its order, and
-//! each pixel flagged for its coverage holds a record whose area lies at one of the core's
-//! thresholds (or past the exact port's bounds); at named pixels (where the core decided a pair by majority, by depth, the deepest pixel,
+//! takes its resolves; no pixel is flagged for its order or its coverage, and the pairs the
+//! resolve's 32-bit tier leaves open are decided in 64 bits in ordinary draws; at named pixels (where the core decided a pair by majority, by depth, the deepest pixel,
 //! one resolved sample by sample) and the pixels around them, each fragment's depths and bound
 //! are the core's bit for bit, each order point's rank and each pair's order are the core's; and
 //! every pixel's leaves are the core's contributor report's. Every state of the core's fixtures
@@ -32,7 +31,7 @@ use arachne_core::xf::*;
 use arachne_gpu::drawer::{COVERAGE, Drawer, ReportedLeaf, Tuning, UNDECIDED};
 use drawer_support::core_common::{flat_view, three_d_view};
 use drawer_support::core_common::streams::every_state;
-use drawer_support::{CoreFrame, core_frame, coverage_flags_are_meant, drawer, gap, layer_edges};
+use drawer_support::{CoreFrame, core_frame, drawer, gap, layer_edges, no_coverage_flags};
 
 const W: u32 = 160;
 const H: u32 = 90;
@@ -378,9 +377,11 @@ fn same_leaves(name: &str, stream: &Stream, w: u32, h: u32, ours: &[ReportedLeaf
 }
 
 /// The frame within one level of the core's and its resolves the core's outside the flagged
-/// pixels; no pixel flagged for its order, each flagged for its coverage for what the flag says;
-/// the trace at `windows` the core's; the leaves the core's. Returns the core's frame.
-fn same_as_core(name: &str, stream: &Stream, w: u32, h: u32, traced: usize) -> CoreFrame {
+/// pixels; no pixel flagged for its order or its coverage;
+/// the trace at `windows` the core's; the leaves the core's; an ordinary draw's frame the
+/// reported draw's. Returns the core's frame and the relations the ordinary draw decided in 64
+/// bits.
+fn same_as_core(name: &str, stream: &Stream, w: u32, h: u32, traced: usize) -> (CoreFrame, u64) {
     let core = core_frame(stream, w, h).unwrap_or_else(|| panic!("{name}: no prepared frame"));
     assert!(core.data.labels.is_none(), "{name}: a labels table");
     let mut d: Drawer = drawer(w, h);
@@ -436,9 +437,11 @@ fn same_as_core(name: &str, stream: &Stream, w: u32, h: u32, traced: usize) -> C
     assert_eq!(g.resolve, 0, "{name}: {g:?}");
     assert_eq!(drawn.stats.undecided, 0, "{name}: an order the drawer could not decide");
     assert!(drawn.flags.iter().all(|f| f & UNDECIDED == 0), "{name}: a pixel flagged for its order");
-    coverage_flags_are_meant(name, &core.data, &mut d, drawn, w, h);
+    no_coverage_flags(name, drawn);
     let plain = d.draw_data(&core.data).unwrap();
     assert!(plain.rgba == drawn.rgba, "{name}: the reported draw's frame differs");
+    let exact = plain.stats.exact_relations;
+    println!("{name}: relations decided in 64 bits in an ordinary draw: {exact}");
     if traced > 0 {
         let report = stream
             .resolve_trace(0, 0, w, h, true)
@@ -464,16 +467,22 @@ fn same_as_core(name: &str, stream: &Stream, w: u32, h: u32, traced: usize) -> C
             println!("{name}: named pixel {x},{y}: {pixels} pixels around it traced as the core's");
         }
     }
-    core
+    (core, exact)
 }
 
 #[test]
 fn the_stress_streams_order_as_the_core_orders_them() {
+    // The pairs the 32-bit tier leaves open are decided in 64 bits on depths read only for them:
+    // the frames match the core's with that tier at work outside the trace, which reads every
+    // depth.
+    let mut exact = 0;
     for (name, w, h, stream) in scenes() {
-        let core = same_as_core(&name, &stream, w, h, 4);
+        let (core, e) = same_as_core(&name, &stream, w, h, 4);
         let fragments = core.data.triangles.len() + core.data.layers.len();
         assert!(fragments > 0, "{name}: nothing drawn");
+        exact += e;
     }
+    assert!(exact > 0, "no relation decided in 64 bits in an ordinary draw");
 }
 
 #[test]

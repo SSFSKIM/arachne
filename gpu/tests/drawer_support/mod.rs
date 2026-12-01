@@ -13,7 +13,7 @@ use std::sync::Once;
 use arachne_core::prepared::PreparedData;
 use arachne_core::scanline::Edge;
 use arachne_core::stream::Stream;
-use arachne_gpu::drawer::{COVERAGE, Drawer, Drawn, Listed};
+use arachne_gpu::drawer::{COVERAGE, Drawer, Drawn};
 
 static REPORTED: Once = Once::new();
 
@@ -103,59 +103,12 @@ pub fn layer_edges(data: &PreparedData, row: u32) -> Vec<Edge> {
         .collect()
 }
 
-/// What a record flagged unsure means: its area (the mean of its cells' 64-bit sums, as an f32)
-/// lies at a threshold of a decision the core takes on its own area (within 1e-8 of its snap to
-/// empty, 1e-9; within 1e-6, past the f32's rounding, of 1, where `as f32` rounds to whole, or of a
-/// step of its 8-bit coverage), or its pixel
-/// holds more of its layer's edges (`edges`) than the exact port reads (24 near it, or a row of
-/// more than 8 that may cross past its 32 crossings or 96 entries).
-pub fn unsure_is_meant(g: &Listed, edges: &[Edge], x: u32, y: u32) -> bool {
-    let a = f64::from(g.area.unwrap_or(0.0));
-    let near = |t: f64| (a - t).abs() < 1e-6;
-    let (top, bottom) = (f64::from(y), f64::from(y) + 1.0);
-    let row = edges.iter().filter(|e| e.y0 < bottom && e.y1 > top);
-    let local = row.clone().filter(|e| e.x_min() < f64::from(x) + 1.0).count();
-    (a - 1e-9).abs() < 1e-8
-        || near(1.0)
-        || (0..255).any(|k| near((f64::from(k) + 0.5) / 255.0))
-        || local > 24
-        || row.count() > 8
-}
-
-/// Every pixel of `drawn` flagged `COVERAGE` holds a path layer's record flagged unsure for what
-/// [`unsure_is_meant`] says, and every pixel holding such a record is flagged (the lists are the
-/// drawer's own of the same frame); returns the flagged pixels.
-pub fn coverage_flags_are_meant(
-    name: &str,
-    data: &PreparedData,
-    drawer: &mut Drawer,
-    drawn: &Drawn,
-    width: u32,
-    height: u32,
-) -> u64 {
-    let flagged = drawn.flags.iter().filter(|&&f| f & COVERAGE != 0).count() as u64;
-    assert_eq!(drawn.stats.coverage, flagged, "{name}: the coverage flags counted");
-    if flagged == 0 {
-        return 0;
-    }
-    let (_, lists) = drawer
-        .draw_traced(data, [0, 0, width, height])
-        .unwrap_or_else(|e| panic!("{name}: {e}"));
-    for y in 0..height {
-        for x in 0..width {
-            let list = lists.get(&(x, y)).map_or(&[][..], |l| &l[..]);
-            let unsure: Vec<&Listed> = list.iter().filter(|g| g.unsure).collect();
-            let flag = drawn.flags[(y * width + x) as usize] & COVERAGE != 0;
-            assert_eq!(flag, !unsure.is_empty(), "{name}: pixel {x},{y}'s coverage flag and its records");
-            for g in unsure {
-                assert_eq!(g.kind, 1, "{name}: pixel {x},{y}: an unsure record not a path layer's");
-                assert!(
-                    unsure_is_meant(g, &layer_edges(data, g.row), x, y),
-                    "{name}: pixel {x},{y} flagged at area {:?}, far from every threshold",
-                    g.area
-                );
-            }
-        }
-    }
-    flagged
+/// No pixel of `drawn` is flagged `COVERAGE`, and none is counted: the exact arm replays the
+/// core's coverage, so it never meets a coverage it cannot decide.
+pub fn no_coverage_flags(name: &str, drawn: &Drawn) {
+    assert_eq!(drawn.stats.coverage, 0, "{name}: pixels counted flagged for their coverage");
+    assert!(
+        drawn.flags.iter().all(|f| f & COVERAGE == 0),
+        "{name}: a pixel flagged for its coverage"
+    );
 }

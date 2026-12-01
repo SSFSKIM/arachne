@@ -112,12 +112,6 @@ const FULL: u32 = 0x20000u;
 const OPAQUE: u32 = 0x40000u;
 const CURVE: u32 = 0x80000u;
 const PASS_TRANSPARENT: u32 = 0x100000u;
-// A record whose coverage may not be the core's (the list pass's `UNSURE`): its pixel is flagged
-// COVERAGE_FLAG.
-const MF_UNSURE: u32 = 0x40000u;
-// A pixel's flag (`drawer::COVERAGE`, << 8): a fragment whose coverage it could not decide as the
-// core's. Every order it decides in the core's own arithmetic: none carries `drawer::UNDECIDED`.
-const COVERAGE_FLAG: u32 = 0x200u;
 const KIND_TRI: u32 = 0u;
 const KIND_LAYER: u32 = 1u;
 const KIND_BLOCK: u32 = 2u;
@@ -507,11 +501,28 @@ const R_A_LESS: u32 = 4u;
 const R_A_GREATER: u32 = 8u;
 const R_UNKNOWN: u32 = 0x80000000u;
 
-fn relation(a: u32, b: u32, k: u32) -> u32 {
-    let quick = relation32(a, b, k);
-    if (quick != R_UNKNOWN) {
-        return quick;
+// The 32-bit tier's verdicts as `orders` keeps them for `pair_orders`, two bits an order point:
+// 0 open, 1 R_TIE, 2 R_A_NEARER | R_A_LESS, 3 R_A_GREATER (what `relation32` returns).
+fn quick_code(r: u32) -> u32 {
+    if (r == R_TIE) {
+        return 1u;
     }
+    if ((r & R_A_LESS) != 0u) {
+        return 2u;
+    }
+    return select(0u, 3u, r == R_A_GREATER);
+}
+
+fn quick_relation(c: u32) -> u32 {
+    if (c == 1u) {
+        return R_TIE;
+    }
+    return select(R_A_GREATER, R_A_NEARER | R_A_LESS, c == 2u);
+}
+
+// `relation` in 64 bits, where the 32-bit tier left it open: the two fragments' depths are read,
+// `orders` having marked both when it took the 32-bit verdict.
+fn relation(a: u32, b: u32, k: u32) -> u32 {
     var reads: array<Read, 2>;
     for (var s = 0u; s < 2u; s++) {
         reads[s] = read_against(select(a, b, s == 1u), select(b, a, s == 1u), k);
@@ -705,15 +716,19 @@ fn set_bit(table_: u32, a: u32, b: u32) {
 // otherwise from the order points both cover: paint order between a path's fill and its own
 // stroke, depth where every one that is not a tie agrees, the majority where they disagree,
 // paint order where none decides.
-// `relation` is read here alone, once for each pair at each order point both cover, and kept
-// (`rel_word`) for the order points' ranks.
+// Each pair's relation at each order point both cover is decided once: by the 32-bit tier in
+// `orders`, whose verdict waits in `b`'s word for `a` (a < b), else here in 64 bits on the depths
+// `orders` read for that verdict; then kept (`rel_word`) for the order points' ranks.
 fn pair_orders() {
+    var exact = 0u;
     for (var a = 0u; a < n; a++) {
         for (var w = 0u; w < PAIR_STRIDE; w++) {
             work[P.scratch_at + F[a].rec * SCRATCH_WORDS + w] = 0u;
         }
         for (var b = 0u; b < n; b++) {
-            work[P.scratch_at + rel_word(a, b)] = 0u;
+            if (flat || b >= a) {
+                work[P.scratch_at + rel_word(a, b)] = 0u;
+            }
         }
     }
     for (var a = 0u; a < n; a++) {
@@ -722,6 +737,7 @@ fn pair_orders() {
             var o = paint;
             var strong = false;
             if (!flat) {
+                let quick = work[P.scratch_at + rel_word(b, a)];
                 var both = 0u;
                 var a_front = 0u;
                 var b_front = 0u;
@@ -732,7 +748,14 @@ fn pair_orders() {
                         continue;
                     }
                     both += 1u;
-                    let r = relation(a, b, k);
+                    let c = (quick >> (2u * k)) & 3u;
+                    var r = 0u;
+                    if (c == 0u) {
+                        r = relation(a, b, k);
+                        exact += 1u;
+                    } else {
+                        r = quick_relation(c);
+                    }
                     if ((r & R_TIE) != 0u) {
                         ab |= 1u << k;
                         ba |= 1u << k;
@@ -776,6 +799,9 @@ fn pair_orders() {
                 set_bit(1u, b, a);
             }
         }
+    }
+    if (exact > 0u) {
+        atomicAdd(&control[10], exact);
     }
 }
 
@@ -986,14 +1012,22 @@ fn orders(tracing: bool) {
                 }
             }
             if (!flat) {
+                // The 32-bit tier's one verdict on each pair at each order point both cover, kept
+                // for `pair_orders`; a pair it leaves open has both depths read below.
                 for (var a = 0u; a < n; a++) {
                     for (var b = a + 1u; b < n; b++) {
+                        var quick = 0u;
                         for (var k = 0u; k < 16u; k++) {
-                            if (covers(a, k) && covers(b, k) && relation32(a, b, k) == R_UNKNOWN) {
-                                need(a);
-                                need(b);
+                            if (covers(a, k) && covers(b, k)) {
+                                let c = quick_code(relation32(a, b, k));
+                                quick |= c << (2u * k);
+                                if (c == 0u) {
+                                    need(a);
+                                    need(b);
+                                }
                             }
                         }
+                        work[P.scratch_at + rel_word(b, a)] = quick;
                     }
                 }
             }
@@ -1790,13 +1824,11 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
     let tracing = P.mode == MODE_TRACE && x >= P.wx0 && x < P.wx1 && y >= P.wy0 && y < P.wy1;
     let bg = unpack(tw(th(H_BACKGROUND) + p));
     // The list, in the core's input sequence.
-    var unsure = false;
     var next = pix[2u * p];
     n = 0u;
     for (var i = 0u; i < count && next != 0u; i++) {
         let rec = next - 1u;
         next = work[rec * STRIDE];
-        unsure = unsure || (work[rec * STRIDE + 4u] & MF_UNSURE) != 0u;
         load(n, rec);
         var at = n;
         let f = F[n];
@@ -1833,11 +1865,7 @@ fn fs_resolve(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
         orders(tracing);
     }
     let r = resolve(bg);
-    var code = r.code;
-    if (unsure) {
-        code |= COVERAGE_FLAG;
-        atomicAdd(&control[7], 1u);
-    }
+    let code = r.code;
     pix[2u * P.width * P.height + p] = code;
     if (P.mode == MODE_LEAVES) {
         leaves(p);

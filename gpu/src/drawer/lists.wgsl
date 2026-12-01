@@ -55,14 +55,11 @@ const KIND_BLOCK: u32 = 2u;
 const SPLIT: u32 = 0x80000000u;
 const AREA: u32 = 0x10000u;
 const FULL: u32 = 0x20000u;
-// A layer's record whose coverage may not be the core's (`cells.wgsl`): an area within its margin
-// of a decision the core takes on it (listed, whole, its 8-bit coverage), or a pixel past the
-// 64-bit port's bounds, read in 32 bits. The resolve flags its pixel `COVERAGE`.
-const UNSURE: u32 = 0x40000u;
 const LAYER_WORDS: u32 = 12u;
 const BLOCK_WORDS: u32 = 8u;
+// A pixel whose row holds more edges spanning one interval than the exact arm's replay sorts
+// (`cells.wgsl`'s SPAN_MOST).
 const ERROR_EDGES: u32 = 2u;
-const ERROR_BANDS: u32 = 3u;
 
 struct VOut {
     @builtin(position) pos: vec4<f32>,
@@ -272,12 +269,12 @@ fn fs_layer(in: LayerOut) -> @location(0) vec4<u32> {
         // from `lo`, its left side less one, to `hi`, its right side plus one.
         let band = band_of(h, at.y);
         let left = max(at.x / 64u * 64u, b.x);
-        let reach = f32(min(at.x / 64u * 64u + 64u, b.z) + 1u - at.x);
-        let seen = classify(h, band, origin, reach);
+        let right = min(at.x / 64u * 64u + 64u, b.z);
+        let seen = classify(h, band, origin, f32(right + 1u - at.x));
         let rounding = sum_rounding(seen.rows, seen.pairs, at.x + 2u - left);
         if (seen.certain && rounding < 0x1p-30f) {
-            // No edge reaches into the pixel: the core's sum there rounds within 2^-30 of the
-            // winding's 0 or 1, and its snap (1e-9) takes it there.
+            // No edge reaches into the pixel: the core's sums there round within 2^-30 of the
+            // winding's 0 or 1, and its snap (1e-9) takes them there.
             if (seen.winding == 0) {
                 discard;
             }
@@ -286,30 +283,22 @@ fn fs_layer(in: LayerOut) -> @location(0) vec4<u32> {
                 covered.cells[s] = 1.0;
             }
             flags = 0xffffu | AREA | FULL;
-        } else if (exact_cells(h, band, at.x, at.y)) {
-            let area = decide_area(rounding);
-            if (!area.listed) {
+        } else {
+            let exact = exact_coverage(h, band, at.x, at.y, left, right);
+            if (exact.over != 0u) {
+                report(ERROR_EDGES, at.x, at.y, exact.over, P.chunk_base + in.local);
                 discard;
             }
-            covered.area = bitcast<f32>(area.bits);
+            if (!exact.listed) {
+                discard;
+            }
+            covered.area = bitcast<f32>(exact.bits);
             for (var s = 0u; s < 16u; s++) {
                 covered.cells[s] = bitcast<f32>(d_to_f32_rne(cells64[s]));
             }
             // The record's mask is the 32-bit winding, which no decision reads: the resolve
             // takes an area's order points from its cells, and the fringe's from 64-bit edges.
-            flags = layer_mask(h, band, origin) | AREA | select(0u, FULL, covered.area >= 1.0)
-                | select(UNSURE, 0u, area.sure);
-        } else {
-            covered = cover(h, at.y, origin);
-            if (covered.over != 0u) {
-                report(ERROR_EDGES, at.x, at.y, covered.over, P.chunk_base + in.local);
-                discard;
-            }
-            if (covered.bands != 0u) {
-                report(ERROR_BANDS, at.x, at.y, covered.bands, P.chunk_base + in.local);
-                discard;
-            }
-            flags = covered.mask | AREA | select(0u, FULL, covered.area >= 1.0) | UNSURE;
+            flags = layer_mask(h, band, origin) | AREA | select(0u, FULL, covered.area >= 1.0);
         }
     } else {
         let mask = layer_mask(h, band_of(h, at.y), origin);
