@@ -256,7 +256,8 @@ def test_a_render_records_the_arithmetic_and_a_preempted_policy(monkeypatch):
     real = numeric_policy.in_force
 
     def differing():
-        return {**real(), "differences": ["libopenblas.so runs the SkylakeX kernel"]}
+        found = ["libopenblas.so runs the SkylakeX kernel"]
+        return {**real(), "differences": found, "unexpected": found}
 
     monkeypatch.setattr(numeric_policy, "in_force", differing)
     scene, _ = render(OneSquare, 10)
@@ -368,9 +369,13 @@ def _mismatched(real):
                 "cpu": "Some CPU",
                 "groups": {},
                 "differ": ["float64 exp"],
+                "not_run": [],
                 "seconds": 0.0,
             },
             "differences": [
+                "on Some CPU, float64 exp computes other bytes than the policy's"
+            ],
+            "unexpected": [
                 "on Some CPU, float64 exp computes other bytes than the policy's"
             ],
         }
@@ -453,3 +458,346 @@ def test_what_is_in_force_is_read_without_opening_a_file():
         """
     )
     assert found == []
+
+
+# -- The review's wave: each fix's test -------------------------------------
+
+#: Hosts as the bootstrap sees them: a CPU's model, vendor and the flags the
+#: policy reads.
+HASWELL_CAPABLE = {
+    "model": "Some AVX2 CPU",
+    "vendor": "GenuineIntel",
+    "flags": ["avx2", "fma"],
+    "known": True,
+}
+OLD_CPU = {
+    "model": "Some old CPU",
+    "vendor": "GenuineIntel",
+    "flags": ["avx"],
+    "known": True,
+}
+ZEN4_LIKE = {
+    "model": "Some Zen 4 CPU",
+    "vendor": "AuthenticAMD",
+    "flags": ["avx2", "fma", "avx512f"],
+    "known": True,
+}
+
+
+def test_a_cpu_without_avx2_and_fma_is_not_given_the_haswell_kernel():
+    record, setting = numeric_policy._plan(
+        {}, applies=True, numpy_loaded=False, host=OLD_CPU
+    )
+    assert not any(name.startswith("OPENBLAS_") for name in setting)
+    assert setting["NPY_DISABLE_CPU_FEATURES"] == " ".join(
+        numeric_policy.NUMPY_DISABLED
+    )
+    assert record["capable"] is False
+    assert "AVX2" in record["reason"]
+    assert "FMA" in record["reason"]
+    assert record["l2"] is None
+
+    record, setting = numeric_policy._plan(
+        {}, applies=True, numpy_loaded=False, host=HASWELL_CAPABLE
+    )
+    assert setting == numeric_policy.POLICY
+    assert record["capable"] is True
+
+
+def test_a_cpu_whose_capability_is_unknown_is_not_given_the_kernel():
+    unknown = {"model": "x86_64", "vendor": "", "flags": [], "known": False}
+    record, setting = numeric_policy._plan(
+        {}, applies=True, numpy_loaded=False, host=unknown
+    )
+    assert not any(name.startswith("OPENBLAS_") for name in setting)
+    assert record["capable"] is False
+
+
+def test_an_incapable_cpu_is_an_unexpected_difference():
+    record, _ = numeric_policy._plan({}, applies=True, numpy_loaded=False, host=OLD_CPU)
+    found = numeric_policy._assess(
+        record,
+        {"avx512": []},
+        [
+            {
+                "path": "/x/libopenblas.so",
+                "version": "0.3.30",
+                "kernel": "Sandybridge",
+                "threads": 4,
+            }
+        ],
+    )
+    unexpected = [text for text, chosen in found if not chosen]
+    assert any("AVX2" in text for text in unexpected)
+    assert any("Sandybridge kernel" in text for text in unexpected)
+
+
+@pytest.mark.parametrize(
+    ("baseline", "dispatch", "features", "expected"),
+    [
+        # Capped: X86_V4 off leaves its dependants unused.
+        (
+            ["X86_V2"],
+            ["X86_V3", "X86_V4", "AVX512_ICL", "AVX512_SPR"],
+            {"X86_V3": True, "X86_V4": False, "AVX512_ICL": True, "AVX512_SPR": False},
+            [],
+        ),
+        (
+            ["X86_V2"],
+            ["X86_V3", "X86_V4", "AVX512_ICL"],
+            {"X86_V3": True, "X86_V4": True, "AVX512_ICL": True},
+            ["X86_V4", "AVX512_ICL"],
+        ),
+        # A NumPy before 2.4 knows the cap by other names.
+        (
+            ["SSE3"],
+            ["AVX2", "AVX512F", "AVX512_SKX"],
+            {"AVX2": True, "AVX512F": True, "AVX512_SKX": True},
+            ["AVX512F", "AVX512_SKX"],
+        ),
+        # Built for AVX-512: no environment variable turns it off.
+        (
+            ["X86_V2", "X86_V3", "X86_V4"],
+            ["AVX512_ICL"],
+            {"AVX512_ICL": False},
+            ["X86_V4"],
+        ),
+    ],
+)
+def test_numpy_running_avx512_is_caught_whatever_its_names(
+    baseline, dispatch, features, expected
+):
+    assert numeric_policy._avx512_in_use(baseline, dispatch, features) == expected
+
+
+def test_numpy_running_avx512_is_a_difference():
+    record, _ = numeric_policy._plan(
+        {}, applies=True, numpy_loaded=False, host=HASWELL_CAPABLE
+    )
+    found = numeric_policy._assess(
+        record,
+        {"avx512": ["AVX512F"]},
+        [
+            {
+                "path": "/x/libopenblas.so",
+                "version": "0.3.30",
+                "kernel": "Haswell",
+                "threads": 1,
+            }
+        ],
+    )
+    assert found == [("NumPy uses AVX512F", False)]
+
+
+def test_a_callers_own_choice_is_chosen_and_a_failure_of_the_policy_is_not():
+    record, _ = numeric_policy._plan(
+        {"OPENBLAS_CORETYPE": "Sandybridge"},
+        applies=True,
+        numpy_loaded=False,
+        host=HASWELL_CAPABLE,
+    )
+    found = numeric_policy._assess(
+        record,
+        {"avx512": []},
+        [
+            {
+                "path": "/x/libopenblas.so",
+                "version": "0.3.30",
+                "kernel": "Sandybridge",
+                "threads": 1,
+            },
+            {
+                "path": "/y/libscipy_openblas.so",
+                "version": "0.3.30",
+                "kernel": "Haswell",
+                "threads": 4,
+            },
+        ],
+    )
+    assert found == [
+        ("libopenblas.so runs the Sandybridge kernel", True),
+        ("libscipy_openblas.so runs 4 threads", False),
+    ]
+
+
+def _report(**changes):
+    """``in_force`` as it reads on an x86_64 host, with ``changes``."""
+    return {
+        "machine": "x86_64",
+        "policy": dict(numeric_policy.POLICY),
+        "bootstrap": {"numpy_loaded": False},
+        "numpy": {"version": "2.4.1"},
+        "blas": [
+            {
+                "path": "/x/libopenblas.so",
+                "version": "0.3.30",
+                "kernel": "Haswell",
+                "threads": 1,
+            }
+        ],
+        "openblas_l2_size": "2048",
+        "attestation": {"status": "skipped", "reason": "the policy does not hold"},
+        "differences": [],
+        "unexpected": [],
+        **changes,
+    }
+
+
+def test_an_unexpected_failure_of_the_policy_warns(monkeypatch):
+    from arachne.frame_ir import lint
+
+    monkeypatch.setattr(lint, "raised", [])
+    monkeypatch.delenv(numeric_policy.IDENTITY, raising=False)
+    failing = ["libscipy_openblas.so runs 4 threads"]
+    monkeypatch.setattr(
+        numeric_policy,
+        "in_force",
+        lambda: _report(differences=failing, unexpected=failing),
+    )
+    numeric_policy.at_render()
+    ((code, message),) = [(f.code, f.message) for f in lint.raised]
+    assert code == "render.numeric_policy"
+    assert "libscipy_openblas.so runs 4 threads" in message
+
+
+def test_a_callers_own_choice_stays_quiet(monkeypatch):
+    from arachne.frame_ir import lint
+
+    monkeypatch.setattr(lint, "raised", [])
+    monkeypatch.delenv(numeric_policy.IDENTITY, raising=False)
+    chosen = ["libopenblas.so runs the Sandybridge kernel"]
+    monkeypatch.setattr(
+        numeric_policy, "in_force", lambda: _report(differences=chosen, unexpected=[])
+    )
+    numeric_policy.at_render()
+    assert lint.raised == []
+
+
+def test_l2_is_what_the_bootstrap_left_in_effect_not_the_environment_now(monkeypatch):
+    in_effect = numeric_policy.BOOTSTRAP["l2"]
+    monkeypatch.setenv("OPENBLAS_L2_SIZE", "999")
+    assert numeric_policy.in_force()["openblas_l2_size"] == in_effect
+
+
+def test_l2_in_effect_is_unknown_once_numpy_loaded_first():
+    record, _ = numeric_policy._plan(
+        {"OPENBLAS_L2_SIZE": "2048"}, applies=True, numpy_loaded=True, host=ZEN4_LIKE
+    )
+    assert record["l2"] == "unknown"
+    record, _ = numeric_policy._plan(
+        {"OPENBLAS_L2_SIZE": "1024"}, applies=True, numpy_loaded=False, host=ZEN4_LIKE
+    )
+    assert record["l2"] == "1024"
+    record, _ = numeric_policy._plan(
+        {}, applies=True, numpy_loaded=False, host=ZEN4_LIKE
+    )
+    assert record["l2"] == "2048"
+
+
+def test_an_unknown_l2_on_an_affected_host_is_a_difference():
+    record, _ = numeric_policy._plan(
+        {}, applies=True, numpy_loaded=True, host=ZEN4_LIKE
+    )
+    found = numeric_policy._assess(
+        record,
+        {"avx512": []},
+        [
+            {
+                "path": "/x/libopenblas.so",
+                "version": "0.3.34",
+                "kernel": "Haswell",
+                "threads": 1,
+            }
+        ],
+    )
+    assert (
+        "OpenBLAS's L2 setting is unknown: it loaded before Arachne",
+        False,
+    ) in found
+
+
+def test_deep_products_are_not_run_where_l2_is_not_known_safe(monkeypatch):
+    monkeypatch.setattr(numeric_policy, "_attested", None)
+    monkeypatch.setattr(numeric_policy, "_host", lambda: ZEN4_LIKE)
+    monkeypatch.setitem(numeric_policy.BOOTSTRAP, "l2", "unknown")
+    attested = numeric_policy.attestation()
+    assert "float64 deep products" not in attested["groups"]
+    assert attested["not_run"] == ["float64 deep products", "float32 deep products"]
+    assert attested["status"] != "match"
+    monkeypatch.setattr(numeric_policy, "_attested", None)
+    monkeypatch.setitem(numeric_policy.BOOTSTRAP, "l2", "2048")
+    assert "float64 deep products" in numeric_policy.attestation()["groups"]
+
+
+def test_counted_ci_stops_before_collection_on_an_unattested_cpu(monkeypatch):
+    from . import conftest
+
+    found = _report(
+        attestation={
+            "status": "mismatch",
+            "cpu": "Some CPU",
+            "groups": {},
+            "differ": ["float64 exp"],
+            "not_run": [],
+            "seconds": 0.0,
+        },
+        differences=["on Some CPU, float64 exp computes other bytes than the policy's"],
+        unexpected=["on Some CPU, float64 exp computes other bytes than the policy's"],
+    )
+    monkeypatch.setattr(numeric_policy, "in_force", lambda: found)
+    monkeypatch.setenv("CI", "true")
+    with pytest.raises(pytest.exit.Exception) as stopped:
+        conftest._numeric_preflight()
+    message = str(stopped.value)
+    for part in ("Some CPU", "float64 exp", "NumPy 2.4.1", "OpenBLAS 0.3.30"):
+        assert part in message
+    monkeypatch.delenv("CI")
+    conftest._numeric_preflight()
+
+
+def test_the_report_is_a_snapshot(monkeypatch):
+    monkeypatch.setattr(numeric_policy, "_attested", None)
+    first = numeric_policy.attestation()
+    first["groups"].clear()
+    first["status"] = "changed"
+    again = numeric_policy.attestation()
+    assert again["status"] != "changed"
+    assert again["groups"]
+    found = numeric_policy.in_force()
+    found["bootstrap"]["set"].append("SOMETHING")
+    assert "SOMETHING" not in numeric_policy.in_force()["bootstrap"]["set"]
+
+
+def test_the_attestation_runs_once_whatever_the_threads(monkeypatch):
+    import threading
+    import time
+
+    calls = []
+
+    def slow(deep=True):
+        calls.append(1)
+        time.sleep(0.05)
+        return {"float64 exp": "0" * 64}
+
+    monkeypatch.setattr(numeric_policy, "_attested", None)
+    monkeypatch.setattr(numeric_policy, "digests", slow)
+    threads = [threading.Thread(target=numeric_policy.attestation) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(calls) == 1
+
+
+def test_looking_a_library_up_never_loads_it(tmp_path, monkeypatch):
+    import ctypes
+
+    import numpy
+
+    some = next(Path(numpy._core.__file__).parent.glob("_multiarray_tests*"))
+    copy = tmp_path / ("libopenblas_unloaded" + some.suffix)
+    copy.write_bytes(some.read_bytes())
+    monkeypatch.setattr(numeric_policy, "_loaded_libraries", lambda: [str(copy)])
+    assert numeric_policy._openblas() == []
+    with pytest.raises(OSError):
+        ctypes.CDLL(str(copy), mode=os.RTLD_NOLOAD | os.RTLD_LAZY)
