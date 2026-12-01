@@ -494,6 +494,11 @@ class ArraySource(GriddedSource):
         assert self.steps is not None
         return (self.start, self.start + (self.steps - 1) * self.step)
 
+    def time_independent(self, channel: str) -> bool:
+        """Whether the grid holds one step of values: none in time, or one."""
+        self._channel(channel)
+        return self.step is None or self.steps == 1
+
     def _steps_at(self, time: Fraction) -> list[tuple[int, float]] | None:
         """The steps ``time`` reads and their weights, or ``None`` outside."""
         if self.step is None:

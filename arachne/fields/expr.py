@@ -829,6 +829,13 @@ class Formula(Source):
         found = [1 / wave.frequency for _, wave in self.waves(channel)]
         return min(found) if found else None
 
+    def time_independent(self, channel: str) -> bool:
+        """Whether ``channel``'s expression reads neither ``T`` nor a wave
+        (a wave always moves).
+        """
+        expression = self.expression(channel)
+        return "T" not in _symbols(expression) and not _waves(expression)
+
     def plain_waves(self, channel: str) -> tuple[tuple[float, float], ...] | None:
         return _plain_waves(self.expression(channel))
 

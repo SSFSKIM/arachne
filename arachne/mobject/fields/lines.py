@@ -15,8 +15,8 @@ way stops
 
 and a line that returns to within a step of its seed is closed there, and
 not traced the other way. The lines are integrated again whenever the shown
-source time changes; nothing is integrated while a frame is drawn but what
-the shown time asks for, once.
+source time changes, for a channel that changes with time; nothing is
+integrated while a frame is drawn but what the shown time asks for, once.
 
 The lines are one derived path: a line a subpath of straight pieces between
 the points of its integration, drawn in the drawing's stroke. A seed whose
@@ -254,5 +254,5 @@ class FieldLines(PlacedPoints, FieldDrawing, VMobject):
             self._field_shows(),
             self._field_channel,
             self._field_sampling,
-            self._field_time,
+            self._field_derived_at(),
         )

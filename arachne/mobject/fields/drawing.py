@@ -9,7 +9,11 @@ What it records at every capture is small: the source by reference, the
 source time it shows (``field.time``), whether its driver has run on it, its
 placement, and, for a source that reads a bake, the shown tick's rows, which
 its driver puts on it because a frame is drawn with no record in reach. Its
-geometry is derived from those when it is read, never stored.
+geometry is derived from those when it is read, never stored, and kept in a
+small cache keyed by the source time it is derived at: the shown time, or,
+for a channel its source declares does not change with time
+(:meth:`~arachne.fields.source.Source.time_independent`), one time for every
+tick, so a running drawing of a still field is derived once.
 
 **Its place.** A drawing shows its source over a region of the source's own
 coordinates and puts that picture into the scene through its
@@ -197,31 +201,63 @@ def straight_curves(polyline: np.ndarray) -> np.ndarray:
     return thirds.reshape(-1, 3)
 
 
+class NotFinite(ValueError):
+    """A drawing's samples of its channel that are no finite number: how
+    many, the first one's position and, once the drawing that reads them
+    names it (:meth:`shown_at`), the source time it shows.
+    """
+
+    def __init__(
+        self,
+        drawing: str,
+        channel: str,
+        count: int,
+        first: tuple[float, float],
+        time: Fraction | None = None,
+    ) -> None:
+        self.drawing, self.channel, self.count = drawing, channel, count
+        self.first, self.time = first, time
+        at = "" if time is None else f", source time {float(time):g} s"
+        super().__init__(
+            f"{drawing} reads {channel!r} of its source as no finite number at"
+            f" {count} of its samples, the first at ({first[0]:g}, {first[1]:g})"
+            f"{at}: the channel is undefined there (a root or a logarithm of a"
+            " negative number, a division by zero). Keep the drawing where the"
+            " channel has a value, or define the channel there."
+        )
+
+    def shown_at(self, time: Fraction) -> NotFinite:
+        """The same refusal, at the source time ``time`` the drawing shows."""
+        return NotFinite(self.drawing, self.channel, self.count, self.first, time)
+
+
 def finite_values(
-    values: np.ndarray,
-    positions: np.ndarray,
-    *,
-    drawing: str,
-    channel: str,
-    time: Fraction,
+    values: np.ndarray, positions: np.ndarray, *, drawing: str, channel: str
 ) -> np.ndarray:
-    """``values``, ``channel`` read at ``positions`` at source time
-    ``time``, when every one is finite; else a ``ValueError`` naming where
-    it is not, before anything of it is drawn.
+    """``values``, ``channel`` read at ``positions``, when every one is
+    finite; else :class:`NotFinite`, before anything of it is drawn. It
+    names no time: a still source's samples are derived at one time for
+    every tick (:meth:`FieldDrawing._field_derived_at`), so the drawing that
+    reads them names the time it shows (:func:`derived`).
     """
     found = np.asarray(values, dtype=np.float64)
     finite = np.isfinite(found.reshape(len(found), -1)).all(axis=1)
     if finite.all():
         return found
     first = np.asarray(positions)[int(np.flatnonzero(~finite)[0])]
-    raise ValueError(
-        f"{drawing} reads {channel!r} of its source as no finite number at"
-        f" {int((~finite).sum())} of its samples, the first at"
-        f" ({float(first[0]):g}, {float(first[1]):g}), source time"
-        f" {float(time):g} s: the channel is undefined there (a root or a"
-        " logarithm of a negative number, a division by zero). Keep the drawing"
-        " where the channel has a value, or define the channel there."
+    raise NotFinite(
+        drawing, channel, int((~finite).sum()), (float(first[0]), float(first[1]))
     )
+
+
+def derived(drawing: Any, derive: Callable[..., Any], *args: Any) -> Any:
+    """``derive(*args)``, a drawing's cached derivation; a
+    :class:`NotFinite` it raises, at the source time ``drawing`` shows.
+    """
+    try:
+        return derive(*args)
+    except NotFinite as error:
+        raise error.shown_at(drawing._field_time) from None
 
 
 #: Per record's bakes, the rows resolved for a drawing, by the source's key
@@ -746,6 +782,20 @@ class FieldDrawing:
         """What a drawing does after its time is set: nothing, unless it has
         no points of its own (:class:`~.vectors.FieldVectors`).
         """
+
+    def _field_derived_at(self) -> Fraction:
+        """The source time the drawing's geometry is derived at, the key of
+        what it derives: its shown time; for a channel that does not change
+        with time (:meth:`~.Source.time_independent`), one time for every
+        tick, the first of the source's time (else 0), so a running drawing
+        of it is derived once, while ``field.time`` still moves with the
+        tick.
+        """
+        source = self._field_source
+        if not source.time_independent(self._field_channel):
+            return self._field_time
+        span = source.span()
+        return Fraction(0) if span is None else span[0]
 
     def _field_shows(self) -> Source:
         """The source the picture reads: the bake's rows on the drawing, or

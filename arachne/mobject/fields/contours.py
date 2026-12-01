@@ -43,6 +43,7 @@ from .drawing import (
     PlacedPoints,
     axes_place,
     coloring_span,
+    derived,
     field_range,
     finite_values,
     fixed_coloring,
@@ -246,7 +247,6 @@ def _contour_levels(
         nodes,
         drawing="Level curves",
         channel=channel,
-        time=time,
     )
     grid = values.reshape(rows, columns)
     pieces = [_pieces(level_lines(grid, sampling, level)) for level in levels]
@@ -425,11 +425,13 @@ class _LevelCurve(PlacedPoints, FieldDrawing, VMobject):
         )
 
     def _field_shape(self) -> np.ndarray:
-        return _contour_levels(
+        return derived(
+            self,
+            _contour_levels,
             self._field_shows(),
             self._field_channel,
             self._field_sampling,
-            self._field_time,
+            self._field_derived_at(),
             self._field_all_levels,
         )[self._field_level]
 

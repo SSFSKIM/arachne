@@ -403,3 +403,43 @@ class PlaneDrawingsAt(Scene):
         self.add(contours, lines, shown, beads)
         self.wait(1)
         self.play(contours.animate.shift(UP), run_time=1)
+
+
+class StillLines(Scene):
+    """Field lines of a field that does not change, running for 1 s."""
+
+    def construct(self):
+        still = FieldLines(TURN, "v", [(1, 0), (0.5, 0.5)], length=2)
+        self.add(still)
+        self.wait(1)
+
+
+#: A field that does not change: a bowl and a spiral's flow.
+STILL = Formula(dimension=2, h=X * X + Y * Y - 1, v=vec(-Y, X + 0.3 * Y))
+
+
+class StillDrawings(Scene):
+    """Each drawing of ``STILL``, running for 1 s."""
+
+    def construct(self):
+        self.add(
+            FieldPicture(STILL, "h", (-1, 1), (-1, 1), resolution=(16, 16)).shift(
+                LEFT * 5 + UP * 2
+            ),
+            FieldContours(
+                STILL,
+                "h",
+                (-1.5, 1.5),
+                (-1.5, 1.5),
+                levels=[-0.5, 0, 1],
+                resolution=(24, 24),
+            ).shift(LEFT * 1.5 + UP * 2),
+            FieldLines(STILL, "v", [(0.5, 0), (1, 0)], length=3).shift(
+                RIGHT * 2 + UP * 2
+            ),
+            FieldVectors(STILL, "v", (-1, 1), (-1, 1), step=0.5, bands=4).shift(
+                RIGHT * 5 + DOWN * 2
+            ),
+            Displaced(line(4.0, 32), STILL, "h", scale=0.2).shift(LEFT * 3 + DOWN * 2),
+        )
+        self.wait(1)
