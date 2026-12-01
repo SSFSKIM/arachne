@@ -17,9 +17,11 @@ prefix ``sim.``, which this package owns, in the units it registers here:
 :class:`BodyReadout` (:meth:`World.readout`, :mod:`.readout`) shows one of a
 body's quantities at every frame, and declares which.
 
-A :class:`~.fluid.Fluid` (:mod:`.fluid`) is a small flow in the plane,
-computed whole as it enters the scene and kept as a bake; its summaries are
-named under the prefix ``fluid.``, which that module owns.
+A :class:`Fluid` (:mod:`.fluid`) is a small flow in the plane between its
+sides (:class:`Wall`, :class:`Slip`, :class:`Inflow`, :class:`Outflow`),
+computed whole as it enters the scene and kept as a bake, which the field
+drawings show through its source; its summaries are named under the prefix
+``fluid.``, which that module owns.
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ from .declaration import (
     SpringJoint,
     WeldJoint,
 )
+from .fluid import Fluid, Inflow, Outflow, Slip, Wall
 from .readout import BodyReadout
 from .world import Body, World, WorldState
 
@@ -59,17 +62,22 @@ __all__ = [
     "BoxShape",
     "CapsuleShape",
     "ConstantForce",
+    "Fluid",
     "Gravity",
     "HullShape",
+    "Inflow",
     "LinearDrag",
     "Motor",
+    "Outflow",
     "PinJoint",
     "Push",
     "QuadraticDrag",
     "RopeJoint",
+    "Slip",
     "SlideJoint",
     "Spring",
     "SpringJoint",
+    "Wall",
     "WeldJoint",
     "World",
     "WorldState",

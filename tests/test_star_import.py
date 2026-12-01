@@ -165,3 +165,12 @@ def test_the_simulation_s_classes_are_in_the_star():
     for name in ("World", "WorldState", "Body", "BodyReadout", "BallShape", "Gravity"):
         assert star[name] is getattr(arachne.simulation, name)
     assert callable(star["World"].readout)
+
+
+def test_the_fluid_and_its_sides_are_in_the_star():
+    from arachne.simulation import fluid
+
+    star = _star()
+    for name in ("Fluid", "Wall", "Slip", "Inflow", "Outflow"):
+        assert star[name] is getattr(fluid, name)
+        assert getattr(arachne, name) is getattr(fluid, name)

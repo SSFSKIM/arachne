@@ -152,6 +152,15 @@ MADE_WITH_ARGUMENTS = {
     "VideoMobject": lambda: VideoMobject("fixture:numbered-clip"),
     "Window": lambda: Window(Square(), width=1, height=1),
     "World": _world,
+    "Fluid": lambda: Fluid(
+        (0, 1),
+        (0, 1),
+        cell=0.0625,
+        viscosity=0.01,
+        speed=1.0,
+        length=1.0,
+        duration=0.25,
+    ),
     "ContourPlot": lambda: ContourPlot(
         lambda x, y: x * x + y * y, (-1, 1), (-1, 1), levels=[0.5], filled=True
     ),

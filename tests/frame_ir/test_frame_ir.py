@@ -437,6 +437,52 @@ def test_drawing_restores_the_shown_states_when_settling_fails():
 #: Names the read scan finds in extraction's source that are no mobject's:
 #: dictionaries' and deltas' methods, and locals that are arrays or fields.
 _NOT_MOBJECT_READS = frozenset({"set", "update", "remove", "base", "pixel_array"})
+#: Names that are no mobject's read off these receivers alone: a frame
+#: delta's ``source`` list, named like a fluid's source. Read off any other
+#: name, they count.
+_NOT_MOBJECT_READS_OFF = {"source": frozenset({"delta"})}
+
+
+def _receivers(function, name: str) -> set[str]:
+    """The names ``function``'s source reads ``name`` off, as the read scan
+    sees them (not ``self``, nor the camera and its tools).
+    """
+    import ast
+    import inspect
+    import textwrap
+
+    from arachne.timeline import dispatch
+
+    try:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(function)))
+    except (OSError, TypeError, SyntaxError):
+        # A function with no source the scan can read (a dataclass's own
+        # methods): the scan finds no read in it either.
+        return set()
+    return {
+        node.value.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and node.attr == name
+        and isinstance(node.value, ast.Name)
+        and node.value.id != "self"
+        and node.value.id not in dispatch._NOT_MOBJECTS
+    }
+
+
+def _undeclared_reads(functions) -> set[str]:
+    """What ``functions`` read off a mobject, by the read scan, that
+    ``extract.MOBJECT_READS`` does not declare.
+    """
+    from arachne.frame_ir import extract
+    from arachne.timeline import dispatch
+
+    reads = set().union(*(dispatch._reads(f)[0] for f in functions))
+    for name, receivers in _NOT_MOBJECT_READS_OFF.items():
+        if all(_receivers(f, name) <= receivers for f in functions):
+            reads.discard(name)
+    found = reads & set(dispatch._mobject_definitions())
+    return found - set(extract.MOBJECT_READS) - _NOT_MOBJECT_READS
 
 
 def test_every_mobject_read_in_extraction_is_declared():
@@ -457,11 +503,27 @@ def test_every_mobject_read_in_extraction_is_declared():
             functions.extend(
                 f for f in map(dispatch._function_of, vars(value).values()) if f
             )
-    reads = set().union(*(dispatch._reads(f)[0] for f in functions))
-    found = reads & set(dispatch._mobject_definitions())
-    undeclared = found - set(extract.MOBJECT_READS) - _NOT_MOBJECT_READS
+    undeclared = _undeclared_reads(functions)
     assert undeclared <= {"get_z_index_reference_point"}, undeclared
     assert undeclared <= dispatch.camera_draw_methods(ThreeDCamera)
+
+
+def _delta_source(delta, record):
+    delta.source.append(record)
+
+
+def _mobject_source(mobject):
+    return mobject.source
+
+
+def test_a_read_off_another_name_than_the_receiver_excepted_counts():
+    """A delta's ``source`` is no mobject read; ``source`` read off any
+    other name is one (a fluid defines it), and undeclared it fails the
+    guard.
+    """
+    assert _undeclared_reads([_delta_source]) == set()
+    assert _undeclared_reads([_mobject_source]) == {"source"}
+    assert _undeclared_reads([_delta_source, _mobject_source]) == {"source"}
 
 
 def test_the_drawing_lint_codes_are_declared():

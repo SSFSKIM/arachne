@@ -25,7 +25,8 @@ the render did and wrote:
   ``error_code``, ``error_line``, a raised finding's code and line; then
   ``movie_exists`` and ``left``, the files left in the segment directory,
   ``children``, the processes the render started that are still alive;
-  and ``movie_sha``, the movie file's digest.
+  ``movie_sha``, the movie file's digest; and ``contents``, the keys of
+  the bakes' contents its record holds, in hex, sorted.
 
 A run may ``inject`` a failure into the drawing of play ``play`` in a
 worker (``how``: ``raise``, ``kill`` or ``unable``), a thread alive through
@@ -417,6 +418,10 @@ def render(scene_class: type, settings: dict, run: dict) -> dict:
             sorted(p.name for p in segments.iterdir()) if segments.is_dir() else []
         )
         out["children"] = sorted(children() - before)
+        bakes = getattr(scene._arachne_timeline.record, "bakes", None)
+        out["contents"] = (
+            [] if bakes is None else sorted(key.hex() for key in bakes.contents)
+        )
         out["pid"] = os.getpid()
         if run.get("session"):
             count = len(out["movie"]["frames"]) if out["movie"] else len(drawn)
