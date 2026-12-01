@@ -7,7 +7,8 @@ An expression is built with Python's operators (``+``, ``-``, ``*``, ``/``,
 and :data:`T` (the source's time, in seconds), numbers, and a fixed table of
 functions: :func:`sin`, :func:`cos`, :func:`exp`, :func:`sqrt`, :func:`log`,
 :func:`tanh`, :func:`abs_`, :func:`atan2`, :func:`minimum`, :func:`maximum`,
-:func:`where`, :func:`vec`, :func:`dot` and :func:`norm`. Nothing of the
+:func:`where`, :func:`vec`, :func:`dot` and :func:`norm`; and the waves of
+:mod:`.waves`, leaves that carry their declared numbers. Nothing of the
 scene runs: the engine evaluates the tree with numpy in 64-bit floats, over
 every position at once, so a :class:`Formula`'s value at any point and time
 is exact, and the point query answers it ``"exact"``, naming no cell.
@@ -16,8 +17,8 @@ Each function, handed plain numbers or arrays and no expression, computes at
 once (``math``'s for a number, numpy's for an array), so a name a scene
 star-imports from here still does what ``math``'s or numpy's did.
 
-A node of an expression is a value of one of this module's classes, checked
-when it is made; a vector has three components, built by :func:`vec`, and
+A node of an expression is a value of a registered node class (this
+module's, and the waves'), checked when it is made; a vector has three components, built by :func:`vec`, and
 an expression's rank (scalar or vector) is checked as it is built.
 """
 
@@ -217,6 +218,57 @@ class Op(Expr):
         return f"{self.name}({', '.join(map(repr, self.args))})"
 
 
+class Wave(Expr):
+    """A wave node: a leaf that carries its declared numbers (its wavelength,
+    frequency and speed among them), evaluated from them, so its speeds are
+    read from its declaration and its lengths bound a drawing's sampling.
+    The kinds are in :mod:`.waves`.
+    """
+
+    __slots__ = ()
+
+    #: The name the producer gave it, or ``None``.
+    name: str | None
+    wavelength: float
+    frequency: float
+
+    @property
+    def phase_speed(self) -> float:
+        """The speed of its crests, along its direction (``u/s``)."""
+        raise NotImplementedError
+
+    @property
+    def group_speed(self) -> float:
+        """The speed of its envelope, along its direction (``u/s``)."""
+        raise NotImplementedError
+
+    @property
+    def peak_speed(self) -> float:
+        """The speed of its largest displacement, along its direction."""
+        raise NotImplementedError
+
+    @property
+    def shortest_length(self) -> float:
+        """The shortest length it declares: a drawing that samples it more
+        coarsely than half of it does not show it.
+        """
+        return self.wavelength
+
+    def _values(self, env: Mapping[str, Any]) -> np.ndarray:
+        """Its values at ``env``'s positions (``X``, ``Y``, ``Z``) and time
+        (``T``): ``(n,)``, or ``(n, 3)`` for a vector.
+        """
+        raise NotImplementedError
+
+    def _bytes(self) -> bytes:
+        """Its declaration, the same bytes in every process."""
+        raise NotImplementedError
+
+    def _in_plane(self) -> bool:
+        """Whether nothing it declares leaves the plane."""
+        raise NotImplementedError
+
+
 X = Symbol("X")
 Y = Symbol("Y")
 Z = Symbol("Z")
@@ -224,7 +276,7 @@ T = Symbol("T")
 
 
 def _check_node(node: Any) -> Expr:
-    """``node``, whose type is exactly a node class of this module."""
+    """``node``, whose type is exactly a registered node class."""
     if type(node) not in _NODES:
         if isinstance(node, Expr):
             raise TypeError(
@@ -494,6 +546,9 @@ def _value(node: Expr, env: Mapping[str, Any]) -> Any:
         return env[node.name]
     if type(node) is Const:
         return np.float64(node.value)
+    if isinstance(node, Wave):
+        with np.errstate(all="ignore"):
+            return node._values(env)
     assert type(node) is Op
     values = [_value(arg, env) for arg in node.args]
     with np.errstate(all="ignore"):
@@ -506,6 +561,8 @@ def _canonical(node: Expr) -> bytes:
         return b"S" + node.name.encode()
     if type(node) is Const:
         return b"C" + struct.pack("<d", node.value)
+    if isinstance(node, Wave):
+        return b"W" + _text(type(node).__name__) + node._bytes()
     assert type(node) is Op
     parts = [_canonical(arg) for arg in node.args]
     return (
@@ -540,6 +597,53 @@ def _in_plane(node: Expr) -> bool:
     return all(_in_plane(arg) for arg in node.args)
 
 
+def _waves(node: Expr) -> list[Wave]:
+    """The wave nodes of ``node``, in the order they are written (left to
+    right), each once.
+    """
+    if isinstance(node, Wave):
+        return [node]
+    found: list[Wave] = []
+    if type(node) is Op:
+        for arg in node.args:
+            for wave in _waves(arg):
+                if wave not in found:
+                    found.append(wave)
+    return found
+
+
+def _named(channel: str, node: Expr) -> tuple[tuple[str, Wave], ...]:
+    """``node``'s waves with their names: the producer's, or ``w`` and the
+    wave's place in the order they are written (``w0``, ``w1``, ...). Two
+    waves of one name are refused.
+    """
+    named: dict[str, Wave] = {}
+    for index, wave in enumerate(_waves(node)):
+        name = wave.name if wave.name is not None else f"w{index}"
+        if name in named:
+            raise ValueError(
+                f"The channel {channel!r} holds two waves named {name!r}: name"
+                " each wave of a channel apart (a wave left unnamed is w and its"
+                " place among the channel's waves)."
+            )
+        named[name] = wave
+    return tuple(named.items())
+
+
+def _overlap(one: Box | None, other: Box | None) -> Box | None:
+    """Where both boxes are (``None`` is all of space)."""
+    if one is None or other is None:
+        return other if one is None else one
+    low = tuple(max(a, b) for a, b in zip(one.low, other.low, strict=True))
+    high = tuple(min(a, b) for a, b in zip(one.high, other.high, strict=True))
+    if any(a > b for a, b in zip(low, high, strict=True)):
+        raise ValueError(
+            f"The two formulas' domains do not overlap ({one.low} to {one.high},"
+            f" {other.low} to {other.high}): their sum has values nowhere."
+        )
+    return Box(low, high)
+
+
 # The source
 
 
@@ -551,7 +655,9 @@ class Formula(Source):
 
     ``units`` gives a channel's unit (``"1"`` where it gives none);
     ``domain``, one ``(low, high)`` per axis, bounds where it has values
-    (all of space by default). It has values at every time.
+    (all of space by default). It has values at every time. Two formulas of
+    one dimension and the same channels add (``+``, and ``sum``): their sum
+    reads, at every point and time, the sum of what they read.
 
     ``Formula(dimension=2, height=sin(2 * X - 3 * T), units={"height": "u"})``
     """
@@ -561,6 +667,7 @@ class Formula(Source):
     _exprs: tuple[tuple[str, Expr], ...]
     _specs: tuple[tuple[str, ChannelSpec], ...]
     _box: Box | None
+    _waves: tuple[tuple[str, tuple[tuple[str, Wave], ...]], ...]
 
     def __init__(
         self,
@@ -588,6 +695,13 @@ class Formula(Source):
                     f"The channel {name!r} builds a vector with a third component,"
                     " which a formula in the plane has not: vec(x, y)."
                 )
+            if dimension == 2 and not all(w._in_plane() for w in _waves(expr)):
+                raise ValueError(
+                    f"The channel {name!r} holds a wave whose direction, centre or"
+                    " polarization leaves the plane, which a formula in the plane"
+                    " has not: give each a third component of 0."
+                )
+        waves = tuple((name, _named(name, expr)) for name, expr in exprs)
         box = None if domain is None else Box.of(domain)
         if box is not None and len(box.low) != dimension:
             raise ValueError(f"The domain has {len(box.low)} axes, not {dimension}.")
@@ -608,6 +722,7 @@ class Formula(Source):
             _exprs=exprs,
             _specs=specs,
             _box=box,
+            _waves=waves,
             key=digest.digest(),
         )
 
@@ -616,11 +731,64 @@ class Formula(Source):
         self._channel(channel)
         return dict(self._exprs)[channel]
 
+    def waves(self, channel: str) -> tuple[tuple[str, Wave], ...]:
+        """``channel``'s waves with their names, in the order they are
+        written: the name the producer gave a wave, or ``w`` and its place
+        (``w0``, ``w1``, ...).
+        """
+        self._channel(channel)
+        return dict(self._waves)[channel]
+
+    def shortest_length(self, channel: str) -> float | None:
+        found = [wave.shortest_length for _, wave in self.waves(channel)]
+        return min(found) if found else None
+
     def channels(self) -> Mapping[str, ChannelSpec]:
         return MappingProxyType(dict(self._specs))
 
     def domain(self) -> Box | None:
         return self._box
+
+    def __add__(self, other: Any) -> Formula:
+        """The sum of two formulas of one dimension and the same channels,
+        each of one unit and rank: channel by channel, the sum of their
+        expressions, on the overlap of their domains.
+        """
+        if not isinstance(other, Source):
+            return NotImplemented
+        if type(other) is not Formula:
+            raise TypeError(
+                "A sum of sources is of two formulas: a grid's values are not an"
+                f" expression, and {type(other).__name__} is not a formula."
+            )
+        if other.dimension != self.dimension:
+            raise ValueError(
+                f"Sources of one dimension add: {self.dimension} and {other.dimension}."
+            )
+        mine, theirs = self.channels(), other.channels()
+        if set(mine) != set(theirs):
+            raise ValueError(
+                f"Sources with the same channels add: {list(mine)} and {list(theirs)}."
+            )
+        for name, spec in mine.items():
+            if theirs[name].unit != spec.unit:
+                raise ValueError(
+                    f"The channel {name!r} has the unit {spec.unit!r} in one source"
+                    f" and {theirs[name].unit!r} in the other: they do not add."
+                )
+        exprs, others = dict(self._exprs), dict(other._exprs)
+        return Formula(
+            dimension=self.dimension,
+            units={name: spec.unit for name, spec in mine.items()},
+            domain=_overlap(self._box, other._box),
+            **{name: exprs[name] + others[name] for name in mine},
+        )
+
+    def __radd__(self, other: Any) -> Formula:
+        # sum() starts from 0.
+        if type(other) is int and other == 0:
+            return self
+        return NotImplemented
 
     def span(self, bakes: Bakes | None = None) -> tuple[Fraction, Fraction] | None:
         return None
@@ -636,6 +804,10 @@ class Formula(Source):
     ) -> Reading:
         self._channel(channel)
         points = positions_of(positions)
+        if self.dimension == 2:
+            # A position's third coordinate is not the plane's.
+            points = np.array(points)
+            points[:, 2] = 0.0
         values = evaluate(dict(self._exprs)[channel], points, time)
         inside = (
             np.ones(len(points), dtype=bool)
