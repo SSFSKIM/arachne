@@ -100,9 +100,12 @@ fn classify(h: u32, band: vec2<u32>, origin: vec2<f32>, reach: f32) -> Class {
         let here = max(max(abs(e.x0), abs(e.y0)), max(abs(e.x1), abs(e.y1)));
         let run = abs(e.x1 - e.x0);
         let rise = e.y1 - e.y0;
-        let flat = run > 0x1p40f * rise;
+        // An edge whose rise is below the normal range (2^-126) is read by its hull too: WGSL
+        // leaves a division by a subnormal unspecified (a device may flush it to 0). Past this
+        // test every division by `rise` here, `x_at`'s included, is by a normal number.
+        let flat = !(rise >= 0x1p-126f) || run > 0x1p40f * rise;
         var slope = 0.0;
-        if (!flat && rise > 0.0) {
+        if (!flat) {
             slope = run / rise;
         }
         let m = 0x1p-20f * ((layer + here) * (1.0 + slope) + abs(e.x0) + abs(e.x1) + 1.0);
@@ -163,6 +166,9 @@ fn layer_mask(h: u32, band: vec2<u32>, origin: vec2<f32>) -> u32 {
             continue;
         }
         for (var s = 0u; s < 16u; s++) {
+            // An order point lies at y >= 8/256, where neighbouring 32-bit floats are at least
+            // 2^-28 apart: an edge holding it (y0 <= p.y < y1) rises at least that, a normal
+            // number, so `x_at` divides by none below the normal range.
             let p = vec2<f32>(f32(SFX[s]), f32(SFY[s])) / 256.0;
             if (e.y0 <= p.y && p.y < e.y1 && x_at(e, p.y) < p.x) {
                 winding[s] += e.dir;

@@ -4,9 +4,9 @@
 //! `COVERAGE`, on outlines made to break a port, each again after the view has turned; every
 //! pixel the core lists the drawer lists, and no other, with the core's cells and area, on those
 //! outlines and on ones past the old port's bounds (many edges, many crossings in one interval,
-//! many entries in one row) and a long, nearly flat edge; a pixel past the replay's one bound is
-//! refused by name. The approximate arm (masks only) is drawn on the same outlines and its
-//! numbers printed, not asserted.
+//! many entries in one row), a long, nearly flat edge and an edge whose 32-bit rise is subnormal;
+//! a pixel past the replay's one bound is refused by name. The approximate arm (masks only) is
+//! drawn on the same outlines and its numbers printed, not asserted.
 
 mod drawer_support;
 
@@ -293,7 +293,8 @@ fn point_blocks_lie_within_one_level_of_the_core_and_coincident_points_draw_as_t
 /// row): a star of 21 points, whose lines all pass within three pixels of its centre; a stroke
 /// round a flat ellipse of 240 segments, as an orbit is drawn, many of them in one pixel row. And
 /// a fill with an edge 60,000 pixels long inside the guard band whose ends' y lie 1e-7 of a pixel
-/// apart (one 32-bit float).
+/// apart (one 32-bit float). And a fill with an upright edge across the frame's top whose 32-bit
+/// rise is below the normal range, which a shader may not divide by.
 fn cell_outlines() -> Vec<(&'static str, Shape, Record)> {
     let mut out = outlines();
     let (s, r) = record(
@@ -347,7 +348,38 @@ fn cell_outlines() -> Vec<(&'static str, Shape, Record)> {
         None,
     );
     out.push(("long-flat-edge", s, r));
+    // Drawn in `top_at_zero_view`: an upright edge 3.4e-40 of a pixel high across the frame's top.
+    let (s, r) = record(
+        1,
+        ring(&[
+            [ce_x(100.3), 1e-41, 0.0],
+            [ce_x(100.3), -1e-41, 0.0],
+            [ce_x(160.7), -1.5, 0.0],
+            [ce_x(160.7), 1.0, 0.0],
+        ]),
+        None,
+    );
+    out.push(("subnormal-rise", s, r));
     out
+}
+
+/// A flat view whose frame's top lies at CE y = 0, where pixel y is CE y times -16.875 and no
+/// more: a point 1e-41 off it is a pixel y of -1.7e-40, and a layer whose box starts at the
+/// frame's top keeps that in its 32-bit coordinates, below the normal range (2^-126).
+fn top_at_zero_view() -> View {
+    View {
+        frame_center: [0.0, -4.0, 0.0],
+        mapping_centre: [0.0, -4.0, 0.0],
+        ..flat_view(W, H, CLEAR)
+    }
+}
+
+fn cell_view(name: &str) -> View {
+    if name == "subnormal-rise" {
+        top_at_zero_view()
+    } else {
+        flat_view(W, H, CLEAR)
+    }
 }
 
 /// Whether order point `s` of pixel `(x, y)` lies within `near` of an edge: where a 32-bit
@@ -362,7 +394,7 @@ fn on_an_edge(edges: &[Edge], x: u32, y: u32, s: usize, near: f64) -> bool {
 #[test]
 fn a_path_s_traced_cells_and_area_are_the_core_s_at_every_pixel() {
     for (name, shape, record) in cell_outlines() {
-        let stream = stream_of(flat_view(W, H, CLEAR), shape, record);
+        let stream = stream_of(cell_view(name), shape, record);
         let core = core_frame(&stream, W, H).unwrap_or_else(|| panic!("{name}: refused"));
         let trace = stream
             .resolve_trace(0, 0, W, H, false)
@@ -383,6 +415,25 @@ fn a_path_s_traced_cells_and_area_are_the_core_s_at_every_pixel() {
             })
             .collect();
         let every: Vec<u32> = (0..edges.len() as u32).collect();
+        if name == "subnormal-rise" {
+            // The case is reached: an upright edge across the top of a box starting at row 0,
+            // whose 32-bit rise there is a positive subnormal.
+            assert!(
+                core.data.layers.iter().all(|l| l.bbox[1] == 0),
+                "{name}: a box's top"
+            );
+            assert!(
+                edges.iter().any(|e| {
+                    let rise = e.y1 as f32 - e.y0 as f32;
+                    e.x0 == e.x1
+                        && e.y0 < 0.0
+                        && 0.0 < e.y1
+                        && rise > 0.0
+                        && rise < f32::MIN_POSITIVE
+                }),
+                "{name}: no edge with a subnormal 32-bit rise across the top"
+            );
+        }
         no_coverage_flags(name, &drawn);
         let (mut both, mut no_point, mut masks_off_edge) = (0, 0, 0);
         let pixels: std::collections::BTreeSet<(u32, u32)> =

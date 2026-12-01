@@ -100,10 +100,21 @@ const TRACE_WORDS: u32 = 4 + 38 * LOOP_BOUND + 4 * LOOP_BOUND + 2 * ROW_WORDS * 
 /// The most pixels one [`Drawer::draw_resolve_traced`] window holds.
 pub const MOST_TRACED: u32 = 64;
 /// The most edges of one path layer spanning one interval of a row of the core's cover that the
-/// exact arm's replay sorts (`cells.wgsl`'s `SPAN_MOST`): its workspace for them, 68 bytes an edge,
-/// is what the list pass's private memory leaves within WGSL's guaranteed 8,192 bytes (the unit
-/// test measures it). A pixel needing more is refused by name, with the count.
-pub const SPAN_MOST: u32 = 64;
+/// exact arm's replay sorts (`cells.wgsl`'s `SPAN_MOST`, derived there alike): what the list
+/// pass's memory leaves within WGSL's guaranteed 8,192 bytes past [`LISTS_FIXED_BYTES`] and
+/// [`LISTS_RESERVE`], at [`SPAN_BYTES`] an edge. A pixel needing more is refused by name, with the
+/// count.
+pub const SPAN_MOST: u32 = (PRIVATE_BUDGET - LISTS_FIXED_BYTES - LISTS_RESERVE) / SPAN_BYTES;
+/// The list pass's memory that does not grow with [`SPAN_MOST`]: the edges, crossings and entries
+/// the replay keeps, its cells, the classifier's ranges, the order points' tables, its private
+/// scalars and the deepest chain of calls' own variables.
+pub const LISTS_FIXED_BYTES: u32 = 3328;
+/// What a later addition to the list pass's fixed memory spends before [`SPAN_MOST`] moves: a
+/// sixteenth of the budget.
+pub const LISTS_RESERVE: u32 = 512;
+/// One spanning edge's share of the list pass's private memory: its coordinates (32), winding
+/// (4), x at three heights (24) and places in two orders (8).
+pub const SPAN_BYTES: u32 = 68;
 /// A pixel whose order the resolve could not decide as the core's would. The ordering step
 /// evaluates every decision in the core's own arithmetic, so no pixel carries it; it is kept apart
 /// from [`COVERAGE`] for the counts that read both ([`DrawStats::undecided`]).
@@ -1539,7 +1550,7 @@ impl Drawer {
             stats.deepest = stats.deepest.max(read[1][8]);
             stats.undecided = u64::from(read[1][6]);
             stats.coverage = u64::from(read[1][7]);
-            stats.exact_relations = u64::from(read[1][10]);
+            stats.exact_relations = u64::from(read[1][10]) | u64::from(read[1][11]) << 32;
             if let Some(out) = &leaves_out {
                 let count = u64::from(read[1][9]);
                 let words = &self.read(self.encoder(), &[(out, 0, count * u64::from(LEAF_WORDS) * 4)])?[0];
@@ -1885,6 +1896,10 @@ mod tests {
         assert_eq!(constant(&resolve, "H_END") as usize + 1, upload::HEAD_WORDS);
         let lists = naga::front::wgsl::parse_str(LISTS).expect("the lists parse");
         assert_eq!(constant(&lists, "SPAN_MOST"), SPAN_MOST);
+        assert_eq!(constant(&lists, "LISTS_BUDGET"), PRIVATE_BUDGET);
+        assert_eq!(constant(&lists, "LISTS_FIXED_BYTES"), LISTS_FIXED_BYTES);
+        assert_eq!(constant(&lists, "LISTS_RESERVE"), LISTS_RESERVE);
+        assert_eq!(constant(&lists, "SPAN_BYTES"), SPAN_BYTES);
         assert_eq!(constant(&lists, "EDGE_WORDS") as usize, upload::EDGE_WORDS);
         assert_eq!(constant(&lists, "ERROR_EDGES"), ERROR_EDGES);
         assert_eq!(constant(&resolve, "ERROR_BOUND"), ERROR_BOUND);
@@ -1978,11 +1993,46 @@ mod tests {
         );
         assert!(private + function <= PRIVATE_BUDGET);
         assert!(n % 4 == 0 && n < 255);
-        // The exact coverage's and the lists' own memory, for the record.
+    }
+
+    #[test]
+    fn the_list_pass_s_memory_keeps_within_wgsl_s_8192_bytes_at_the_span_bound() {
         let lists = naga::front::wgsl::parse_str(LISTS).expect("the lists parse");
         let (private, function) = memory(&lists);
-        println!("LISTS MEMORY: private {private} bytes, functions' own {function} bytes");
-        assert!(private + function <= PRIVATE_BUDGET);
+        let mut layouter = naga::proc::Layouter::default();
+        layouter.update(lists.to_ctx()).expect("the lists lay out");
+        // The spanning edges' arrays (`cells.wgsl`'s `sp_*`), each of SPAN_MOST elements.
+        let span: u32 = lists
+            .global_variables
+            .iter()
+            .filter(|(_, g)| g.space == naga::AddressSpace::Private)
+            .filter(|(_, g)| g.name.as_deref().is_some_and(|n| n.starts_with("sp_")))
+            .filter_map(|(_, g)| match &lists.types[g.ty].inner {
+                naga::TypeInner::Array { size, .. } => {
+                    assert!(
+                        matches!(size, naga::ArraySize::Constant(n) if n.get() == SPAN_MOST),
+                        "{:?}: {size:?}",
+                        g.name
+                    );
+                    Some(layouter[g.ty].size)
+                }
+                _ => None,
+            })
+            .sum();
+        let fixed = private + function - span;
+        println!(
+            "LISTS MEMORY at SPAN_MOST = {SPAN_MOST}: private {private} bytes, deepest chain of \
+             calls' own {function} bytes; spanning edges {span} bytes, fixed {fixed} bytes \
+             (budgeted {LISTS_FIXED_BYTES}), reserve {LISTS_RESERVE}; {} bytes left of \
+             {PRIVATE_BUDGET}",
+            PRIVATE_BUDGET - private - function
+        );
+        assert_eq!(span, SPAN_BYTES * SPAN_MOST, "the spanning edges' arrays");
+        assert!(
+            fixed <= LISTS_FIXED_BYTES,
+            "fixed {fixed} past the budgeted {LISTS_FIXED_BYTES}"
+        );
+        assert!(private + function + LISTS_RESERVE <= PRIVATE_BUDGET);
     }
 
     #[test]

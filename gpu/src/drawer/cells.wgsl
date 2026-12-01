@@ -17,18 +17,33 @@
 //   held, HELD at most (the greatest key held gives way when they do not fit), and the row is
 //   covered again from the first key not summed until every key is;
 // - the edges spanning one interval are sorted, and kept for it: SPAN_MOST of them. That is
-//   the replay's one bound, set by the list pass's private memory (WGSL's guaranteed 8,192 bytes,
-//   measured by the drawer's unit test); a pixel whose row has more is refused by name, with the
-//   count.
+//   the replay's one bound; a pixel whose row has more is refused by name, with the count.
 //
 // An edge row in a layer's chunk: x0, y0, x1, y1 as 32-bit floats in the layer's coordinates, its
 // winding, then x0, y0, x1, y1 as the core's 64-bit floats, two words each (`upload.rs`).
 
 const EDGE_WORDS: u32 = 13u;
 const ACT_KEPT: u32 = 64u;
-const SPAN_MOST: u32 = 64u;
 const HELD: u32 = 48u;
 const CROSS_KEPT: u32 = 32u;
+
+// SPAN_MOST is what the list pass's memory leaves for spanning edges within WGSL's guaranteed
+// 8,192 bytes (LISTS_BUDGET), its private memory and its deepest chain of calls' own variables
+// together, from this layout:
+// - fixed, at most LISTS_FIXED_BYTES: the active edges kept (ACT_KEPT at 20 bytes: 1,280), the
+//   crossings kept (CROSS_KEPT at 8: 256), the held entries (HELD at 12: 576), the cells (128),
+//   the classifier's ranges (`RANGES` at 8: 256), the order points' tables, the private scalars,
+//   and the deepest chain of calls' own variables;
+// - a reserve, LISTS_RESERVE (a sixteenth of the budget), which a later addition to the fixed
+//   part spends before the bound moves;
+// - per spanning edge, SPAN_BYTES: its coordinates (32) and winding (4), its x at the interval's
+//   top and bottom and at the band's middle (24), and its places in the two orders (8).
+// The drawer's unit test measures the layout as naga lays it out (`drawer::tests`).
+const LISTS_BUDGET: u32 = 8192u;
+const LISTS_FIXED_BYTES: u32 = 3328u;
+const LISTS_RESERVE: u32 = 512u;
+const SPAN_BYTES: u32 = 68u;
+const SPAN_MOST: u32 = (LISTS_BUDGET - LISTS_FIXED_BYTES - LISTS_RESERVE) / SPAN_BYTES;
 
 const C_ZERO: vec2<u32> = vec2<u32>(0u, 0u);
 const C_HALF: vec2<u32> = vec2<u32>(0u, 0x3fe00000u);

@@ -800,8 +800,9 @@ fn pair_orders() {
             }
         }
     }
-    if (exact > 0u) {
-        atomicAdd(&control[10], exact);
+    // The frame's count in two words, the low one's carry into the high (`control[11]`).
+    if (exact > 0u && atomicAdd(&control[10], exact) > 0xffffffffu - exact) {
+        atomicAdd(&control[11], 1u);
     }
 }
 

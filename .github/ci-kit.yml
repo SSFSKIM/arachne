@@ -226,9 +226,10 @@ gates:
     setup: false
     on: [dispatch]
     run: bash gpu/ci/drawer_build.sh
-    # The time goes to the tests on lavapipe (the order port's 64-bit arithmetic runs in software
-    # on a software GPU), not to the build (about a minute): 23 to 35 minutes per run.
-    timeout: 60
+    # The time goes to lavapipe, not to the build (about a minute): Mesa compiles each arm's
+    # resolve (its own pipeline, as the arms are what is measured) in about 15 minutes, and the
+    # order port's 64-bit arithmetic runs in software. About 50 minutes a run.
+    timeout: 90
   - name: prepared-identity
     setup: false
     on: [dispatch]
