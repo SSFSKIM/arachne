@@ -80,11 +80,12 @@ fn resolve_source(n: u32) -> String {
 /// (`order::ranked`, where the pixel's orders are no one order) rescans what is left at each pick,
 /// and the reported draw's placement of leaves rescans the unplaced at each placement, so both are
 /// cubic at worst, as the core's are. The measurement's deep cases reach different paths
-/// (`drawer_measure --bound-cost`, each case's rank counted from a trace): the weak one runs the
-/// rank's pick loop to its end in the colour and in the leaves, and the leaves' placement; the
-/// fan stops the colour's rank at its first strong cycle, breaks cycles only in the leaves' rank,
-/// and skips their placement (a crossing); the deep pixel of one order takes neither pick loop
-/// and runs the leaves' placement.
+/// (`drawer_measure --bound-cost`; the colour's ranks counted from a trace of the deep pixel, the
+/// leaves' crossing from the reported draw): the weak one runs the colour's pick loop to its end,
+/// a free pick each time (no cycle), so the leaves' rank, which differs only where none is free,
+/// takes the same picks, and the leaves' placement runs; the fan stops the colour's rank at its
+/// first strong cycle, breaks cycles only in the leaves' rank, and skips their placement (a
+/// crossing); the deep pixel of one order takes neither pick loop and runs the leaves' placement.
 /// Nothing the resolve keeps per fragment is in its private or function memory (it is all in
 /// storage, per pool record), so the bound sizes no invocation's memory; it sizes the pool
 /// record's scratch ([`SCRATCH_WORDS`]), which a larger bound makes fewer.
