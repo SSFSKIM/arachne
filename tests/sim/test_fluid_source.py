@@ -260,7 +260,14 @@ def test_an_arrow_shows_the_velocity_at_its_foot(opened):
             # The shaft's two corners at the foot, either side of it; the tip.
             foot = (arrow[0] + arrow[24]) / 2
             tip = arrow[12]
-            i, j = (int(round(c)) for c in grid.to_grid(foot[np.newaxis])[0])
+            # The foot is on the lattice of feet: from the first centre, a
+            # whole number of steps of 8 cells along each axis.
+            cells = (foot[:2] - np.array(grid.origin)) / np.array(grid.spacing)
+            steps = np.round(cells / 8)
+            assert np.abs(cells - 8 * steps).max() <= 1e-9, foot
+            i, j = (int(c) for c in 8 * steps)
+            assert 0 <= i < 192, foot
+            assert 0 <= j < 48, foot
             u, v = (float(c) for c in row["velocity"][i, j])
             assert tip - foot == pytest.approx((u, v, 0.0), abs=1e-9), (i, j)
             drawn += 1
@@ -286,7 +293,14 @@ def test_a_scene_showing_a_fluid_is_a_cpu_frame(opened):
 
 
 def test_workers_draw_a_moving_fluid_s_picture_as_one_process_does(tmp_path):
-    one, two = renders(tmp_path, "TwoPlays", [at(1), at(2)], file=SCENES)
+    # Each render in a process of its own: the workers fork from a process
+    # that has drawn nothing, so every frame they draw reads the bake there.
+    found = []
+    for workers in (1, 2):
+        where = tmp_path / f"workers-{workers}"
+        where.mkdir()
+        found += renders(where, "TwoPlays", [at(workers)], file=SCENES)
+    one, two = found
     drawn_here(one)
     drawn_by_workers(two, 2)
     assert all(worker["frames"] > 0 for worker in two["workers"])

@@ -62,8 +62,9 @@ centre (sample ``[i, j]`` at the first cell's centre plus ``(i, j)`` cells,
 (:meth:`~arachne.timeline.bake.Channel.adopt`), so a row is a view of them.
 
 **Its source.** Once it has entered the scene, :attr:`Fluid.source` reads
-its stay's bake as a gridded source (:class:`~arachne.fields.BakeSource`,
-read linearly by scene time), which the field drawings show and the point
+its stay's bake as a gridded source (:class:`~arachne.fields.BakeSource`:
+linear between cells' centres in space, and at a scene time the row of the
+last tick at or before it), which the field drawings show and the point
 query reads; the fluid draws nothing itself. Two pairs of ranges serve the
 two ways a drawing samples: a picture samples at the centres of its own
 cells, so over :attr:`~Fluid.x_range` and :attr:`~Fluid.y_range` (the
@@ -337,7 +338,17 @@ class Fluid(Mobject):
     :attr:`source`, made after it is added, and the mobjects a scene adds
     for its obstacles::
 
-        flow = Fluid((-6, 6), (-1.5, 1.5), cell=0.0625, ...)
+        flow = Fluid(
+            (-6, 6),
+            (-1.5, 1.5),
+            cell=0.0625,
+            viscosity=0.00390625,
+            speed=1.0,
+            length=0.5,
+            duration=4,
+            left=Inflow(1.0, dye=0.5),
+            right=Outflow(),
+        )
         self.add(flow)
         self.add(
             FieldPicture(
@@ -512,8 +523,9 @@ class Fluid(Mobject):
     def source(self) -> BakeSource:
         """The bake of the fluid's latest stay as a gridded source: its
         channels ``velocity`` (a vector, ``u/s``) and ``dye`` (``1``), a
-        sample at each cell's centre, read linearly, on scene time. A fluid
-        has one once it has entered the scene.
+        sample at each cell's centre, read linearly between centres in
+        space and, at a scene time, from the row of the last tick at or
+        before it. A fluid has one once it has entered the scene.
         """
         if self._bake is None:
             raise ValueError(
