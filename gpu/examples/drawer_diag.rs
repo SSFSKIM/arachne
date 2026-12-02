@@ -53,7 +53,9 @@
 //!   a pixel alone at each `--depths`, a fan of `LOOP_BOUND` in a tile, a weak pixel of
 //!   `LOOP_BOUND` alone; every step but the baseline); `official` each `--official` stream's
 //!   counts at `--frames` and its `--peel-frame` drawn (split once, peel, baseline); `kit` every
-//!   other kit frame at its own size and `stress` the stress streams (peel only). Each case writes
+//!   other kit frame at its own size and `stress` the stress streams (peel only); `piles` the same
+//!   27 path layers at 854x480 in piles of 1, 6, 14 and 27 (split only: how the count and list
+//!   passes go with a pixel's depth at the same coverage work). Each case writes
 //!   `<case>.json`; the run writes `device.json` first and `run.json` last, and exits nonzero
 //!   when a case failed (an error that is not a refusal) or its comparison did. Past
 //!   `--deadline` no case starts; each one not drawn is named in `run.json`.
@@ -85,8 +87,8 @@ use serde_json::{Value, json};
 mod measure;
 
 use measure::{
-    BOUND_TILE, Deep, core_leaves, deep_pixel, held, refused_by_drawer, resized, secs, stress,
-    write_bytes, write_leaves,
+    BOUND_TILE, Deep, PILE_LAYERS, core_leaves, deep_pixel, held, piles, refused_by_drawer, resized,
+    secs, stress, write_bytes, write_leaves,
 };
 
 const USAGE: &str = "usage: drawer_diag shape --out <file.json> | pipes | compile --pipe <name> \
@@ -122,7 +124,7 @@ const LADDER: [(u32, &str); 9] = [
 const STEPS: [&str; 7] = [
     "split", "ladder", "wg", "peel", "peel64", "baseline", "counts",
 ];
-const GROUPS: [&str; 5] = ["b", "deep", "official", "kit", "stress"];
+const GROUPS: [&str; 6] = ["b", "deep", "official", "kit", "stress", "piles"];
 
 fn main() {
     if let Err(e) = run() {
@@ -1823,6 +1825,17 @@ fn warm_command(args: &[String]) -> Result<(), String> {
     if groups.contains("stress") {
         for (name, w, h, stream) in stress()? {
             warm.case(case(format!("stress-{name}"), "stress", stream, (w, h), false, false))?;
+        }
+    }
+    // piles: the same path layers at 854x480 in piles of each depth, their passes alone.
+    if groups.contains("piles") {
+        let at = (854, 480);
+        for pile in [1, 6, 14, PILE_LAYERS] {
+            let name = format!("piles-{PILE_LAYERS}x{pile}");
+            let mut c = case(name, "piles", piles(pile, at.0, at.1)?, at, false, false);
+            c.split = true;
+            c.peel = false;
+            warm.case(c)?;
         }
     }
 

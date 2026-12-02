@@ -2174,6 +2174,55 @@ fn stacked(count: u32, half: f64) -> Result<Stream, String> {
     stream_of(flat_view(W, H, [0.0, 0.0, 0.0, 1.0]), &items)
 }
 
+/// The path layers of [`piles`] and their half side in pixels. The piles are drawn by
+/// `drawer_diag` alone.
+#[allow(dead_code)]
+pub(crate) const PILE_LAYERS: u32 = 27;
+#[allow(dead_code)]
+const PILE_HALF: f64 = 32.0;
+
+/// Path layers in piles, the shape of a frame whose path pixels lie deep: [`PILE_LAYERS`]
+/// see-through squares of [`PILE_HALF`] pixels' half side, turned so that every side is slanted
+/// (its pixels take the exact coverage), `pile` to a pile, each square of a pile moved and turned
+/// a little from the one before. Every arrangement draws the same squares, so the coverage work
+/// is the same in each; what changes is how many layers a pixel holds: up to `pile`.
+#[allow(dead_code)]
+pub(crate) fn piles(pile: u32, width: u32, height: u32) -> Result<Stream, String> {
+    let view = flat_view(width, height, [0.0, 0.0, 0.0, 1.0]);
+    let px = view.frame_width / f64::from(width);
+    let count = PILE_LAYERS.div_ceil(pile);
+    let cols = count.min(9);
+    let rows = count.div_ceil(cols);
+    let (fw, fh) = (f64::from(width), f64::from(height));
+    let mut items = Vec::new();
+    for i in 0..PILE_LAYERS {
+        let (p, j) = (i / pile, i % pile);
+        // The pile's centre in pixels from the frame's centre, y up.
+        let cx = (f64::from(p % cols) + 0.5) * fw / f64::from(cols) - 0.5 * fw;
+        let cy = 0.5 * fh - (f64::from(p / cols) + 0.5) * fh / f64::from(rows);
+        let shift = f64::from(j) - 0.5 * f64::from(pile - 1);
+        let (ox, oy) = (cx + 0.7 * shift, cy + 0.45 * shift);
+        let turn = 0.5 + 0.037 * f64::from(j);
+        let (c, s) = (libm::cos(turn), libm::sin(turn));
+        let corner = |u: f64, v: f64| [(ox + c * u - s * v) * px, (oy + s * u + c * v) * px, 0.0];
+        let h = PILE_HALF;
+        let corners = [corner(-h, -h), corner(h, -h), corner(h, h), corner(-h, h)];
+        let mut points = Vec::new();
+        for k in 0..4 {
+            let (a, b) = (corners[k], corners[(k + 1) % 4]);
+            let lerp = |t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, 0.0];
+            points.extend([a, lerp(1.0 / 3.0), lerp(2.0 / 3.0), b]);
+        }
+        let shape = Shape::new(ShapeData::Path { points });
+        let mut r = Record::new(RecordKind::Path, i + 1, 100 + i + 1);
+        r.geometry.shape_a = Some(shape.key());
+        let tint = f64::from(i % 5) / 5.0;
+        r.paint.fill = Paint::One([tint, 1.0 - tint, 0.5, 0.3]);
+        items.push((shape, r));
+    }
+    stream_of(view, &items)
+}
+
 fn crossing_lines(frame: u32) -> Result<Stream, String> {
     const GRID: f64 = 1.0 / 16384.0;
     let mut view = probes::view(W, H, 0.0, -90f64.to_radians());

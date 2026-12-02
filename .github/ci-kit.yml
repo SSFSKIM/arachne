@@ -374,3 +374,12 @@ gates:
       DIAG_TRACE=1 DIAG_BUDGET_S=7800 bash gpu/ci/drawer_diag.sh peel64 none
       --steps peel64 --groups b,kit,stress --kit-sizes own
     timeout: 150
+  # The same 27 path layers at 854x480 in piles of 1, 6, 14 and 27, each arm: how the count and
+  # list passes go with a pixel's depth at the same coverage work.
+  - name: drawer-diag-piles
+    setup: false
+    on: [dispatch]
+    run: >-
+      DIAG_TRACE=1 DIAG_BUDGET_S=7800 bash gpu/ci/drawer_diag.sh piles none
+      --steps split --groups piles --arms exact,approximate
+    timeout: 150
