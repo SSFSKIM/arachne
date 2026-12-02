@@ -6,7 +6,9 @@ is run.
 from __future__ import annotations
 
 import ast
+import configparser
 import importlib.util
+import os
 import statistics
 import sys
 from fractions import Fraction
@@ -143,15 +145,15 @@ def test_every_benchmark_scene_takes_the_edit():
 # The aggregation
 
 
-def _session_row(frames, open_s, lint_s, routes):
+def _session_row(frames, open_s, reload_s, lint_s, routes):
     return {
         "frames_s": frames,
         "open_s": open_s,
         "frame0_s": 0.1,
-        "write_s": 0.001,
-        "reload_s": 1.0,
+        "write_s": 0.0,
+        "reload_s": reload_s,
         "lint_s": lint_s,
-        "floor_s": 1.001 + lint_s,
+        "floor_s": reload_s + lint_s,
         "duration_s": 60.0,
         "plays": 10,
         "samples": 100,
@@ -161,23 +163,30 @@ def _session_row(frames, open_s, lint_s, routes):
         "vmhwm_mib": None,
         "maxrss_mib": 210.0,
         "forward_runs": 0,
+        "lint_forward_runs": 0,
         "routes": routes,
         "schedule": ["1/60"],
     }
 
 
 def test_session_aggregation_is_medians_of_run_medians():
+    routes = {"trusted": 8, "ticked": 2}
     rows = [
-        _session_row([1, 2, 3, 4, 50], 3.0, 0.2, {"trusted": 8, "ticked": 2}),
-        _session_row([5, 5, 6, 7, 8], 1.0, 0.4, {"trusted": 8, "ticked": 2}),
-        _session_row([2, 2, 2, 2, 2], 2.0, 0.3, {"trusted": 8, "ticked": 2}),
+        _session_row([0, 0, 0, 10, 10], 3.0, 1.0, 1.0, routes),
+        _session_row([5, 5, 5, 6, 6], 1.0, 2.0, 3.0, routes),
+        _session_row([7, 7, 7, 8, 8], 2.0, 3.0, 2.0, routes),
     ]
     found = run.aggregate_session(rows)
-    assert found["frame_rep_medians_s"] == [3, 6, 2]
-    assert found["frame_s"] == 3
-    assert found["frame_max_s"] == 50
+    assert found["frame_rep_medians_s"] == [0, 5, 7]
+    assert found["frame_s"] == 5
+    # Not the median of every frame pooled, which is 6.
+    assert statistics.median([t for row in rows for t in row["frames_s"]]) == 6
+    assert found["frame_max_s"] == 10
     assert found["open_s"] == 2.0
-    assert found["floor_s"] == statistics.median([1.201, 1.401, 1.301])
+    # The median of the runs' floors (2, 5, 5), not the sum of the
+    # components' medians (2 + 2).
+    assert found["floor_s"] == 5.0
+    assert found["reload_s"] + found["lint_s"] == 4.0
     assert found["vmhwm_mib"] is None
     assert found["routes"] == {"state": 0, "ticked": 2, "trusted": 8}
 
@@ -194,3 +203,48 @@ def test_render_aggregation_gives_speedup_against_one_worker():
     assert found[4]["speedup"] == 11.0 / 4.0
     without_one = run.aggregate_render([r for r in rows if r["workers"] == 4])
     assert without_one[4]["speedup"] is None
+
+
+# What a run starts from
+
+
+def test_a_run_takes_the_packaged_defaults_over_a_user_config(tmp_path):
+    from arachne._config.utils import ManimConfig, config_file_paths
+
+    user = tmp_path / "arachne.cfg"
+    user.write_text(
+        f"[CLI]\nspeed_levers = False\ntypeset_dir = {tmp_path}\nrender_workers = 3\n"
+    )
+    parser = configparser.ConfigParser()
+    parser.read([config_file_paths()[0], user])
+    config = ManimConfig().digest_parser(parser)
+    assert not config.speed_levers
+    run.packaged_defaults(config)
+    defaults = configparser.ConfigParser()
+    defaults.read(config_file_paths()[0])
+    expected = ManimConfig().digest_parser(defaults)
+    assert config.speed_levers
+    assert config.typeset_dir is None
+    assert config.render_workers == 1
+    assert dict(config.items()) == dict(expected.items())
+
+
+def test_a_run_imports_the_engine_of_its_checkout(monkeypatch):
+    monkeypatch.setenv("ARACHNE_TYPESET_DIR", "/elsewhere")
+    monkeypatch.setenv("PYTHONPATH", "/elsewhere")
+    env = run.child_env()
+    assert not [k for k in env if k.startswith("ARACHNE_")]
+    assert env["PYTHONPATH"].split(os.pathsep) == [str(run.CHECKOUT), "/elsewhere"]
+    assert (run.CHECKOUT / "arachne" / "__init__.py").is_file()
+    assert env["PYTHONHASHSEED"] == "0"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["--reps", "0"], ["--workers", "1,0"], ["--workers", "two"], ["--workers", ","]],
+)
+def test_bad_counts_are_refused(argv, capsys):
+    with pytest.raises(SystemExit) as refused:
+        run.main(argv)
+    assert refused.value.code == 2
+    assert "must be" in capsys.readouterr().err
