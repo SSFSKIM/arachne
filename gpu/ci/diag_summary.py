@@ -626,7 +626,7 @@ def markdown(measure: dict) -> str:
             )
         out.append("")
     peel = measure.get("peel")
-    if peel and peel.get("cases"):
+    if peel and (peel.get("cases") or (peel.get("peel64") or {}).get("cases")):
         families = [
             peel,
             peel.get("peel64") or {"family": "peel64", "order": [], "blocking": {}},

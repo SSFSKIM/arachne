@@ -201,6 +201,40 @@ def test_the_summary_reads_a_run_and_names_its_k_and_its_failures(tmp_path: Path
     assert "peel64 (by the core's own 64-bit depths): not drawn in this run" in md
 
 
+def test_a_run_of_the_core_depth_peel_alone_still_reports_its_peels(tmp_path: Path):
+    cases = tmp_path / "cases"
+    cases.mkdir()
+    (cases / "device.json").write_text(json.dumps({"run": "r2", "software": True}))
+    record = {
+        "run": "r2",
+        "name": "kit-orbit-0",
+        "group": "b",
+        "size": [32, 18],
+        "core": {"whole_s": 0.02},
+        "drawer": {"first_s": 9.0, "stats": {"fragments": 10, "deepest": 3}},
+        "peel": {"peel64-1": {"keep": 1, "first_s": 0.1}},
+        "sides": ["drawer", "peel64-1"],
+    }
+    (cases / "kit-orbit-0.json").write_text(json.dumps(record))
+    verdict = {"verdict": "pass", "findings": [], "gaps": {"widest": 0}}
+    (cases / "kit-orbit-0.compare.json").write_text(
+        json.dumps({"run": "r2", "sides": {"drawer": verdict, "peel64-1": verdict}})
+    )
+    (cases / "run.json").write_text(
+        json.dumps(
+            {"run": "r2", "written": ["kit-orbit-0"], "skipped": [], "failures": []}
+        )
+    )
+    measure, failures = summary.summarize(
+        label="lavapipe", cases=cases, shape=None, compile_lines=None
+    )
+    assert not failures
+    assert measure["peel"]["peel64"]["k"] == 1
+    md = summary.markdown(measure)
+    assert "peel64 (by the core's own 64-bit depths): K = 1" in md
+    assert "peel (by the planes read in 32 bits): not drawn in this run" in md
+
+
 def test_a_side_s_gaps_count_the_pixels_past_each_floor():
     np = pytest.importorskip("numpy")
     sys.modules.pop("diag_compare", None)

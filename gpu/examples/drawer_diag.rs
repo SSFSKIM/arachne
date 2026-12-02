@@ -57,6 +57,8 @@
 //!   `<case>.json`; the run writes `device.json` first and `run.json` last, and exits nonzero
 //!   when a case failed (an error that is not a refusal) or its comparison did. Past
 //!   `--deadline` no case starts; each one not drawn is named in `run.json`.
+//!
+//!   With `DIAG_TRACE` set, each draw is named on stderr before and after it.
 
 // The unit tests reach only the shape's and the composition's helpers.
 #![cfg_attr(test, allow(dead_code))]
@@ -941,10 +943,19 @@ fn timed_draw(
     data: &PreparedData,
     what: &str,
 ) -> Result<(f64, Drawn), String> {
+    // `DIAG_TRACE` names each draw before and after it on stderr: where a process that dies
+    // inside a draw (a driver's crash) died.
+    let trace = std::env::var_os("DIAG_TRACE").is_some();
+    if trace {
+        eprintln!("  draw {what} ...");
+    }
     let t = Instant::now();
     let d = drawer
         .draw_data(data)
         .map_err(|e| format!("{what}: {e}"))?;
+    if trace {
+        eprintln!("  draw {what}: {:.1}s", secs(t.elapsed()));
+    }
     Ok((secs(t.elapsed()), d))
 }
 
@@ -1189,12 +1200,12 @@ impl Warm {
             for (family, flag) in families {
                 for &keep in &keeps {
                     drawer.set_diag(Some((diag::PEEL, keep | flag)));
-                    let (first_s, d) = timed_draw(drawer, &data, "a peel")?;
                     let side = if keep == 0 {
                         format!("{family}-all")
                     } else {
                         format!("{family}-{keep}")
                     };
+                    let (first_s, d) = timed_draw(drawer, &data, &side)?;
                     write_bytes(&file(&format!("{side}.rgba")), &d.rgba)?;
                     let mut entry = json!({"keep": keep, "first_s": first_s});
                     if case.split {

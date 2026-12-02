@@ -339,3 +339,12 @@ gates:
     on: [dispatch]
     run: DIAG_PIPES=diag-peel64 bash gpu/ci/drawer_diag.sh compile
     timeout: 360
+  # The same peel on the kit frame alone, each draw named as it starts and ends: where the
+  # frames' process died.
+  - name: drawer-diag-peel64-kit
+    setup: false
+    on: [dispatch]
+    run: >-
+      DIAG_TRACE=1 bash gpu/ci/drawer_diag.sh peel64 none --steps peel64 --groups b
+      --only kit-orbit-0 --kit-sizes own
+    timeout: 120
