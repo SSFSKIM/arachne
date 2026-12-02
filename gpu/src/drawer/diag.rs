@@ -109,6 +109,11 @@ pub enum Layout {
     Lists,
     Resolve,
     Compute,
+    /// The list passes' with the counted probe's buffer at binding 8, written by its vertex and
+    /// fragment stages (the vertex stage's writes outside WebGPU's core: bench only), or by its
+    /// fragment stage alone.
+    Counted,
+    CountedFragment,
 }
 
 /// One pipeline: the drawer's own (`default`) or a controlled variant of one.
@@ -158,6 +163,69 @@ pub fn variants() -> Vec<Variant> {
                 layout: Layout::Lists,
             });
         }
+    }
+    for (name, what, layout, vertex) in [
+        (
+            "lists-layer-counted-exact",
+            "the path layer list pipeline with every loop, bound and quad counted (exact arm)",
+            Layout::Counted,
+            true,
+        ),
+        (
+            "lists-layer-counted-approximate",
+            "the path layer list pipeline with every loop, bound and quad counted (approximate)",
+            Layout::Counted,
+            true,
+        ),
+        (
+            "lists-layer-counted-fragment",
+            "the counted path layer list pipeline without its vertex counts (exact arm)",
+            Layout::CountedFragment,
+            false,
+        ),
+    ] {
+        out.push(Variant {
+            name,
+            what,
+            default: false,
+            prefix: String::new(),
+            files: LIST_FILES.to_vec(),
+            source: counted_lists(vertex).source,
+            vertex: Some("vs_layer"),
+            entry: "fs_layer",
+            constants: vec![("EXACT", if name.ends_with("approximate") { 0.0 } else { 1.0 })],
+            layout,
+        });
+    }
+    for (producer, vs, fs) in [
+        ("tri", "vs_tri", "fs_tri"),
+        ("layer", "vs_layer", "fs_layer"),
+        ("block", "vs_block", "fs_block"),
+    ] {
+        out.push(Variant {
+            name: leak(format!("lists-{producer}-discard-first")),
+            what: "the list pipeline with its fragment entry leaving on its first line",
+            default: false,
+            prefix: String::new(),
+            files: LIST_FILES.to_vec(),
+            source: discard_first_lists(),
+            vertex: Some(vs),
+            entry: fs,
+            constants: vec![("EXACT", 1.0)],
+            layout: Layout::Lists,
+        });
+        out.push(Variant {
+            name: leak(format!("lists-{producer}-empty-fragment")),
+            what: "the drawer's vertex entry with an empty fragment entry (every fragment discarded)",
+            default: false,
+            prefix: String::new(),
+            files: LIST_FILES.to_vec(),
+            source: empty_fragment_lists(),
+            vertex: Some(vs),
+            entry: leak(format!("{fs}_empty")),
+            constants: vec![("EXACT", 1.0)],
+            layout: Layout::Lists,
+        });
     }
     let resolve_variant = |name: &'static str,
                            what: &'static str,
@@ -306,16 +374,24 @@ fn layout_of(device: &wgpu::Device, layout: Layout) -> wgpu::BindGroupLayout {
     let ro = Storage { read_only: true };
     let rw = Storage { read_only: false };
     let entries: Vec<wgpu::BindGroupLayoutEntry> = match layout {
-        Layout::Lists => vec![
-            layout_entry(0, S::VERTEX | S::FRAGMENT, Uniform),
-            layout_entry(1, S::VERTEX | S::FRAGMENT, ro),
-            layout_entry(2, S::VERTEX, ro),
-            layout_entry(3, S::FRAGMENT, ro),
-            layout_entry(4, S::FRAGMENT, rw),
-            layout_entry(5, S::FRAGMENT, rw),
-            layout_entry(6, S::FRAGMENT, rw),
-            layout_entry(7, S::FRAGMENT, rw),
-        ],
+        Layout::Lists | Layout::Counted | Layout::CountedFragment => {
+            let mut e = vec![
+                layout_entry(0, S::VERTEX | S::FRAGMENT, Uniform),
+                layout_entry(1, S::VERTEX | S::FRAGMENT, ro),
+                layout_entry(2, S::VERTEX, ro),
+                layout_entry(3, S::FRAGMENT, ro),
+                layout_entry(4, S::FRAGMENT, rw),
+                layout_entry(5, S::FRAGMENT, rw),
+                layout_entry(6, S::FRAGMENT, rw),
+                layout_entry(7, S::FRAGMENT, rw),
+            ];
+            if layout == Layout::Counted {
+                e.push(layout_entry(8, S::VERTEX | S::FRAGMENT, rw));
+            } else if layout == Layout::CountedFragment {
+                e.push(layout_entry(8, S::FRAGMENT, rw));
+            }
+            e
+        }
         Layout::Resolve | Layout::Compute => {
             let stage = if layout == Layout::Resolve {
                 S::FRAGMENT
@@ -421,19 +497,21 @@ pub fn compile(name: &str, software: bool, draw: bool) -> Result<CompileReading,
             v.entry,
             &v.constants,
         )),
-        Layout::Lists | Layout::Resolve => Made::Render(pipeline(
+        Layout::Lists | Layout::Resolve | Layout::Counted | Layout::CountedFragment => {
+            Made::Render(pipeline(
             device,
             &layout,
             &module,
             v.vertex.expect("a render pipeline's vertex stage"),
             v.entry,
             &v.constants,
-            if v.layout == Layout::Lists {
+            if v.layout != Layout::Resolve {
                 wgpu::ColorWrites::empty()
             } else {
                 wgpu::ColorWrites::ALL
             },
-        )),
+        ))
+        }
     };
     let pipeline_time = t.elapsed();
     let first_draw = if draw {
@@ -447,8 +525,21 @@ pub fn compile(name: &str, software: bool, draw: bool) -> Result<CompileReading,
         };
         let uniform = zeros(wgpu::BufferUsages::UNIFORM);
         let count = if v.layout == Layout::Lists { 8 } else { 9 };
+        // The counted probe's buffer: room for its sites and producers, none for layers.
+        let words = counted_lists(v.layout == Layout::Counted).layers_at() as u64;
         let storage: Vec<wgpu::Buffer> = (1..count)
-            .map(|_| zeros(wgpu::BufferUsages::STORAGE))
+            .map(|k| {
+                if k == 8 && matches!(v.layout, Layout::Counted | Layout::CountedFragment) {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("drawer diag counters"),
+                        size: words * 4,
+                        usage: wgpu::BufferUsages::STORAGE,
+                        mapped_at_creation: false,
+                    })
+                } else {
+                    zeros(wgpu::BufferUsages::STORAGE)
+                }
+            })
             .collect();
         let mut entries = vec![wgpu::BindGroupEntry {
             binding: 0,
@@ -515,7 +606,7 @@ pub fn compile(name: &str, software: bool, draw: bool) -> Result<CompileReading,
                 });
                 pass.set_pipeline(p);
                 pass.set_bind_group(0, &group, &[0]);
-                if v.layout == Layout::Lists {
+                if v.layout != Layout::Resolve {
                     pass.draw(0..6, 0..1);
                 } else {
                     pass.draw(0..3, 0..1);
@@ -781,5 +872,728 @@ impl Drawer {
             }
         }
         Ok(out)
+    }
+}
+
+/// The words each site keeps in the counters' buffer ([`counted_lists`]): its most counted in
+/// one invocation (a loop's iterations, a bound's value); that invocation's pixel x, y and item
+/// (its row in the producer's table: a path layer's index); the counts summed, low word then
+/// high; the invocations that reached it with a count.
+pub const SITE_WORDS: usize = 7;
+
+/// The bounds a counted draw reads at each path layer's fragment in scope, kept as sites after
+/// the loops: the edges its band lists (what `classify`, `layer_mask` and the exact cover loop
+/// over), its gradient row's runs (`gradient_colour`'s loop), its gradient's stops (`walker`'s),
+/// and its paint's kind plus one (0 one colour, 1 linear gradient, 2 lit).
+pub const BOUND_SITES: [&str; 4] = [
+    "bound: band edges (coverage.wgsl band_of)",
+    "bound: gradient runs in the row (paint.wgsl gradient_colour)",
+    "bound: gradient stops (paint.wgsl walker)",
+    "bound: paint kind + 1 (lists.wgsl layer_colour)",
+];
+
+/// The producers, in the order of their words below.
+pub const PRODUCERS: [&str; 3] = ["triangles", "layers", "blocks"];
+
+/// Per producer, the fragments a counted draw emitted (counted or listed) and those of them not
+/// whole (`FULL` unset).
+pub const KIND_WORDS: [&str; 2] = ["emitted", "partial"];
+
+/// Per producer, what its vertex stage made (where the device lets a vertex stage write
+/// storage): its vertices; those whose position is not finite or lies past 4 in either
+/// coordinate (two viewports' widths beyond the frame's edge); its widest quad, in pixels, and
+/// that quad's item; the most of each side its quads were built from (a triangle's or a block's
+/// box, a layer's box clipped to the instance's tile row: `x0`, `x1` the box's left and right,
+/// `y0`, `y1` the row's top and bottom before the bottom is raised to the top); its quads built
+/// inverted (a right side left of the left, a bottom above the top: an empty row); the most tile
+/// row plus one (layers; 0 elsewhere); its quads.
+pub const VERTEX_WORDS: [&str; 11] = [
+    "vertices",
+    "bad_vertices",
+    "extent_max",
+    "extent_item",
+    "x0_max",
+    "x1_max",
+    "y0_max",
+    "y1_max",
+    "inverted_quads",
+    "row_max",
+    "quads",
+];
+
+/// Per path layer, its vertex stage's words as [`VERTEX_WORDS`] (without the widest quad's
+/// item), then its fragments in scope, the most band edges, gradient runs and stops they read,
+/// the paint kinds they saw (bit `1 << kind`), and its fragments emitted and not whole.
+pub const LAYER_PROBE: [&str; 17] = [
+    "vertices",
+    "bad_vertices",
+    "extent_max",
+    "x0_max",
+    "x1_max",
+    "y0_max",
+    "y1_max",
+    "inverted_quads",
+    "row_max",
+    "quads",
+    "in_scope",
+    "band_edges_max",
+    "runs_max",
+    "stops_max",
+    "paint_kinds",
+    "emitted",
+    "partial",
+];
+
+/// The counted list module ([`counted_lists`]) and where its words lie in the counters' buffer:
+/// [`SITE_WORDS`] per site, [`KIND_WORDS`] then [`VERTEX_WORDS`] per producer, then
+/// [`LAYER_PROBE`] per path layer.
+#[derive(Clone, Debug)]
+pub struct Counted {
+    pub source: String,
+    /// `file:line` of each loop's header, in the module's order, then [`BOUND_SITES`].
+    pub sites: Vec<String>,
+    /// Whether its vertex stages write their quads' words.
+    pub vertex: bool,
+}
+
+impl Counted {
+    pub fn kinds_at(&self) -> usize {
+        self.sites.len() * SITE_WORDS
+    }
+
+    pub fn vertex_at(&self) -> usize {
+        self.kinds_at() + PRODUCERS.len() * KIND_WORDS.len()
+    }
+
+    pub fn layers_at(&self) -> usize {
+        self.vertex_at() + PRODUCERS.len() * VERTEX_WORDS.len()
+    }
+}
+
+const COUNTED_POSTLUDE: &str = r#"
+// The counted draw's own (bench only): `drawer/diag.rs`'s `counted_lists`.
+const CTR_SITES: u32 = @SITES@u;
+const CTR_BAND: u32 = @BAND@u;
+const CTR_RUNS: u32 = @BAND@u + 1u;
+const CTR_STOPS: u32 = @BAND@u + 2u;
+const CTR_PAINT: u32 = @BAND@u + 3u;
+const CTR_KINDS: u32 = @KINDS@u;
+const CTR_VERTEX: u32 = @VERTEX@u;
+const CTR_LAYERS: u32 = @LAYERS@u;
+const CTR_NONE: u32 = 0xffffffffu;
+var<private> ctr_n: array<u32, @SITES@>;
+var<private> ctr_at: vec3<u32>;
+@group(0) @binding(8) var<storage, read_write> ctr: array<atomic<u32>>;
+
+fn ctr_flush() {
+    for (var k = 0u; k < CTR_SITES; k++) {
+        let v = ctr_n[k];
+        if (v == 0u) {
+            continue;
+        }
+        let b = k * @SITE_WORDS@u;
+        if (v > atomicMax(&ctr[b], v)) {
+            atomicStore(&ctr[b + 1u], ctr_at.x);
+            atomicStore(&ctr[b + 2u], ctr_at.y);
+            atomicStore(&ctr[b + 3u], ctr_at.z);
+        }
+        if (atomicAdd(&ctr[b + 4u], v) > 0xffffffffu - v) {
+            atomicAdd(&ctr[b + 5u], 1u);
+        }
+        atomicAdd(&ctr[b + 6u], 1u);
+    }
+}
+
+// Path layer `item`'s words, or CTR_NONE past the room made for them.
+fn ctr_layer(item: u32) -> u32 {
+    let n = arrayLength(&ctr);
+    if (n < CTR_LAYERS || item >= (n - CTR_LAYERS) / @LAYER_WORDS@u) {
+        return CTR_NONE;
+    }
+    return CTR_LAYERS + item * @LAYER_WORDS@u;
+}
+
+fn ctr_emit(kind: u32, row: u32, flags: u32) {
+    let k = CTR_KINDS + @KIND_WORDS@u * min(kind, 2u);
+    let partial = select(1u, 0u, (flags & FULL) != 0u);
+    atomicAdd(&ctr[k], 1u);
+    atomicAdd(&ctr[k + 1u], partial);
+    if (kind == KIND_LAYER) {
+        let r = ctr_layer(row);
+        if (r != CTR_NONE) {
+            atomicAdd(&ctr[r + 15u], 1u);
+            atomicAdd(&ctr[r + 16u], partial);
+        }
+    }
+}
+
+fn ctr_layer_fragment(h: u32, at: vec2<u32>, item: u32) {
+    let band = band_of(h, at.y).y;
+    let kind = chunk[h + 2u] & 255u;
+    var runs = 0u;
+    var stops = 0u;
+    if (kind == 1u) {
+        let b = box_of(h);
+        runs = chunk[chunk[h + 5u] + 2u * (at.y - b.y) + 1u];
+        stops = chunk[chunk[h + 4u]];
+    }
+    ctr_n[CTR_BAND] = max(ctr_n[CTR_BAND], band);
+    ctr_n[CTR_RUNS] = max(ctr_n[CTR_RUNS], runs);
+    ctr_n[CTR_STOPS] = max(ctr_n[CTR_STOPS], stops);
+    ctr_n[CTR_PAINT] = kind + 1u;
+    let r = ctr_layer(item);
+    if (r != CTR_NONE) {
+        atomicAdd(&ctr[r + 10u], 1u);
+        atomicMax(&ctr[r + 11u], band);
+        atomicMax(&ctr[r + 12u], runs);
+        atomicMax(&ctr[r + 13u], stops);
+        atomicOr(&ctr[r + 14u], 1u << min(kind, 31u));
+    }
+}
+
+// Whether a vertex's position is not finite, or past 4 in either coordinate.
+fn ctr_bad(p: vec4<f32>) -> bool {
+    let n = p.xy / p.w;
+    let e = bitcast<vec2<u32>>(n) & vec2<u32>(0x7f800000u);
+    return any(e == vec2<u32>(0x7f800000u)) || any(abs(n) > vec2<f32>(4.0));
+}
+
+fn ctr_vertex(kind: u32, item: u32, v: u32, x0: u32, y0: u32, x1: u32, y1: u32, row: u32, p: vec4<f32>) {
+    let bad = select(0u, 1u, ctr_bad(p));
+    let extent = max(select(0u, x1 - x0, x1 >= x0), select(0u, y1 - y0, y1 >= y0));
+    let first = select(0u, 1u, v == 0u);
+    let inverted = select(0u, first, x1 < x0 || y1 < y0);
+    let g = CTR_VERTEX + @VERTEX_WORDS@u * min(kind, 2u);
+    atomicAdd(&ctr[g], 1u);
+    atomicAdd(&ctr[g + 1u], bad);
+    if (extent > atomicMax(&ctr[g + 2u], extent)) {
+        atomicStore(&ctr[g + 3u], item);
+    }
+    atomicMax(&ctr[g + 4u], x0);
+    atomicMax(&ctr[g + 5u], x1);
+    atomicMax(&ctr[g + 6u], y0);
+    atomicMax(&ctr[g + 7u], y1);
+    atomicAdd(&ctr[g + 8u], inverted);
+    atomicMax(&ctr[g + 9u], row);
+    atomicAdd(&ctr[g + 10u], first);
+    if (kind == KIND_LAYER) {
+        let r = ctr_layer(item);
+        if (r != CTR_NONE) {
+            atomicAdd(&ctr[r], 1u);
+            atomicAdd(&ctr[r + 1u], bad);
+            atomicMax(&ctr[r + 2u], extent);
+            atomicMax(&ctr[r + 3u], x0);
+            atomicMax(&ctr[r + 4u], x1);
+            atomicMax(&ctr[r + 5u], y0);
+            atomicMax(&ctr[r + 6u], y1);
+            atomicAdd(&ctr[r + 7u], inverted);
+            atomicMax(&ctr[r + 8u], row);
+            atomicAdd(&ctr[r + 9u], first);
+        }
+    }
+}
+"#;
+
+/// `lists.wgsl`'s lines a counted module hooks, each with what it becomes, and how many times
+/// each is met: a fragment entry's pixel kept for its counts, its exits flushing them, a path
+/// layer's bounds read where its header is, each fragment emitted counted.
+pub const COUNTED_HOOKS: [(&str, &str, usize); 5] = [
+    (
+        "let at = pixel_of(in.pos);",
+        "let at = pixel_of(in.pos); ctr_at = vec3<u32>(at.x, at.y, P.chunk_base + in.local);",
+        3,
+    ),
+    ("discard;", "{ ctr_flush(); discard; }", 8),
+    (
+        "return vec4<u32>(0u);",
+        "{ ctr_flush(); return vec4<u32>(0u); }",
+        3,
+    ),
+    (
+        "let h = in.local * LAYER_WORDS;",
+        "let h = in.local * LAYER_WORDS; ctr_layer_fragment(h, at, P.chunk_base + in.local);",
+        1,
+    ),
+    (
+        "covered: Covered) {",
+        "covered: Covered) { ctr_emit(kind, row, flags);",
+        1,
+    ),
+];
+
+/// Each vertex entry's return, and what a counted module with vertex counts makes of it.
+pub const VERTEX_HOOKS: [(&str, &str, &str); 3] = [
+    (
+        "fn vs_tri(",
+        "return VOut(quad(v, b.x, b.y, b.z, b.w), local);",
+        "let ctr_p = quad(v, b.x, b.y, b.z, b.w); \
+         ctr_vertex(KIND_TRI, P.chunk_base + local, v, b.x, b.y, b.z, b.w, 0u, ctr_p); \
+         return VOut(ctr_p, local);",
+    ),
+    (
+        "fn vs_block(",
+        "return VOut(quad(v, b.x, b.y, b.z, b.w), local);",
+        "let ctr_p = quad(v, b.x, b.y, b.z, b.w); \
+         ctr_vertex(KIND_BLOCK, P.chunk_base + local, v, b.x, b.y, b.z, b.w, 0u, ctr_p); \
+         return VOut(ctr_p, local);",
+    ),
+    (
+        "fn vs_layer(",
+        "return LayerOut(quad(v, b.x, y0, b.z, max(y0, y1)), local);",
+        "let ctr_p = quad(v, b.x, y0, b.z, max(y0, y1)); \
+         ctr_vertex(KIND_LAYER, P.chunk_base + local, v, b.x, y0, b.z, y1, row + 1u, ctr_p); \
+         return LayerOut(ctr_p, local);",
+    ),
+];
+
+/// The list module with a counter at the top of every loop's body (each `for`, `while` and
+/// `loop` of [`LIST_FILES`], named by file and line), the bounds a path layer's loops read
+/// ([`BOUND_SITES`]) at each of its fragments in scope, each invocation's counts flushed into
+/// binding 8 at its exits (every `discard` and its entry's return); each fragment emitted
+/// counted by producer and by layer; with `vertex`, each vertex entry's quad counted
+/// ([`VERTEX_WORDS`], [`LAYER_PROBE`]). Its lines are the drawer's own, in place, its hooks
+/// appended to them ([`COUNTED_HOOKS`], [`VERTEX_HOOKS`]), its declarations after them. Drawn
+/// only while [`Drawer::set_probe`] sets [`Probe::Counted`]; the drawer's own pipelines are made
+/// from [`LISTS`] as ever.
+pub fn counted_lists(vertex: bool) -> Counted {
+    let mut out = String::new();
+    let mut sites = Vec::new();
+    let mut entry = "";
+    for (name, text) in LIST_FILES {
+        for (i, line) in text.split_inclusive('\n').enumerate() {
+            let body = line.trim_end_matches(['\n', '\r']);
+            let ending = &line[body.len()..];
+            let head = body.trim_start();
+            let starts = ["for (", "for(", "loop {", "loop{", "while (", "while("]
+                .iter()
+                .any(|s| head.starts_with(*s));
+            if starts && body.trim_end().ends_with('{') {
+                let k = sites.len();
+                sites.push(format!("{name}:{}", i + 1));
+                out.push_str(body);
+                out.push_str(&format!(
+                    " ctr_n[{k}u] = ctr_n[{k}u] + select(1u, 0u, ctr_n[{k}u] == 0xffffffffu);"
+                ));
+                out.push_str(ending);
+                continue;
+            }
+            if name != "lists.wgsl" {
+                out.push_str(line);
+                continue;
+            }
+            let mut hooked = body.to_string();
+            for (from, to, _) in COUNTED_HOOKS {
+                hooked = hooked.replace(from, to);
+            }
+            if let Some(&(start, _, _)) = VERTEX_HOOKS.iter().find(|h| head.starts_with(h.0)) {
+                entry = start;
+            }
+            if vertex && let Some(&(_, from, to)) = VERTEX_HOOKS.iter().find(|h| h.0 == entry) {
+                hooked = hooked.replace(from, to);
+            }
+            out.push_str(&hooked);
+            out.push_str(ending);
+        }
+    }
+    sites.extend(BOUND_SITES.iter().map(|s| s.to_string()));
+    let mut counted = Counted {
+        source: String::new(),
+        sites,
+        vertex,
+    };
+    let postlude = COUNTED_POSTLUDE
+        .replace("@SITES@", &counted.sites.len().to_string())
+        .replace("@BAND@", &(counted.sites.len() - BOUND_SITES.len()).to_string())
+        .replace("@KINDS@", &counted.kinds_at().to_string())
+        .replace("@VERTEX@", &counted.vertex_at().to_string())
+        .replace("@LAYERS@", &counted.layers_at().to_string())
+        .replace("@SITE_WORDS@", &SITE_WORDS.to_string())
+        .replace("@KIND_WORDS@", &KIND_WORDS.len().to_string())
+        .replace("@VERTEX_WORDS@", &VERTEX_WORDS.len().to_string())
+        .replace("@LAYER_WORDS@", &LAYER_PROBE.len().to_string());
+    out.push_str(&postlude);
+    counted.source = out;
+    counted
+}
+
+/// What a discard-first module makes of each fragment entry's first line ([`discard_first_lists`]).
+pub const DISCARD_FIRST: &str =
+    " if (P.mode != 0xffffffffu) { if (P.mode != 0xfffffffeu) { discard; } return vec4<u32>(0u); }";
+
+/// The list module with every fragment entry (`fs_tri`, `fs_layer`, `fs_block`) leaving on its
+/// first line, discarded, before it reads anything ([`DISCARD_FIRST`]: no mode is ever either
+/// value, so a compiler cannot drop what follows): a pass drawn with it costs its vertex stage,
+/// its rasterizer and its driver, and its fragments' launch alone. Drawn only while
+/// [`Drawer::set_probe`] sets [`Probe::DiscardFirst`].
+pub fn discard_first_lists() -> String {
+    let mut out = String::new();
+    for line in LISTS.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        out.push_str(body);
+        if body.starts_with("fn fs_") && body.ends_with('{') {
+            out.push_str(DISCARD_FIRST);
+        }
+        out.push_str(&line[body.len()..]);
+    }
+    out
+}
+
+/// The empty fragment entries a probe appends to the list module ([`empty_fragment_lists`]).
+const EMPTY_ENTRIES: &str = r#"
+// The probe's empty fragment entries (bench only): `drawer/diag.rs`'s `empty_fragment_lists`.
+@fragment
+fn fs_tri_empty(in: VOut) -> @location(0) vec4<u32> {
+    if (in.local != 0xffffffffu) {
+        discard;
+    }
+    return vec4<u32>(0u);
+}
+
+@fragment
+fn fs_layer_empty(in: LayerOut) -> @location(0) vec4<u32> {
+    if (in.local != 0xffffffffu) {
+        discard;
+    }
+    return vec4<u32>(0u);
+}
+
+@fragment
+fn fs_block_empty(in: VOut) -> @location(0) vec4<u32> {
+    if (in.local != 0xffffffffu) {
+        discard;
+    }
+    return vec4<u32>(0u);
+}
+"#;
+
+/// The list module with an empty fragment entry beside each of its own (`fs_tri_empty`,
+/// `fs_layer_empty`, `fs_block_empty`: each fragment discarded, nothing read): drawn with the
+/// drawer's own vertex entries, a pass costs its vertex stage, its rasterizer, its driver and the
+/// smallest fragment stage, against [`discard_first_lists`], whose fragment stage leaves as early
+/// but is still the whole entry, as large to compile and to hold. Drawn only while
+/// [`Drawer::set_probe`] sets [`Probe::EmptyFragment`].
+pub fn empty_fragment_lists() -> String {
+    format!("{LISTS}{EMPTY_ENTRIES}")
+}
+
+/// One site's count over one pass ([`Drawer::take_counts`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SiteCount {
+    /// `file:line` of the loop's header, or one of [`BOUND_SITES`].
+    pub site: String,
+    /// The most counted in one invocation, and that invocation's `[x, y, item]`.
+    pub max: u32,
+    pub at: [u32; 3],
+    /// The counts summed over the pass's invocations, and the invocations that counted.
+    pub sum: u64,
+    pub invocations: u32,
+}
+
+/// The sites one pass reached, from the counters' words ([`SITE_WORDS`] a site, in `sites`'
+/// order).
+pub fn site_counts(sites: &[String], words: &[u32]) -> Vec<SiteCount> {
+    sites
+        .iter()
+        .zip(words.chunks_exact(SITE_WORDS))
+        .filter(|(_, w)| w[6] > 0)
+        .map(|(site, w)| SiteCount {
+            site: site.clone(),
+            max: w[0],
+            at: [w[1], w[2], w[3]],
+            sum: u64::from(w[4]) | u64::from(w[5]) << 32,
+            invocations: w[6],
+        })
+        .collect()
+}
+
+/// One split pass's words from a counted draw ([`Drawer::take_counts`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PassCounts {
+    /// The pass's step name ([`super::PassTime::name`]).
+    pub pass: String,
+    pub sites: Vec<SiteCount>,
+    /// Per producer ([`PRODUCERS`]), [`KIND_WORDS`].
+    pub fragments: [[u32; 2]; 3],
+    /// Per producer, [`VERTEX_WORDS`], where the module counts its vertex stage.
+    pub vertex: Option<[[u32; 11]; 3]>,
+    /// Each path layer the pass reached, by its index, with [`LAYER_PROBE`].
+    pub layers: Vec<(u32, [u32; 17])>,
+}
+
+/// `words` (one pass's counters' buffer) read as `counted` lays them out.
+pub fn pass_counts(counted: &Counted, pass: &str, words: &[u32]) -> PassCounts {
+    let at = |k: usize| words.get(k).copied().unwrap_or(0);
+    let group = |base: usize, n: usize| -> Vec<u32> { (base..base + n).map(at).collect() };
+    let fragments = std::array::from_fn(|p| {
+        let g = group(counted.kinds_at() + p * KIND_WORDS.len(), KIND_WORDS.len());
+        [g[0], g[1]]
+    });
+    let vertex = counted.vertex.then(|| {
+        std::array::from_fn(|p| {
+            let g = group(counted.vertex_at() + p * VERTEX_WORDS.len(), VERTEX_WORDS.len());
+            std::array::from_fn(|k| g[k])
+        })
+    });
+    let n = LAYER_PROBE.len();
+    let layers = words
+        .get(counted.layers_at()..)
+        .unwrap_or(&[])
+        .chunks_exact(n)
+        .enumerate()
+        .filter(|(_, w)| w.iter().any(|&x| x != 0))
+        .map(|(k, w)| (k as u32, std::array::from_fn(|i| w[i])))
+        .collect();
+    PassCounts {
+        pass: pass.to_string(),
+        sites: site_counts(&counted.sites, words),
+        fragments,
+        vertex,
+        layers,
+    }
+}
+
+/// What the list passes are drawn with while a probe is set ([`Drawer::set_probe`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Probe {
+    /// [`counted_lists`], with its vertex counts where the device lets a vertex stage write
+    /// storage (`wgpu::Features::VERTEX_WRITABLE_STORAGE`, which [`Drawer::open_timed`] asks
+    /// for: outside WebGPU's core, bench only).
+    Counted,
+    /// [`discard_first_lists`].
+    DiscardFirst,
+    /// [`empty_fragment_lists`].
+    EmptyFragment,
+}
+
+/// A probe's list pipelines on one device, made the first time a drawer there sets it.
+pub(super) struct ProbePipes {
+    layout: wgpu::BindGroupLayout,
+    pipeline_layout: wgpu::PipelineLayout,
+    module: wgpu::ShaderModule,
+    lists: [[OnceLock<wgpu::RenderPipeline>; 3]; 2],
+    counted: Option<Counted>,
+    /// What its fragment entries' names add to the drawer's own (`_empty`, or nothing).
+    suffix: &'static str,
+}
+
+impl ProbePipes {
+    fn pipeline(
+        &self,
+        device: &wgpu::Device,
+        arm: super::Arm,
+        kind: usize,
+    ) -> &wgpu::RenderPipeline {
+        self.lists[arm.index()][kind].get_or_init(|| {
+            let (vs, fs) = [
+                ("vs_tri", "fs_tri"),
+                ("vs_layer", "fs_layer"),
+                ("vs_block", "fs_block"),
+            ][kind];
+            pipeline(
+                device,
+                &self.pipeline_layout,
+                &self.module,
+                vs,
+                &format!("{fs}{}", self.suffix),
+                &constants_of(arm),
+                wgpu::ColorWrites::empty(),
+            )
+        })
+    }
+}
+
+fn constants_of(arm: super::Arm) -> [(&'static str, f64); 1] {
+    match arm {
+        super::Arm::Exact => [("EXACT", 1.0)],
+        super::Arm::Approximate => [("EXACT", 0.0)],
+    }
+}
+
+/// A drawer's probe while one is set: its pipelines, a counted probe's buffer, and each split
+/// pass's words read so far.
+pub(super) struct ProbeState {
+    pipes: Arc<ProbePipes>,
+    buffer: Option<wgpu::Buffer>,
+    readings: Mutex<Vec<(String, Vec<u32>)>>,
+}
+
+impl Drawer {
+    fn probe_pipes(&self, probe: Probe) -> Arc<ProbePipes> {
+        static ALL: Mutex<Vec<(usize, Probe, Arc<ProbePipes>)>> = Mutex::new(Vec::new());
+        let key = Arc::as_ptr(&self.opened.drawer) as usize;
+        let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, _, p)) = all.iter().find(|(k, q, _)| *k == key && *q == probe) {
+            return Arc::clone(p);
+        }
+        let device = &self.opened.device;
+        let (source, counted) = match probe {
+            Probe::Counted => {
+                let vertex = device
+                    .features()
+                    .contains(wgpu::Features::VERTEX_WRITABLE_STORAGE);
+                let c = counted_lists(vertex);
+                (c.source.clone(), Some(c))
+            }
+            Probe::DiscardFirst => (discard_first_lists(), None),
+            Probe::EmptyFragment => (empty_fragment_lists(), None),
+        };
+        let layout = layout_of(
+            device,
+            match &counted {
+                Some(c) if c.vertex => Layout::Counted,
+                Some(_) => Layout::CountedFragment,
+                None => Layout::Lists,
+            },
+        );
+        let pipeline_layout = pipeline_layout(device, &layout);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("drawer probed lists"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        let p = Arc::new(ProbePipes {
+            layout,
+            pipeline_layout,
+            module,
+            lists: std::array::from_fn(|_| std::array::from_fn(|_| OnceLock::new())),
+            counted,
+            suffix: if probe == Probe::EmptyFragment {
+                "_empty"
+            } else {
+                ""
+            },
+        });
+        all.push((key, probe, Arc::clone(&p)));
+        p
+    }
+
+    /// The list passes drawn with `probe`'s pipelines, or with the drawer's own (`None`); a
+    /// counted probe with room for `layers` path layers' words ([`LAYER_PROBE`]; a layer past
+    /// them is counted in the sites and producers alone). Under
+    /// [`super::Tuning::split_passes`] a counted probe's words are read after each pass
+    /// ([`Drawer::take_counts`]). The drawer's own pipelines are untouched either way.
+    pub fn set_probe(&mut self, probe: Option<Probe>, layers: usize) {
+        let Some(probe) = probe else {
+            self.probe = None;
+            return;
+        };
+        let pipes = self.probe_pipes(probe);
+        let buffer = pipes.counted.as_ref().map(|c| {
+            let words = c.layers_at() + layers * LAYER_PROBE.len();
+            self.opened.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("drawer probe counters"),
+                size: (words as u64 * 4).max(16),
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        self.probe = Some(ProbeState {
+            pipes,
+            buffer,
+            readings: Mutex::new(Vec::new()),
+        });
+    }
+
+    /// Whether the counted probe's module counts its vertex stages here.
+    pub fn counts_vertices(&self) -> Option<bool> {
+        let state = self.probe.as_ref()?;
+        state.pipes.counted.as_ref().map(|c| c.vertex)
+    }
+
+    /// The counts of each split pass a counted probe saw since it was set or last taken, the
+    /// passes in order by their step names.
+    pub fn take_counts(&mut self) -> Vec<PassCounts> {
+        let Some(state) = &self.probe else {
+            return Vec::new();
+        };
+        let Some(counted) = &state.pipes.counted else {
+            return Vec::new();
+        };
+        let read = std::mem::take(&mut *state.readings.lock().unwrap_or_else(PoisonError::into_inner));
+        read.into_iter()
+            .map(|(name, words)| pass_counts(counted, &name, &words))
+            .collect()
+    }
+
+    /// Each split pass's draws' GPU times under [`super::Tuning::split_draws`] since they were
+    /// last taken: per pass, its step name and each draw's label and time.
+    pub fn take_draw_times(&mut self) -> Vec<(String, Vec<(String, Duration)>)> {
+        std::mem::take(&mut *self.draw_times.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// The count and list passes drawn inside `[x, y, width, height]` alone (clipped to the
+    /// frame); `None`, the whole frame.
+    pub fn set_scissor(&mut self, rect: Option<[u32; 4]>) {
+        let (w, h) = self.size();
+        self.scissor = rect.map(|[x, y, rw, rh]| {
+            let (x, y) = (x.min(w), y.min(h));
+            [x, y, rw.min(w - x), rh.min(h - y)]
+        });
+    }
+
+    /// The bind group layout of the list passes, and a counted probe's buffer at binding 8.
+    pub(super) fn lists_binding(&self) -> (&wgpu::BindGroupLayout, Option<&wgpu::Buffer>) {
+        match &self.probe {
+            Some(state) => (&state.pipes.layout, state.buffer.as_ref()),
+            None => (&self.pipes.lists_layout, None),
+        }
+    }
+
+    /// The list pipeline of producer `kind` for this drawer's arm: the probe's while one is
+    /// set.
+    pub(super) fn lists_pipeline(&self, kind: usize) -> &wgpu::RenderPipeline {
+        match &self.probe {
+            Some(state) => state.pipes.pipeline(&self.opened.device, self.arm, kind),
+            None => &self.pipes.lists[self.arm.index()][kind],
+        }
+    }
+
+    pub(super) fn scissor_pass(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let Some([x, y, w, h]) = self.scissor {
+            pass.set_scissor_rect(x, y, w, h);
+        }
+    }
+
+    /// After split step `name`: its draws' times kept where they were stamped apart; a counted
+    /// probe's words read and cleared, kept where the step reached any.
+    pub(super) fn after_pass(
+        &self,
+        name: &str,
+        draws: Vec<(String, Duration)>,
+    ) -> Result<(), DrawError> {
+        if !draws.is_empty() {
+            self.draw_times
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((name.to_string(), draws));
+        }
+        let Some((state, buffer)) = self
+            .probe
+            .as_ref()
+            .and_then(|s| s.buffer.as_ref().map(|b| (s, b)))
+        else {
+            return Ok(());
+        };
+        let bytes = buffer.size();
+        let staging = self.opened.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("drawer probe counters read"),
+            size: bytes,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.encoder();
+        encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, bytes);
+        encoder.clear_buffer(buffer, 0, None);
+        let index = self.opened.queue.submit(Some(encoder.finish()));
+        let words = super::words_of(&self.map(&staging, index)?);
+        if words.iter().any(|&w| w != 0) {
+            state
+                .readings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((name.to_string(), words));
+        }
+        Ok(())
     }
 }

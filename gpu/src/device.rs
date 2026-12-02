@@ -255,8 +255,10 @@ fn request(door: Door) -> Result<Opened, NoGpu> {
 
 /// A device of its own on the adapter the ordinary door's choice would be, opened as [`open`]
 /// opens one (the same limits) but with the timestamp queries the adapter offers, for a
-/// measurement that times a drawer's passes on the GPU (`bench` only, never a drawer's ordinary
-/// device): kept for the process, as [`open`] keeps its device.
+/// measurement that times a drawer's passes on the GPU, and the vertex stage's storage writes it
+/// offers, for a probe that counts what a vertex stage made (`bench` only, never a drawer's
+/// ordinary device; neither is in WebGPU's core): kept for the process, as [`open`] keeps its
+/// device.
 #[cfg(feature = "bench")]
 pub(crate) fn open_timed(door: Door) -> Result<Opened, OpenError> {
     static ORDINARY: Mutex<Option<Opened>> = Mutex::new(None);
@@ -272,7 +274,10 @@ pub(crate) fn open_timed(door: Door) -> Result<Opened, OpenError> {
     {
         return Ok(held.clone());
     }
-    let fresh = request_with(door, wgpu::Features::TIMESTAMP_QUERY)?;
+    let fresh = request_with(
+        door,
+        wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::VERTEX_WRITABLE_STORAGE,
+    )?;
     *slot = Some(fresh.clone());
     Ok(fresh)
 }

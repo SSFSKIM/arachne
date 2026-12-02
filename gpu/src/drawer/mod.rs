@@ -499,7 +499,16 @@ pub struct Tuning {
     /// pass and resolve, each read-back. Each pass also carries its GPU time where the device
     /// writes timestamps (a bench device's, [`Drawer::open_timed`]).
     pub split_passes: bool,
+    /// Under [`Tuning::split_passes`] on a device that writes timestamps, each count and list
+    /// pass's draws (one per producer's chunk) in render passes of their own, each between
+    /// timestamps of its own (`Drawer::take_draw_times`, bench only): which chunk holds a pass's
+    /// time. [`Tuning::chunk_bytes`] cuts a producer into more of them.
+    pub split_draws: bool,
 }
+
+/// The most draws one pass times apart under [`Tuning::split_draws`] (a timestamp pair each);
+/// a pass with more is timed whole.
+const MOST_DRAW_STAMPS: u32 = 1024;
 
 /// One step of a draw under [`Tuning::split_passes`]: its wall time (a pass's from its
 /// submission to its completion), and its time between the GPU's timestamps at its pass's start
@@ -783,6 +792,15 @@ pub struct Drawer {
     /// The resolve replaced for a measurement (`diag`, bench only): its code and argument.
     #[cfg(feature = "bench")]
     diag: Option<(u32, u32)>,
+    /// The list passes drawn with a probe's pipelines (`diag::Probe`, bench only), and inside a
+    /// scissor rectangle.
+    #[cfg(feature = "bench")]
+    probe: Option<diag::ProbeState>,
+    #[cfg(feature = "bench")]
+    scissor: Option<[u32; 4]>,
+    /// Each split pass's draws' GPU times under [`Tuning::split_draws`] (bench only).
+    #[cfg(feature = "bench")]
+    draw_times: std::sync::Mutex<Vec<(String, Vec<(String, Duration)>)>>,
 }
 
 /// What a measurement's hook changes in one draw (`diag`, bench only); nothing otherwise.
@@ -797,11 +815,15 @@ struct BenchDraw {
     compute: Option<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
 }
 
-/// The timestamps one pass writes at its start and end, resolved and read back.
+/// The timestamps one pass writes at its start and end, resolved and read back; under
+/// [`Tuning::split_draws`], room for a pair per draw, `used` of them written, each draw's label.
 struct Stamps {
     set: wgpu::QuerySet,
     resolved: wgpu::Buffer,
     read: wgpu::Buffer,
+    pairs: u32,
+    used: std::cell::Cell<u32>,
+    labels: std::cell::RefCell<Vec<String>>,
 }
 
 /// Little-endian words of `bytes` (a mapped range's copy, of no alignment of its own).
@@ -895,6 +917,12 @@ impl Drawer {
             empty: buffer("drawer empty", 16),
             #[cfg(feature = "bench")]
             diag: None,
+            #[cfg(feature = "bench")]
+            probe: None,
+            #[cfg(feature = "bench")]
+            scissor: None,
+            #[cfg(feature = "bench")]
+            draw_times: std::sync::Mutex::new(Vec::new()),
             grid: Grid::new(width, height),
             arm: Arm::Exact,
             tuning: Tuning::default(),
@@ -1178,7 +1206,7 @@ impl Drawer {
             }),
             self.control.as_entire_binding(),
         ];
-        let entries: Vec<wgpu::BindGroupEntry> = entries
+        let mut entries: Vec<wgpu::BindGroupEntry> = entries
             .into_iter()
             .enumerate()
             .map(|(binding, resource)| wgpu::BindGroupEntry {
@@ -1186,11 +1214,18 @@ impl Drawer {
                 resource,
             })
             .collect();
+        let (layout, counters) = self.lists_binding();
+        if let Some(buffer) = counters {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 8,
+                resource: buffer.as_entire_binding(),
+            });
+        }
         self.opened
             .device
             .create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("drawer lists"),
-                layout: &self.pipes.lists_layout,
+                layout,
                 entries: &entries,
             })
     }
@@ -1199,6 +1234,16 @@ impl Drawer {
         &self,
         encoder: &'e mut wgpu::CommandEncoder,
         stamps: Option<&Stamps>,
+    ) -> wgpu::RenderPass<'e> {
+        self.pass_at(encoder, stamps, 0)
+    }
+
+    /// A pass writing `stamps`' pair `pair` at its start and end.
+    fn pass_at<'e>(
+        &self,
+        encoder: &'e mut wgpu::CommandEncoder,
+        stamps: Option<&Stamps>,
+        pair: u32,
     ) -> wgpu::RenderPass<'e> {
         encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: None,
@@ -1215,8 +1260,8 @@ impl Drawer {
             occlusion_query_set: None,
             timestamp_writes: stamps.map(|s| wgpu::RenderPassTimestampWrites {
                 query_set: &s.set,
-                beginning_of_pass_write_index: Some(0),
-                end_of_pass_write_index: Some(1),
+                beginning_of_pass_write_index: Some(2 * pair),
+                end_of_pass_write_index: Some(2 * pair + 1),
             }),
             multiview_mask: None,
         })
@@ -1228,10 +1273,15 @@ impl Drawer {
         if !(self.tuning.split_passes && device.features().contains(wgpu::Features::TIMESTAMP_QUERY)) {
             return None;
         }
+        let pairs = if self.tuning.split_draws {
+            MOST_DRAW_STAMPS
+        } else {
+            1
+        };
         let buffer = |label: &str, usage| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                size: 16,
+                size: 16 * u64::from(pairs),
                 usage,
                 mapped_at_creation: false,
             })
@@ -1240,7 +1290,7 @@ impl Drawer {
             set: device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("drawer pass stamps"),
                 ty: wgpu::QueryType::Timestamp,
-                count: 2,
+                count: 2 * pairs,
             }),
             resolved: buffer(
                 "drawer pass stamps resolved",
@@ -1250,6 +1300,9 @@ impl Drawer {
                 "drawer pass stamps read",
                 wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             ),
+            pairs,
+            used: std::cell::Cell::new(0),
+            labels: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -1261,9 +1314,11 @@ impl Drawer {
         mut encoder: wgpu::CommandEncoder,
         stamps: Option<&Stamps>,
     ) -> Result<PassTime, DrawError> {
+        // Each draw's pair where its pass's draws were stamped apart, else the pass's one.
+        let pairs = stamps.map_or(1, |s| s.used.get().max(1));
         if let Some(s) = stamps {
-            encoder.resolve_query_set(&s.set, 0..2, &s.resolved, 0);
-            encoder.copy_buffer_to_buffer(&s.resolved, 0, &s.read, 0, 16);
+            encoder.resolve_query_set(&s.set, 0..2 * pairs, &s.resolved, 0);
+            encoder.copy_buffer_to_buffer(&s.resolved, 0, &s.read, 0, 16 * u64::from(pairs));
         }
         let t = Instant::now();
         let index = self.opened.queue.submit(Some(encoder.finish()));
@@ -1275,18 +1330,27 @@ impl Drawer {
             })
             .map_err(device_error)?;
         let wall = t.elapsed();
+        let mut draws = Vec::new();
         let gpu = match stamps {
             Some(s) => {
                 let bytes = self.map(&s.read, index)?;
                 let at = |k: usize| {
                     u64::from_le_bytes(bytes[8 * k..8 * k + 8].try_into().expect("8 bytes"))
                 };
-                let ticks = at(1).saturating_sub(at(0));
                 let period = f64::from(self.opened.queue.get_timestamp_period());
-                Some(Duration::from_secs_f64(ticks as f64 * period * 1e-9))
+                let span = |a: usize, b: usize| {
+                    Duration::from_secs_f64(at(b).saturating_sub(at(a)) as f64 * period * 1e-9)
+                };
+                if s.used.get() > 0 {
+                    for (j, label) in s.labels.borrow().iter().enumerate() {
+                        draws.push((label.clone(), span(2 * j, 2 * j + 1)));
+                    }
+                }
+                Some(span(0, 2 * pairs as usize - 1))
             }
             None => None,
         };
+        self.after_pass(&name, draws)?;
         Ok(PassTime { name, wall, gpu })
     }
 
@@ -1297,21 +1361,60 @@ impl Drawer {
         draws: &[(Kind, &wgpu::BindGroup, usize, u32)],
         stamps: Option<&Stamps>,
     ) {
-        let mut pass = self.pass(encoder, stamps);
         let order: Vec<usize> = if self.tuning.reverse {
             (0..draws.len()).rev().collect()
         } else {
             (0..draws.len()).collect()
         };
-        for i in order {
-            let (kind, group, slot, count) = draws[i];
-            if count == 0 {
-                continue;
+        let issued: Vec<usize> = order.into_iter().filter(|&i| draws[i].3 > 0).collect();
+        if let Some(s) = stamps
+            && self.tuning.split_draws
+            && !issued.is_empty()
+            && issued.len() <= s.pairs as usize
+        {
+            // Each draw in a pass of its own, between its own pair of timestamps.
+            let mut labels = Vec::new();
+            for (j, &i) in issued.iter().enumerate() {
+                let (kind, group, slot, count) = draws[i];
+                let mut pass = self.pass_at(encoder, stamps, j as u32);
+                self.scissor_pass(&mut pass);
+                pass.set_pipeline(self.lists_pipeline(kind as usize));
+                pass.set_bind_group(0, group, &[self.slot(slot)]);
+                pass.draw(0..6, 0..count);
+                labels.push(format!("chunk {i} ({kind:?}): {count} instances"));
             }
-            pass.set_pipeline(&self.pipes.lists[self.arm.index()][kind as usize]);
+            s.used.set(issued.len() as u32);
+            *s.labels.borrow_mut() = labels;
+            return;
+        }
+        let mut pass = self.pass(encoder, stamps);
+        self.scissor_pass(&mut pass);
+        for i in issued {
+            let (kind, group, slot, count) = draws[i];
+            pass.set_pipeline(self.lists_pipeline(kind as usize));
             pass.set_bind_group(0, group, &[self.slot(slot)]);
             pass.draw(0..6, 0..count);
         }
+    }
+
+    /// The list passes' layout and pipelines, as drawn without a measurement (`diag` draws
+    /// counted ones under the bench feature).
+    #[cfg(not(feature = "bench"))]
+    fn lists_binding(&self) -> (&wgpu::BindGroupLayout, Option<&wgpu::Buffer>) {
+        (&self.pipes.lists_layout, None)
+    }
+
+    #[cfg(not(feature = "bench"))]
+    fn lists_pipeline(&self, kind: usize) -> &wgpu::RenderPipeline {
+        &self.pipes.lists[self.arm.index()][kind]
+    }
+
+    #[cfg(not(feature = "bench"))]
+    fn scissor_pass(&self, _pass: &mut wgpu::RenderPass<'_>) {}
+
+    #[cfg(not(feature = "bench"))]
+    fn after_pass(&self, _name: &str, _draws: Vec<(String, Duration)>) -> Result<(), DrawError> {
+        Ok(())
     }
 
     fn encoder(&self) -> wgpu::CommandEncoder {
