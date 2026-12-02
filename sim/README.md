@@ -158,10 +158,12 @@ count from row 0).
   ramp of 0 are not ramped.
 - **What a fluid finds** (`Fluid::findings`, `[row, kind, lead, 0]`, a value each): a state that is
   not finite (`FLOW_NON_FINITE`, once; it then computes nothing more and every number of a row is
-  the one quiet NaN), a speed above its speed limit (`FLOW_SPEED`: the fastest through a face or
-  at a cell's centre, since opposite faces fast in opposite directions cancel at the centre) and
-  a divergence above the
-  tolerance (`FLOW_DIVERGENCE`), each at the tick it rises above. One found in the lead is at row
+  the one quiet NaN), a speed above what the scheme holds (`FLOW_SPEED`: a cell's centre faster
+  than the speed limit, the magnitude the substep rule bounds; or a cell whose outflows together
+  cross more than the whole cell in a step, since the dye's update is unsplit over a cell's four
+  faces and opposite faces fast in opposite directions cancel at the centre; the value then the
+  outflows' sum) and a divergence above the tolerance (`FLOW_DIVERGENCE`), each at the tick it
+  rises above. One found in the lead is at row
   0, the worst of its kind, with the ticks before row 0 it happened as `lead`.
 - **Its bytes.** It keeps no rows: `bake` writes them into buffers it is handed (row `r` is tick
   `lead + r`: `velocity`, `[nx, ny, 2]` in u/s, each cell's mean of its faces, and `dye`, `[nx,

@@ -31,8 +31,9 @@ than the scene's methods) is refused.
 non-finite, in its lead or its stay, is refused as it enters
 (``sim.unstable``, signal ``flow_non_finite``, raised) and leaves the record
 as it was, so no row of a record holds a NaN. A speed above the declared
-``speed_limit`` (``flow_speed``: the fastest through a cell's face or at
-its centre, whichever is faster) and a divergence above the solver's
+``speed_limit`` at a cell's centre, or a cell whose outflows together cross
+more than the whole cell in a solver step, at their summed speed
+(``flow_speed``), and a divergence above the solver's
 tolerance (``flow_divergence``) are kept in the occurrence at the row of the
 tick they rose above it, and the lint reports them (:mod:`arachne.lint.bakes`);
 one found in the lead, which has no row, is kept at row 0, once a signal,
@@ -1023,9 +1024,11 @@ def _side(
                     raise ValueError(
                         f"{what}'s dye bands are (low, high, value) each, not {band!r}."
                     )
-                *edges, value = (stored(n, f"{what}'s dye band") for n in numbers)
-                value = _concentration(value, numbers[2], f"{what}'s dye")
-                bands.append((*edges, value))
+                low, high, band_value = (
+                    stored(n, f"{what}'s dye band") for n in numbers
+                )
+                band_value = _concentration(band_value, numbers[2], f"{what}'s dye")
+                bands.append((low, high, band_value))
             return ("inflow", speed, tuple(bands))
         value = _concentration(
             stored(given.dye, f"{what}'s dye"), given.dye, f"{what}'s dye"

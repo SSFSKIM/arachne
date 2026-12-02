@@ -1148,19 +1148,111 @@ fn a_speed_over_the_limit_in_the_lead_is_found_at_row_0_once_at_its_worst() {
 #[test]
 fn a_flow_fast_through_its_faces_and_slow_at_its_centres_is_found_over_the_limit() {
     // A divergence-free start from a checkerboard stream function under a hump that is zero
-    // on the walls: each face is fast, about 1 at the middle, and turns from one face to the
-    // next, so the mean of a cell's opposite faces, its centre's velocity, nearly cancels.
+    // on the walls: each face is fast, about 1.5 at the middle, and turns from one face to the
+    // next, so the mean of a cell's opposite faces, its centre's velocity, nearly cancels. Each
+    // cell has two outflow faces, each crossing 0.8 of a cell in the step at the middle: the
+    // two together cross 1.6 of it.
     let n = 32usize;
-    let (h, fast, limit) = (1.0 / n as f64, 1.0, 0.5);
+    let (h, fast, limit) = (1.0 / n as f64, 1.5, 0.5);
     let a = fast * h / 2.0;
-    let psi = |i: usize, j: usize| {
+    let (us, vs) = stream(n, h, |i, j| {
         let hump = libm::sin(PI * i as f64 / n as f64) * libm::sin(PI * j as f64 / n as f64);
         if (i + j).is_multiple_of(2) {
             a * hump
         } else {
             -a * hump
         }
+    });
+    let faces = us.iter().chain(&vs).fold(0.0f32, |m, x| m.max(x.abs()));
+    let given = outflows(n, &us, &vs);
+    let fl = fluid(Spec {
+        velocity: Some((us, vs)),
+        ..base([32, 32], h, 0.001, 0.5, limit, slip())
+    });
+    let crossing = h as f32 / fl.step_length();
+    let (centres, found) = (centres(&fl, n), found_with_values(&fl));
+    println!(
+        "fast faces, slow centres: the fastest face {faces} ({:.2} of a cell a step), the \
+         largest outflow of a cell {given} ({:.2}), the fastest centre {centres} (limit \
+         {limit}), the centres' speed read {}; found {found:?}",
+        faces / crossing,
+        given / crossing,
+        fl.max_speed()
+    );
+    assert_eq!(fl.substeps(), 1);
+    assert!(faces < crossing && given > crossing, "{faces}, {given}");
+    assert!(
+        centres < 0.25 * limit as f32,
+        "the centres do not cancel: {centres}"
+    );
+    assert!(
+        (fl.max_speed() - centres).abs() <= 1e-6 * centres,
+        "the speed read is {}, the fastest centre {centres}",
+        fl.max_speed()
+    );
+    let &[(key, value)] = found.as_slice() else {
+        panic!("found {found:?}");
     };
+    assert_eq!(key, [0, finding::FLOW_SPEED, 0, 0]);
+    assert!(
+        (value - given).abs() <= 1e-3 * given,
+        "found {value}, the largest outflow {given}"
+    );
+}
+
+#[test]
+fn a_cell_whose_two_outflows_cross_more_than_it_in_a_step_is_found() {
+    // A stream function of a checkerboard on one cell's four corners only: that cell is a
+    // stagnation point, its two x faces each leaving at 0.6 of a cell a step and its two y faces
+    // entering, and its centre still. Each face is under a cell a step, the two outflows together
+    // 1.2 cells; the fastest centre, a neighbour's beside it, is half a face's speed, 0.3 of a
+    // cell a step, under the limit.
+    let n = 32usize;
+    let h = 1.0 / n as f64;
+    let limit = 0.7;
+    let crossing = h * 60.0;
+    let a = 0.6 * crossing * h / 2.0;
+    let (i0, j0) = (n / 2, n / 2);
+    let (us, vs) = stream(n, h, |i, j| {
+        if !(i0..=i0 + 1).contains(&i) || !(j0..=j0 + 1).contains(&j) {
+            0.0
+        } else if (i + j).is_multiple_of(2) {
+            a
+        } else {
+            -a
+        }
+    });
+    let given = outflows(n, &us, &vs);
+    let fl = fluid(Spec {
+        velocity: Some((us, vs)),
+        ..base([32, 32], h, 1e-4, 0.5, limit, slip())
+    });
+    let (centres, found) = (centres(&fl, n), found_with_values(&fl));
+    println!(
+        "two outflows: the cell's outflows {given} u/s, {:.2} of a cell a step; the fastest \
+         centre {centres} (limit {limit}); found {found:?}",
+        given as f64 / crossing
+    );
+    assert_eq!(fl.substeps(), 1);
+    assert!(
+        (given as f64 / crossing - 1.2).abs() < 1e-6,
+        "the cell's outflows cross {} of it",
+        given as f64 / crossing
+    );
+    assert!(centres < limit as f32, "a centre over the limit: {centres}");
+    let &[(key, value)] = found.as_slice() else {
+        panic!("found {found:?}");
+    };
+    assert_eq!(key, [0, finding::FLOW_SPEED, 0, 0]);
+    assert!(
+        (value - given).abs() <= 1e-5 * given,
+        "found {value}, the cell's outflows {given}"
+    );
+}
+
+/// The face velocities of a stream function `psi` given at the cells' corners (`i`, `j` from 0
+/// to `n`), as a start in motion takes them: divergence-free.
+fn stream(n: usize, h: f64, psi: impl Fn(usize, usize) -> f64) -> (Vec<f32>, Vec<f32>) {
     let mut us = vec![0.0f32; (n + 1) * n];
     let mut vs = vec![0.0f32; n * (n + 1)];
     for i in 0..=n {
@@ -1173,42 +1265,43 @@ fn a_flow_fast_through_its_faces_and_slow_at_its_centres_is_found_over_the_limit
             vs[i * (n + 1) + j] = f(-(psi(i + 1, j) - psi(i, j)) / h);
         }
     }
-    let faces = us.iter().chain(&vs).fold(0.0f32, |m, x| m.max(x.abs()));
-    let fl = fluid(Spec {
-        velocity: Some((us, vs)),
-        ..base([32, 32], h, 0.001, 0.5, limit, slip())
-    });
-    let mut centres = 0.0f32;
+    (us, vs)
+}
+
+/// The largest sum of a cell's outflow speeds, from its four faces as a start in motion gives
+/// them.
+fn outflows(n: usize, us: &[f32], vs: &[f32]) -> f32 {
+    let mut most = 0.0f32;
+    for i in 0..n {
+        for j in 0..n {
+            let out = (-us[i * n + j]).max(0.0)
+                + us[(i + 1) * n + j].max(0.0)
+                + (-vs[i * (n + 1) + j]).max(0.0)
+                + vs[i * (n + 1) + j + 1].max(0.0);
+            most = most.max(out);
+        }
+    }
+    most
+}
+
+/// The fastest speed at a cell's centre.
+fn centres(fl: &Fluid, n: usize) -> f32 {
+    let mut most = 0.0f32;
     for i in 0..n {
         for j in 0..n {
             let [x, y] = fl.cell_velocity(i, j);
-            centres = centres.max((x * x + y * y).sqrt());
+            most = most.max((x * x + y * y).sqrt());
         }
     }
-    let found: Vec<([u32; 4], f32)> = fl
-        .findings()
+    most
+}
+
+fn found_with_values(fl: &Fluid) -> Vec<([u32; 4], f32)> {
+    fl.findings()
         .iter()
         .copied()
         .zip(fl.finding_values().iter().copied())
-        .collect();
-    println!(
-        "fast faces, slow centres: the fastest face given {faces}, the fastest centre \
-         {centres}, the speed read {}, limit {limit}; found {found:?}",
-        fl.max_speed()
-    );
-    assert!(
-        centres < 0.1 * limit as f32,
-        "the centres do not cancel: {centres}"
-    );
-    assert!(
-        (fl.max_speed() - faces).abs() <= 1e-3 * faces,
-        "the speed read is {}, the fastest face {faces}",
-        fl.max_speed()
-    );
-    assert_eq!(
-        found,
-        vec![([0, finding::FLOW_SPEED, 0, 0], fl.max_speed())]
-    );
+        .collect()
 }
 
 #[test]

@@ -77,8 +77,9 @@ const SIDE_NAMES: [&str; 4] = ["left", "right", "bottom", "top"];
 pub mod finding {
     /// A number of the state is not finite.
     pub const FLOW_NON_FINITE: u32 = 16;
-    /// The fastest speed at a tick, through a face or at a centre ([`Fluid::max_speed`]), is
-    /// above the declared speed limit.
+    /// The speed at a tick is above what the scheme holds: a cell's centre faster than the
+    /// declared speed limit ([`Fluid::max_speed`]), or a cell whose outflows together cross
+    /// more than the whole cell in a step (the value then their speeds' sum).
     pub const FLOW_SPEED: u32 = 17;
     /// The divergence left at a tick is above the tolerance.
     pub const FLOW_DIVERGENCE: u32 = 18;
@@ -1505,10 +1506,9 @@ impl Fluid {
         self.scale
     }
 
-    /// The fastest speed at the last tick, the larger of the fastest through a fluid cell's face
-    /// and the fastest at a cell's centre (the mean of its faces); NaN once the state is not
-    /// finite. A face's is the one the dye is carried by; a centre's alone would miss two
-    /// opposite faces fast in opposite directions, and a face's alone a flow along a diagonal.
+    /// The largest speed of a cell at the last tick, at its centre (the mean of its faces); NaN
+    /// once the state is not finite. The speed the substep rule bounds and the speed limit is
+    /// held to; what else the speed check reads is in [`finding::FLOW_SPEED`].
     pub fn max_speed(&self) -> f32 {
         self.max_speed
     }
@@ -2060,9 +2060,11 @@ impl Fluid {
     }
 
     /// The dye moved by limited fluxes through the faces, with the projected velocities, and
-    /// the step's balance taken. A face's value is van Leer's along its axis; the corrections
-    /// a cell's outgoing faces add to the upwind fluxes are then scaled by one factor of that
-    /// cell's, so that it stays between its own value and the values entering it can bring.
+    /// the step's balance taken. The update is unsplit, one flux-form step over a cell's four
+    /// faces (so the speed check sums a cell's outflows). A face's value is van Leer's along its
+    /// axis; the corrections a cell's outgoing faces add to the upwind fluxes are then scaled by
+    /// one factor of that cell's, so that it stays between its own value and the values
+    /// entering it can bring.
     fn carry_dye(&mut self) {
         let (nx, ny, w) = (self.nx, self.ny, self.w);
         let c = self.dt / self.h;
@@ -2331,21 +2333,37 @@ impl Fluid {
         }
     }
 
-    /// A tick's checks, of a state that is not finite, a speed over the limit (the fastest of a
-    /// fluid cell's faces and of its centre, [`Fluid::max_speed`]) and a divergence over the
-    /// tolerance: what they found, as kinds and values. In the lead every tick above a limit is
-    /// returned, so that the worst is kept; in the stay only one that rises above it.
+    /// A tick's checks, of a state that is not finite, a speed over the limit and a divergence
+    /// over the tolerance: what they found, as kinds and values. In the lead every tick above a
+    /// limit is returned, so that the worst is kept; in the stay only one that rises above it.
+    ///
+    /// The speed is one signal read two ways.
+    ///
+    /// The substep rule bounds the speed's magnitude, which the momentum's stability rests on
+    /// (the Adams-Bashforth analysis of [`substeps`]); it is read at the cells' centres
+    /// ([`Fluid::max_speed`]) against the speed limit. A centre is the mean of its faces, so
+    /// two opposite faces fast in opposite directions cancel there.
+    ///
+    /// The dye's update is unsplit, one flux-form step over a cell's four faces, so its upwind
+    /// part keeps a cell's dye from going below 0 only while the cell's outflows together
+    /// cross at most the whole cell in a step: two faces each crossing 0.6 of it would give
+    /// 1.2 times what it holds. So a cell whose outflow speeds sum to more than `cell / step`
+    /// is found too, the sum its value, which is then at least 2.5 times the speed limit. Both
+    /// above, the larger is the value.
+    ///
+    /// No separate test reads the momentum at the faces. Its face value is third-order and
+    /// unlimited, and in a flow whose faces outrun its centres (a checkerboard) it can grow
+    /// before the centres show it; the growth raises the centres' speed until the centres'
+    /// reading, or a state that is not finite, finds it.
     fn check(&mut self) -> Vec<(u32, f32)> {
         if self.broken {
             return Vec::new();
         }
         let (nx, ny, w) = (self.nx, self.ny, self.w);
-        // The squares of the fastest speed at a centre and through a face. A face's is what
-        // carries the dye and bounds the step; a centre's, the mean of its faces, can cancel
-        // between opposite faces that are both fast, and holds a flow along a diagonal at its
-        // whole speed, which the substep rule bounds.
+        // The square of the fastest speed at a centre, and the largest sum of a cell's
+        // outflow speeds.
         let mut top = 0.0f32;
-        let mut through = 0.0f32;
+        let mut outflow = 0.0f32;
         let mut div = 0.0f32;
         let mut finite = true;
         for j in 0..ny {
@@ -2359,9 +2377,11 @@ impl Fluid {
                 let dv = self.u[k + 1] - self.u[k] + self.v[k + w] - self.v[k];
                 finite &= a.is_finite() && b.is_finite() && self.dye[k].is_finite();
                 top = top.max(a * a + b * b);
-                for x in [self.u[k], self.u[k + 1], self.v[k], self.v[k + w]] {
-                    through = through.max(x * x);
-                }
+                let out = (-self.u[k]).max(0.0)
+                    + self.u[k + 1].max(0.0)
+                    + (-self.v[k]).max(0.0)
+                    + self.v[k + w].max(0.0);
+                outflow = outflow.max(out);
                 div = div.max(dv.abs());
             }
         }
@@ -2371,22 +2391,27 @@ impl Fluid {
             self.divergence = f32::NAN;
             return vec![(finding::FLOW_NON_FINITE, f32::NAN)];
         }
-        self.max_speed = top.max(through).sqrt();
+        self.max_speed = top.sqrt();
         self.divergence = div / self.speed;
+        // `cell / step`: an outflow that crosses the whole cell in a step.
+        let crossing = self.h * 60.0 * self.substeps as f32;
+        let speed = if outflow > crossing {
+            (true, self.max_speed.max(outflow))
+        } else {
+            (self.max_speed > self.speed_limit, self.max_speed)
+        };
         let in_lead = self.tick < self.lead as u64;
         let mut found = Vec::new();
-        for (n, (kind, value, limit)) in [
-            (finding::FLOW_SPEED, self.max_speed, self.speed_limit),
+        for (n, (kind, (above, value))) in [
+            (finding::FLOW_SPEED, speed),
             (
                 finding::FLOW_DIVERGENCE,
-                self.divergence,
-                self.settings.tolerance,
+                (self.divergence > self.settings.tolerance, self.divergence),
             ),
         ]
         .into_iter()
         .enumerate()
         {
-            let above = value > limit;
             if above && (in_lead || !self.above[n]) {
                 found.push((kind, value));
             }
