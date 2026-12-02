@@ -124,14 +124,19 @@ count from row 0).
   value, diffused by the centred second difference, and advanced by the two-step Adams-Bashforth
   form (its first step Euler's). Dye moves as fluxes through the faces (flux-limited Lax-Wendroff,
   van Leer's limiter), so what leaves one cell enters its neighbour; it has no diffusivity of its
-  own. A first-order scheme was not taken: its own viscosity, about half the speed times the cell,
-  is larger than a declared one at these grids, and a flow that should shed would not.
+  own. Each face's limit is along its own axis, so each cell then scales the corrections its
+  outgoing faces add to the upwind fluxes by one factor, the largest that keeps it between its
+  own value and those entering it can bring: two faces cannot together give more than a cell
+  holds. A first-order scheme was not taken: its own viscosity, about half the speed times the
+  cell, is larger than a declared one at these grids, and a flow that should shed would not.
 - **A tick** is `max(1, ceil((speed_limit / (CFL cell) + viscosity / (DIFF cell^2)) / 60))` equal
-  steps, `CFL` 0.5 and `DIFF` 0.1, at most 32: the two terms are added because the scheme's
-  fastest decaying mode, two cells long, is where the upwind bias and the diffusion act together,
-  and the Adams-Bashforth form is stable there only while their sum stays under 1 (a rule taking
-  the larger of the two went unstable at a Reynolds number of 40). A tick's work is a function of
-  the declaration alone.
+  steps, `CFL` 0.4 and `DIFF` 0.1, at most 32. The Adams-Bashforth form with the third-order
+  upwind value is stable only under a Courant number that depends on the flow's direction: 0.58
+  along an axis, 0.41 at 45 degrees (where a mode four cells long grows past it), so `CFL` is under
+  the smallest. The two terms are added because the scheme's fastest decaying mode, two cells
+  long, is where the upwind bias and the diffusion act together, and the form is stable there
+  only while their sum stays under 1 (a rule taking the larger of the two went unstable at a
+  Reynolds number of 40). A tick's work is a function of the declaration alone.
 - **The pressure** is solved on the fluid cells by two cycles of a cell-centred multigrid a step
   (ten for the start), from the last step's, with no convergence test. What it leaves is measured
   at every tick, `max |div| * cell / speed`, and held to `DIV_TOL` = 2e-4: four times the largest
@@ -153,8 +158,12 @@ count from row 0).
   ramp of 0 are not ramped.
 - **What a fluid finds** (`Fluid::findings`, `[row, kind, lead, 0]`, a value each): a state that is
   not finite (`FLOW_NON_FINITE`, once; it then computes nothing more and every number of a row is
-  the one quiet NaN), a speed above its speed limit (`FLOW_SPEED`) and a divergence above the
-  tolerance (`FLOW_DIVERGENCE`), each at the tick it rises above. One found in the lead is at row
+  the one quiet NaN), a speed above what the scheme holds (`FLOW_SPEED`: a cell's centre faster
+  than the speed limit, the magnitude the substep rule bounds; or a cell whose outflows together
+  cross more than the whole cell in a step, since the dye's update is unsplit over a cell's four
+  faces and opposite faces fast in opposite directions cancel at the centre; the value then the
+  outflows' sum) and a divergence above the tolerance (`FLOW_DIVERGENCE`), each at the tick it
+  rises above. One found in the lead is at row
   0, the worst of its kind, with the ticks before row 0 it happened as `lead`.
 - **Its bytes.** It keeps no rows: `bake` writes them into buffers it is handed (row `r` is tick
   `lead + r`: `velocity`, `[nx, ny, 2]` in u/s, each cell's mean of its faces, and `dye`, `[nx,
