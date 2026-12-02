@@ -134,3 +134,15 @@ def test_what_is_not_a_value_answers_as_value_at_does(readouts):
     assert found["grid_space"] == PointRead("unknown", why="not_point_readable")
     # Never in the scene: what no capture of the record reaches.
     assert found["away"] == PointRead("unknown", why="id")
+
+
+def test_value_at_asked_before_the_first_capture_names_value_now():
+    """``value_at`` reads a record's captures: asked while the scene runs,
+    before the first is kept, it refuses and names the read that serves.
+    """
+    admission.DEMOTED.clear()
+    try:
+        with pytest.raises(ValueError, match=r"quantities\.value_now\(scene, mobject"):
+            Session.open(SCENES, "EarlyValueAt", config=SMALL)
+    finally:
+        admission.DEMOTED.clear()

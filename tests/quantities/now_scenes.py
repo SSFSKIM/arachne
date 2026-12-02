@@ -16,7 +16,7 @@ import numpy as np
 from arachne import DOWN, LEFT, RIGHT, UP, Dot, FieldPicture, Formula, Scene, T, X
 from arachne.assets.timing import set_timing
 from arachne.fields import ArraySource, Grid
-from arachne.quantities import value_now
+from arachne.quantities import PointProbe, value_at, value_now
 
 #: A field whose value at ``x`` and source time ``s`` is ``x + 10 s``.
 LEVEL = Formula(dimension=2, level=X + 10 * T, units={"level": "K"})
@@ -112,3 +112,16 @@ class SteppedReadouts(Scene):
         self.wait(0.5)
         self.play(sketch.animate.shift(RIGHT), run_time=1)
         note("script")
+
+
+class EarlyValueAt(Scene):
+    """Asks ``value_at`` for a picture's value at the scene's present
+    instant before the record has kept a capture: at 0, before any play.
+    """
+
+    def construct(self):
+        picture = FieldPicture(LEVEL, "level", (-1, 1), (-1, 1), resolution=(4, 4))
+        self.add(picture)
+        record = self.record
+        probe = PointProbe(record.origin(picture).id, "level", PROBE)
+        value_at(record, self.time, [probe])

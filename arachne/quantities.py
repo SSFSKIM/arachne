@@ -702,10 +702,17 @@ def _in_scene(scene: Scene, mobject: Mobject) -> bool:
 
 
 def _kept_capture(record: Record, t: Fraction) -> Capture:
-    """The last capture ``record`` kept at or before ``t``."""
+    """The last capture ``record`` kept at or before ``t``; refused for a
+    record that keeps none yet: its scene is running, before its first play.
+    """
     captures = record._captures
     index = bisect.bisect_right(captures, t, key=lambda capture: capture.instant) - 1
-    assert index >= 0, "a record keeps a capture at the scene's start"
+    if index < 0:
+        raise ValueError(
+            "value_at reads the captures a record keeps, and this record keeps"
+            " none yet: its scene is still running. While the scene runs, use"
+            " quantities.value_now(scene, mobject, channel, position)."
+        )
     return captures[index]
 
 
