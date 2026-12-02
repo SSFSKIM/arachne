@@ -935,13 +935,15 @@ fn layer_rows(data: &PreparedData) -> Value {
         .iter()
         .enumerate()
         .map(|(k, l)| {
+            let paint = ["solid", "gradient", "lit"]
+                .get(usize::from(l.paint))
+                .copied()
+                .unwrap_or("unknown");
+            let depth = if l.depth == 0 { "plane" } else { "curve" };
             json!({
-                "layer": k, "order": l.order, "sub": l.sub,
-                "paint": ["solid", "gradient", "lit"].get(usize::from(l.paint)).copied()
-                    .unwrap_or("unknown"),
-                "box": l.bbox, "edges": l.edges[1] - l.edges[0], "flats": l.flats[1] - l.flats[0],
-                "bands": l.bands[1] - l.bands[0],
-                "depth": if l.depth == 0 { "plane" } else { "curve" }, "opaque": l.opaque,
+                "layer": k, "order": l.order, "sub": l.sub, "paint": paint, "box": l.bbox,
+                "edges": l.edges[1] - l.edges[0], "flats": l.flats[1] - l.flats[0],
+                "bands": l.bands[1] - l.bands[0], "depth": depth, "opaque": l.opaque,
             })
         })
         .collect();
