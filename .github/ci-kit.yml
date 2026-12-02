@@ -117,6 +117,8 @@ gates:
     timeout: 20
   - name: core-oracle-macos
     lane: hosted-macos
+    # On a pull request, only one into main runs it: the account shares five hosted macOS jobs at a time.
+    bases: [main]
     setup: false
     paths: ["core/**", ".github/ci-kit.yml"]
     run: bash core/ci/oracle.sh test
