@@ -16,10 +16,12 @@
 # shader cache's bytes before and after each when `__GL_SHADER_DISK_CACHE_PATH` names it (a cache
 # kept on the host and mounted, so that a second sitting reads what a kept cache saves); then the
 # frames (`drawer_diag warm`: the kit frame's passes, the resolve's ladder, the workgroup resolve,
-# the peels against the core, the peel by the core's depths only where diag-peel64 was made and
-# drawn alone, the baseline, the spheres' depths) on CPUs 0 and 1, with the same
-# revision, pin and CPU checks as the measurement; then diag_summary.py's measure.json and
-# measure.md (`--label card`).
+# the peels against the core, the baseline, the spheres' depths) on CPUs 0 and 1, with the same
+# revision, pin and CPU checks as the measurement; then, where diag-peel64 was made and drawn
+# alone, the peel by the core's depths in a warm invocation of its own (cases-peel64/, with
+# DIAG_TRACE: a process that dies in it takes no other step's cases with it); then
+# diag_summary.py's measure.json and measure.md (`--label card`), and measure-peel64.json and
+# measure-peel64.md for the peel's own invocation.
 #
 # Both the revision and the admitted list are required. Before anything is drawn:
 # - the forge's start check (start_check.py, the image's own) admits the device: a pin of the list
@@ -149,10 +151,11 @@ if [ "$diag" = 1 ]; then
     line=$(sed -n 's/^COMPILE //p' "$out/compile-$pipe.log" | tail -1)
     "$python" -c "$merge" "$pipe" "$code" "$before" "$(cache_bytes)" "$line" >> "$out/compile.jsonl"
   done
-  # The peel by the core's depths is a step apart: a frames process that drew it died twice on
-  # its first case on lavapipe (every case after it lost), the cause not found. The frames draw it
-  # only where its pipeline was made and drawn alone above. A forwarded `--steps` still decides.
-  steps=()
+  # The peel by the core's depths is drawn by a warm invocation of its own: a frames process that
+  # drew it died on lavapipe three times in its first case (every case after it lost), the cause
+  # not found. It is drawn only where its pipeline was made and drawn alone above. A forwarded
+  # `--steps` decides the first invocation's steps.
+  peel64=1
   if ! "$python" - "$out/compile.jsonl" <<'EOF'
 import json
 import sys
@@ -162,21 +165,35 @@ made = any(r.get("name") == "diag-peel64" and r.get("exit") == 0 and "error" not
 sys.exit(0 if made else 1)
 EOF
   then
-    echo "--- diag-peel64 was not made and drawn alone: the frames leave the peel by the core's depths out"
-    steps=(--steps split,ladder,wg,peel,baseline,counts)
+    echo "--- diag-peel64 was not made and drawn alone: the peel by the core's depths is not drawn"
+    peel64=0
   fi
+  runner="$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null || echo 'a GPU host'), $(nproc --all) CPUs, the tool pinned to CPUs 0 and 1"
   echo "--- the frames, $(( $(date +%s) - start ))s in"
   taskset -c 0,1 "$dtool" warm --door gpu --out "$out/cases" \
     --compare "$python $root/gpu/ci/diag_compare.py" --official "spheres=$streams/spheres.xf" \
     --arms exact,approximate --threads 2 --expect-revision "$revision" --expect-pin "$pin" \
-    --expect-affinity 0-1 ${steps[@]+"${steps[@]}"} "$@" || status=$?
+    --expect-affinity 0-1 --steps split,ladder,wg,peel,baseline,counts "$@" || status=$?
   summary=0
   "$python" "$root/gpu/ci/diag_summary.py" --label card --part card \
-    --runner "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null || echo 'a GPU host'), $(nproc --all) CPUs, the tool pinned to CPUs 0 and 1" \
-    --cpu-model "${cpu_model:-unknown}" --cpu-count "$(nproc --all)" \
+    --runner "$runner" --cpu-model "${cpu_model:-unknown}" --cpu-count "$(nproc --all)" \
     --seconds "$(( $(date +%s) - start ))" --shape "$out/shape.json" \
     --compile "$out/compile.jsonl" --cases "$out/cases" \
     --json "$out/measure.json" --md "$out/measure.md" || summary=$?
+  if [ "$peel64" = 1 ]; then
+    echo "--- the peel by the core's depths, its own invocation, $(( $(date +%s) - start ))s in"
+    DIAG_TRACE=1 taskset -c 0,1 "$dtool" warm --door gpu --out "$out/cases-peel64" \
+      --compare "$python $root/gpu/ci/diag_compare.py" --official "spheres=$streams/spheres.xf" \
+      --arms exact --threads 2 --expect-revision "$revision" --expect-pin "$pin" \
+      --expect-affinity 0-1 "$@" --steps peel64 || status=$?
+    "$python" "$root/gpu/ci/diag_summary.py" --label card --part card-peel64 \
+      --runner "$runner" --cpu-model "${cpu_model:-unknown}" --cpu-count "$(nproc --all)" \
+      --seconds "$(( $(date +%s) - start ))" --cases "$out/cases-peel64" \
+      --json "$out/measure-peel64.json" --md "$out/measure-peel64.md" || summary=$?
+    echo "=== BEGIN measure-peel64.md (card)"
+    cat "$out/measure-peel64.md"; echo
+    echo "=== END measure-peel64.md (card)"
+  fi
   echo "=== BEGIN measure.md (card)"
   cat "$out/measure.md"; echo
   echo "=== END measure.md (card)"
