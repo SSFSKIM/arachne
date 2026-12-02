@@ -640,13 +640,15 @@ def markdown(measure: dict) -> str:
         )
         out.append("")
         for fam in families:
-            if not fam["order"]:
-                continue
             what = (
                 "by the planes read in 32 bits"
                 if fam["family"] == "peel"
                 else "by the core's own 64-bit depths"
             )
+            if not fam["order"]:
+                out.append(f"{fam['family']} ({what}): not drawn in this run")
+                out.append("")
+                continue
             out.append(
                 f"{fam['family']} ({what}): K = {fam['k']}, the least peel no case blocks at, of "
                 f"{fam.get('cases')} cases"

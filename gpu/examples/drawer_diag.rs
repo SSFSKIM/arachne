@@ -6,7 +6,8 @@
 //!     drawer_diag pipes
 //!     drawer_diag compile --pipe <name> --door software|gpu [--draw]
 //!     drawer_diag warm --door software|gpu --out <dir> [--compare <command>] [--keep]
-//!         [--steps split,ladder,wg,peel,baseline,counts] [--groups b,deep,official,kit,stress]
+//!         [--steps split,ladder,wg,peel,peel64,baseline,counts]
+//!         [--groups b,deep,official,kit,stress]
 //!         [--only <prefix>]... [--reps 3] [--arms exact,approximate] [--kit-sizes own,480x270]
 //!         [--depths 118,228,512] [--peel 1,2,4,8,16,32,0] [--official <name>=<file.xf>]...
 //!         [--frames 0,50,100] [--peel-frame 50] [--size 1920x1080] [--threads 2]
@@ -36,9 +37,11 @@
 //!   - `wg`: the resolve as a compute pass, a workgroup a pixel (`diag::WORKGROUP`), its colours
 //!     checked against the drawer's own frame and timed;
 //!   - `peel`: each `--peel` K's frame (`diag::PEEL`, 0 for every fragment), ordered by the planes
-//!     read in 32 bits (`peel-K`) and by the core's own depths (`diag::OWN`, `peel64-K`), written
-//!     beside the core's frame and leaves and the drawer's own frame for `--compare`, run as
-//!     `<command> <dir> <case>` (`gpu/ci/diag_compare.py`);
+//!     read in 32 bits (`peel-K`), written beside the core's frame and leaves and the drawer's own
+//!     frame for `--compare`, run as `<command> <dir> <case>` (`gpu/ci/diag_compare.py`);
+//!   - `peel64`: the same, ordered by the core's own depths (`diag::OWN`, `peel64-K`, its own
+//!     pipeline: Mesa's LLVM has crashed this process compiling it, so a run that cannot afford
+//!     that leaves this step out);
 //!   - `baseline`: the frame's triangles drawn the conventional way
 //!     (`arachne_gpu::bench::baseline`), a baseline, not a proposal;
 //!   - `counts`: each official frame's per-pixel fragment counts from the drawer's count pass
@@ -114,7 +117,9 @@ const LADDER: [(u32, &str); 9] = [
     (diag::ENUM, "enumerate"),
 ];
 
-const STEPS: [&str; 6] = ["split", "ladder", "wg", "peel", "baseline", "counts"];
+const STEPS: [&str; 7] = [
+    "split", "ladder", "wg", "peel", "peel64", "baseline", "counts",
+];
 const GROUPS: [&str; 5] = ["b", "deep", "official", "kit", "stress"];
 
 fn main() {
@@ -977,7 +982,7 @@ impl Warm {
 
     fn step(&self, name: &str) -> bool {
         self.o.steps.contains(name)
-            && (self.diag_error.is_none() || !matches!(name, "ladder" | "wg" | "peel"))
+            && (self.diag_error.is_none() || !matches!(name, "ladder" | "wg" | "peel" | "peel64"))
     }
 
     fn past_deadline(&self) -> bool {
@@ -1049,7 +1054,11 @@ impl Warm {
             "rows": {"triangles": data.triangles.len(), "layers": data.layers.len(),
                      "blocks": data.blocks.len()},
         });
-        let peel = case.peel && self.step("peel");
+        let families: Vec<(&str, u32)> = [("peel", 0u32), ("peel64", diag::OWN)]
+            .into_iter()
+            .filter(|(family, _)| case.peel && self.step(family))
+            .collect();
+        let peel = !families.is_empty();
 
         let reps = self.o.reps;
         let arms = self.o.arms.clone();
@@ -1176,8 +1185,7 @@ impl Warm {
         if peel {
             let mut out = serde_json::Map::new();
             // Each K ordered by the planes read in 32 bits (`peel-K`), then by the core's own
-            // 64-bit depths (`peel64-K`).
-            let families = [("peel", 0u32), ("peel64", diag::OWN)];
+            // 64-bit depths (`peel64-K`), of the steps this run draws.
             for (family, flag) in families {
                 for &keep in &keeps {
                     drawer.set_diag(Some((diag::PEEL, keep | flag)));

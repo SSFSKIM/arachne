@@ -6,7 +6,8 @@
 #
 # - `compile`: each pipeline made alone and cold, a process each with an empty Mesa shader cache
 #   of its own (its size afterwards recorded), most telling first; a pipeline past its own limit,
-#   or one the job's budget no longer reaches, is recorded by name;
+#   or one the job's budget no longer reaches, is recorded by name; `DIAG_PIPES` (a comma list)
+#   makes only those;
 # - any other part: frames drawn (`drawer_diag warm`, its arguments forwarded) with the comparison
 #   after each case (gpu/ci/diag_compare.py), on the official streams named (or `none`), which are
 #   generated first.
@@ -82,6 +83,14 @@ if [ "$part" = compile ]; then
   if [ "$known" != "$listed" ]; then
     echo "drawer_diag: the compile order ($listed) is not the tool's pipelines ($known)" >&2
     exit 2
+  fi
+  if [ -n "${DIAG_PIPES:-}" ]; then
+    only=()
+    for pipe in "${order[@]}"; do
+      case ",$DIAG_PIPES," in *",$pipe,"*) only+=("$pipe") ;; esac
+    done
+    [ ${#only[@]} -gt 0 ] || { echo "drawer_diag: DIAG_PIPES names no pipeline" >&2; exit 2; }
+    order=("${only[@]}")
   fi
   : > "$out/compile.jsonl"
   for pipe in "${order[@]}"; do

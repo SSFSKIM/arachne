@@ -196,6 +196,9 @@ def test_the_summary_reads_a_run_and_names_its_k_and_its_failures(tmp_path: Path
     assert "lavapipe" in md
     assert "kit-orbit-0" in md
     assert "kit-y" in md
+    # A run that left the peel by the core's depths out says so, not a K of no cases.
+    assert measure["peel"]["peel64"]["cases"] == 0
+    assert "peel64 (by the core's own 64-bit depths): not drawn in this run" in md
 
 
 def test_a_side_s_gaps_count_the_pixels_past_each_floor():

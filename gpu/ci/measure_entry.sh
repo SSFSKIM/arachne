@@ -16,7 +16,8 @@
 # shader cache's bytes before and after each when `__GL_SHADER_DISK_CACHE_PATH` names it (a cache
 # kept on the host and mounted, so that a second sitting reads what a kept cache saves); then the
 # frames (`drawer_diag warm`: the kit frame's passes, the resolve's ladder, the workgroup resolve,
-# the peels against the core, the baseline, the spheres' depths) on CPUs 0 and 1, with the same
+# the peels against the core, the peel by the core's depths only where diag-peel64 was made and
+# drawn alone, the baseline, the spheres' depths) on CPUs 0 and 1, with the same
 # revision, pin and CPU checks as the measurement; then diag_summary.py's measure.json and
 # measure.md (`--label card`).
 #
@@ -148,11 +149,27 @@ if [ "$diag" = 1 ]; then
     line=$(sed -n 's/^COMPILE //p' "$out/compile-$pipe.log" | tail -1)
     "$python" -c "$merge" "$pipe" "$code" "$before" "$(cache_bytes)" "$line" >> "$out/compile.jsonl"
   done
+  # The peel by the core's depths is a pipeline of its own whose compile has crashed Mesa's (and
+  # the whole process with it, every case after it lost): the frames draw it only where it was
+  # made and drawn alone above. A forwarded `--steps` still decides.
+  steps=()
+  if ! "$python" - "$out/compile.jsonl" <<'EOF'
+import json
+import sys
+
+rows = [json.loads(line) for line in open(sys.argv[1]) if line.strip()]
+made = any(r.get("name") == "diag-peel64" and r.get("exit") == 0 and "error" not in r for r in rows)
+sys.exit(0 if made else 1)
+EOF
+  then
+    echo "--- diag-peel64 was not made and drawn alone: the frames leave the peel by the core's depths out"
+    steps=(--steps split,ladder,wg,peel,baseline,counts)
+  fi
   echo "--- the frames, $(( $(date +%s) - start ))s in"
   taskset -c 0,1 "$dtool" warm --door gpu --out "$out/cases" \
     --compare "$python $root/gpu/ci/diag_compare.py" --official "spheres=$streams/spheres.xf" \
     --arms exact,approximate --threads 2 --expect-revision "$revision" --expect-pin "$pin" \
-    --expect-affinity 0-1 "$@" || status=$?
+    --expect-affinity 0-1 ${steps[@]+"${steps[@]}"} "$@" || status=$?
   summary=0
   "$python" "$root/gpu/ci/diag_summary.py" --label card --part card \
     --runner "$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null || echo 'a GPU host'), $(nproc --all) CPUs, the tool pinned to CPUs 0 and 1" \

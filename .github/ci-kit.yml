@@ -332,3 +332,10 @@ gates:
     on: [dispatch]
     run: bash gpu/ci/drawer_diag.sh wg none --steps split,wg --groups b,deep
     timeout: 360
+  # The peel by the core's depths (fs_peel64) made and drawn alone: Mesa's compiler took the
+  # frames' process down with it, so `drawer-diag` leaves that step out (`--steps`).
+  - name: drawer-diag-peel64
+    setup: false
+    on: [dispatch]
+    run: DIAG_PIPES=diag-peel64 bash gpu/ci/drawer_diag.sh compile
+    timeout: 360
