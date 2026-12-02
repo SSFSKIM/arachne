@@ -227,6 +227,22 @@ pub fn variants() -> Vec<Variant> {
             layout: Layout::Lists,
         });
     }
+    for (cut, what) in GRADIENT_CUTS.iter().enumerate() {
+        out.push(Variant {
+            name: leak(format!("lists-layer-gradient-c{cut}")),
+            what: leak(format!(
+                "the path layer list pipeline (approximate arm), its gradient: {what}"
+            )),
+            default: false,
+            prefix: String::new(),
+            files: LIST_FILES.to_vec(),
+            source: gradient_cut_lists(cut),
+            vertex: Some("vs_layer"),
+            entry: "fs_layer",
+            constants: vec![("EXACT", 0.0)],
+            layout: Layout::Lists,
+        });
+    }
     let resolve_variant = |name: &'static str,
                            what: &'static str,
                            default: bool,
@@ -1363,6 +1379,8 @@ pub enum Probe {
     DiscardFirst,
     /// [`empty_fragment_lists`].
     EmptyFragment,
+    /// [`gradient_cut_lists`] at one of [`GRADIENT_CUTS`].
+    Gradient(u8),
 }
 
 /// A probe's list pipelines on one device, made the first time a drawer there sets it.
@@ -1436,6 +1454,7 @@ impl Drawer {
             }
             Probe::DiscardFirst => (discard_first_lists(), None),
             Probe::EmptyFragment => (empty_fragment_lists(), None),
+            Probe::Gradient(cut) => (gradient_cut_lists(usize::from(cut)), None),
         };
         let layout = layout_of(
             device,
@@ -1595,5 +1614,630 @@ impl Drawer {
                 .push((name.to_string(), words));
         }
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The gradient path: its cuts, its row's bound, and a layer's words as packed.
+
+/// The gradient cuts [`Probe::Gradient`] draws ([`gradient_cut_lists`]): what each keeps of
+/// `gradient_colour` (`paint.wgsl`) in a path layer's colour, in the order they are drawn.
+pub const GRADIENT_CUTS: [&str; 6] = [
+    "a constant colour: nothing of the gradient read",
+    "the row's lookup and its scan of the runs, their result folded into the colour",
+    "and the run's position at the pixel (run_position, exact_step)",
+    "and the walker's scan of the stops",
+    "the whole of gradient_colour, as the drawer draws it",
+    "the whole behind the row's bound (ROW_GUARD): the candidate fix",
+];
+
+/// The bound `gradient_colour`'s row table lacks. A fragment's row is `y - b.y`; a helper
+/// invocation (a pixel of a 2x2 quad outside the layer's box, run for its quad's derivatives)
+/// takes it outside `0..rows`: `rows` below the box, 0xffffffff above it, where the row table's
+/// read lands on the stop block's last words.
+pub const ROW_GUARD: &str = "    if (row >= rows) {\n        return 0u;\n    }\n";
+
+/// `layer_colour`'s call of `gradient_colour` (`lists.wgsl`), which a cut's module redirects.
+const GRADIENT_CALL: &str = "gradient_colour(chunk[h + 4u]";
+
+/// `gradient_colour`'s first line (`paint.wgsl`), after which the bounds replay checks its row.
+const GRADIENT_HEAD: &str =
+    "fn gradient_colour(g: u32, runs: u32, rows: u32, row: u32, x: u32) -> u32 {\n";
+
+/// `gradient_colour`'s row lookup and run scan, as it reads them.
+const CUT_ROWS: &str = "    let first = chunk[runs + 2u * row];
+    let count = chunk[runs + 2u * row + 1u];
+    if (count == 0u) {
+        return 0u;
+    }
+    let at = runs + 2u * rows + 6u * first;
+    var i = 0u;
+    for (; i < count; i++) {
+        if (chunk[at + 6u * i] > x) {
+            break;
+        }
+    }
+";
+
+/// Its run's position at the pixel.
+const CUT_RUN: &str = "    let pos = run_position(at + 6u * max(i, 1u) - 6u, x);\n";
+
+/// The walker's scan of the stops (`walker`'s first loop).
+const CUT_STOPS: &str = "    let stops = chunk[g];
+    var n = 0u;
+    for (var k = 0u; k < stops; k++) {
+        if (pos >= i32_at(g + 1u + 3u * k)) {
+            n = k + 1u;
+        } else {
+            break;
+        }
+    }
+";
+
+fn gradient_cut_body(cut: usize) -> String {
+    let fold = |what: &str| format!("    return 0xff000000u | (({what}) & 0xffffffu);\n");
+    match cut {
+        0 => "    return 0xff808080u;\n".to_string(),
+        1 => format!("{CUT_ROWS}{}", fold("i ^ first")),
+        2 => format!("{CUT_ROWS}{CUT_RUN}{}", fold("bitcast<u32>(pos)")),
+        3 => format!("{CUT_ROWS}{CUT_RUN}{CUT_STOPS}{}", fold("n ^ bitcast<u32>(pos)")),
+        4 => "    return gradient_colour(g, runs, rows, row, x);\n".to_string(),
+        5 => format!("{ROW_GUARD}    return gradient_colour(g, runs, rows, row, x);\n"),
+        _ => panic!("gradient cut {cut}: one of 0..{}", GRADIENT_CUTS.len()),
+    }
+}
+
+/// The list module with `layer_colour`'s gradient read through cut `cut` of [`GRADIENT_CUTS`]
+/// (`gradient_cut`, appended; cuts 1 to 3 fold what they compute into the colour so that no
+/// compiler drops it); everything else the drawer's own. Drawn only while [`Drawer::set_probe`]
+/// sets [`Probe::Gradient`].
+pub fn gradient_cut_lists(cut: usize) -> String {
+    assert_eq!(LISTS.matches(GRADIENT_CALL).count(), 1, "layer_colour's one gradient call");
+    format!(
+        "{}\n// The probe's gradient cut c{cut} (bench only): `drawer/diag.rs`'s \
+         `gradient_cut_lists`.\nfn gradient_cut(g: u32, runs: u32, rows: u32, row: u32, x: u32) \
+         -> u32 {{\n{}}}\n",
+        LISTS.replace(GRADIENT_CALL, "gradient_cut(chunk[h + 4u]"),
+        gradient_cut_body(cut)
+    )
+}
+
+/// `source` with every read of `chunk` (`chunk[i]`, outside comments) made a call of
+/// `chunk_read(i)`.
+pub fn chunk_reads_called(source: &str) -> String {
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len() + source.len() / 16);
+    let (mut i, mut start, mut depth) = (0, 0, 0usize);
+    // The bracket depths at which a rewritten read opened, innermost last.
+    let mut opened: Vec<usize> = Vec::new();
+    while i < bytes.len() {
+        if source[i..].starts_with("//") {
+            i = source[i..].find('\n').map_or(bytes.len(), |n| i + n);
+            continue;
+        }
+        if source[i..].starts_with("chunk[") && (i == 0 || !ident(bytes[i - 1])) {
+            out.push_str(&source[start..i]);
+            out.push_str("chunk_read(");
+            depth += 1;
+            opened.push(depth);
+            i += "chunk[".len();
+            start = i;
+            continue;
+        }
+        match bytes[i] {
+            b'[' => depth += 1,
+            b']' => {
+                if opened.last() == Some(&depth) {
+                    out.push_str(&source[start..i]);
+                    out.push(')');
+                    opened.pop();
+                    start = i + 1;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push_str(&source[start..]);
+    assert!(depth == 0 && opened.is_empty(), "the module's brackets balance");
+    out
+}
+
+/// What the bounds replay appends to a list module ([`bounds_lists`]).
+const BOUNDS_POSTLUDE: &str = r#"
+// The bounds replay (bench only): `drawer/diag.rs`'s `bounds_lists`. One invocation an item: a
+// path layer's header word h and a pixel (x, y), and the layer's data words lo..hi. It calls what
+// fs_layer calls at the pixel, as if no discard ended it (classify and exact_coverage in the exact
+// arm, layer_mask, layer_colour), every read of the chunk checked against the layer's own words.
+@group(0) @binding(8) var<storage, read_write> bnd_io: array<u32>;
+
+var<private> bnd_h: u32;
+var<private> bnd_lo: u32;
+var<private> bnd_hi: u32;
+var<private> bnd_reads: u32;
+var<private> bnd_stray: u32;
+var<private> bnd_first: u32;
+var<private> bnd_past: u32;
+var<private> bnd_rows: u32;
+
+// Every read of the chunk: counted; one outside the layer's header and data counted apart, the
+// first such word's index kept; one past the chunk's end read as 0xffffffff, which ends every
+// scan at once (what the device reads there is its bounds policy's).
+fn chunk_read(i: u32) -> u32 {
+    bnd_reads += 1u;
+    let own = (i >= bnd_h && i - bnd_h < LAYER_WORDS) || (i >= bnd_lo && i < bnd_hi);
+    if (!own) {
+        if (bnd_stray == 0u) {
+            bnd_first = i;
+        }
+        bnd_stray += 1u;
+    }
+    if (i >= arrayLength(&chunk)) {
+        bnd_past += 1u;
+        return 0xffffffffu;
+    }
+    return chunk[i];
+}
+
+// gradient_colour's row against its table's rows, before it reads the table.
+fn bnd_row(row: u32, rows: u32) {
+    if (row >= rows) {
+        bnd_rows += 1u;
+    }
+}
+
+// In: the item count, then per item h, x, y, lo, hi. Out, after the items, per item: its colour,
+// mask, flags (1 certain, 2 listed, 4 past the replay's span bound), reads, stray reads, the first
+// stray word, reads past the chunk, row reads past the table.
+@compute @workgroup_size(64)
+fn cs_bounds(@builtin(global_invocation_id) id: vec3<u32>) {
+    let n = bnd_io[0];
+    if (id.x >= n) {
+        return;
+    }
+    let item = 1u + 5u * id.x;
+    let h = bnd_io[item];
+    let x = bnd_io[item + 1u];
+    let y = bnd_io[item + 2u];
+    bnd_h = h;
+    bnd_lo = bnd_io[item + 3u];
+    bnd_hi = bnd_io[item + 4u];
+    bnd_reads = 0u;
+    bnd_stray = 0u;
+    bnd_first = 0u;
+    bnd_past = 0u;
+    bnd_rows = 0u;
+    let b = box_of(h);
+    let origin = vec2<f32>(f32(x - b.x), f32(y - b.y));
+    let band = band_of(h, y);
+    var flags = 0u;
+    if (EXACT) {
+        let left = max(x / 64u * 64u, b.x);
+        let right = min(x / 64u * 64u + 64u, b.z);
+        let seen = classify(h, band, origin, f32(right + 1u - x));
+        let rounding = sum_rounding(seen.rows, seen.pairs, x + 2u - left);
+        flags = select(0u, 1u, seen.certain && rounding < 0x1p-30f);
+        let exact = exact_coverage(h, band, x, y, left, right);
+        flags |= select(0u, 2u, exact.listed) | select(0u, 4u, exact.over != 0u);
+    }
+    let mask = layer_mask(h, band, origin);
+    let colour = layer_colour(h, x, y);
+    let out = 1u + 5u * n + 8u * id.x;
+    bnd_io[out] = colour;
+    bnd_io[out + 1u] = mask;
+    bnd_io[out + 2u] = flags;
+    bnd_io[out + 3u] = bnd_reads;
+    bnd_io[out + 4u] = bnd_stray;
+    bnd_io[out + 5u] = bnd_first;
+    bnd_io[out + 6u] = bnd_past;
+    bnd_io[out + 7u] = bnd_rows;
+}
+"#;
+
+/// The bounds replay's module for gradient cut `cut` ([`gradient_cut_lists`]): every read of the
+/// chunk a checked call ([`chunk_reads_called`]), `gradient_colour`'s row checked against its
+/// table before its first read, and `cs_bounds` ([`Drawer::replay_bounds`]).
+pub fn bounds_lists(cut: usize) -> String {
+    let source = gradient_cut_lists(cut);
+    assert_eq!(source.matches(GRADIENT_HEAD).count(), 1, "gradient_colour's head");
+    let checked = format!("{GRADIENT_HEAD}    bnd_row(row, rows);\n");
+    let source = source.replace(GRADIENT_HEAD, &checked);
+    format!("{}{BOUNDS_POSTLUDE}", chunk_reads_called(&source))
+}
+
+/// One path layer's bounds replay ([`Drawer::replay_bounds`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LayerBounds {
+    /// Its index in the frame, its box and its paint's kind (0 one colour, 1 gradient, 2 lit).
+    pub layer: usize,
+    pub bbox: [u32; 4],
+    pub paint: u8,
+    /// The pixels replayed: those of the 2x2 quads touching its box that lie outside it.
+    pub pixels: u32,
+    /// Of them, those whose gradient row reached its table past its rows, those that read a word
+    /// outside the layer's own, and those that read past the chunk.
+    pub row_past: u32,
+    pub stray: u32,
+    pub past_chunk: u32,
+    /// The most words one pixel read, and that pixel.
+    pub reads_most: u32,
+    pub reads_at: [u32; 2],
+    /// The first offending pixels (at most [`BOUNDS_KEPT`]): x, y, reads, stray reads, the first
+    /// stray word's index, reads past the chunk, row reads past the table.
+    pub offending: Vec<[u32; 7]>,
+}
+
+/// The offending pixels a layer's replay keeps.
+pub const BOUNDS_KEPT: usize = 8;
+
+/// The pixels outside box `[x0, y0, x1, y1]` of the 2x2 quads (even corners) that touch it:
+/// where a GPU runs helper invocations beside the box's own fragments.
+pub fn halo(b: [u32; 4]) -> Vec<[u32; 2]> {
+    let mut out = Vec::new();
+    let inside = |x: u32, y: u32| x >= b[0] && x < b[2] && y >= b[1] && y < b[3];
+    for qy in (b[1] & !1..b[3]).step_by(2) {
+        for qx in (b[0] & !1..b[2]).step_by(2) {
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let (x, y) = (qx + dx, qy + dy);
+                if !inside(x, y) {
+                    out.push([x, y]);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What the dump states of the bounds policies an out-of-range read meets, from wgpu's and naga's
+/// sources at the pinned version.
+pub const BOUNDS_POLICY: &str = "wgpu-hal 30.0.2 (vulkan/adapter.rs) writes SPIR-V with naga's \
+     buffer bounds policy Unchecked where the device has robustBufferAccess2 (VK_EXT_robustness2: \
+     a load past a storage binding's range returns zero) and Restrict where it has not (the index \
+     clamped to the array's last element, chunk[len - 1]: naga back/spv/index.rs, UMin with \
+     arrayLength - 1); arrays in private and function memory are always Restrict. naga 30.0.2 \
+     writes WGSL's discard as OpKill (back/spv/block.rs). The drawer binds each chunk whole, its \
+     buffer as long as its words (at least 4).";
+
+/// A path layer's words as the drawer packs them, read on the CPU ([`Drawer::dump_layer`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerDump {
+    pub layer: usize,
+    /// Its chunk (counting the frame's chunks of every producer), the chunk's words as bound, and
+    /// the chunk's last word (what a restricted read past its end returns).
+    pub chunk: usize,
+    pub chunk_words: u32,
+    pub last_word: u32,
+    /// Its header's word in the chunk and its words ([`super::upload::LAYER_WORDS`]).
+    pub header_at: u32,
+    pub header: Vec<u32>,
+    /// Its data's words in the chunk (edges first, its runs last).
+    pub data: [u32; 2],
+    /// A gradient's stop block (its count, then 3 words a stop), row table (per row its first run
+    /// and count) and runs (per row, 6 words each); empty for another paint.
+    pub stops: Vec<u32>,
+    pub rows: Vec<[u32; 2]>,
+    pub runs: Vec<Vec<[u32; 6]>>,
+    /// The row table read at the rows a helper invocation takes outside the box: 0xffffffff (the
+    /// row above it) and `rows` (the row below it).
+    pub outside: Vec<OutsideRow>,
+}
+
+/// `gradient_colour` at one row outside its table ([`LayerDump::outside`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutsideRow {
+    pub row: u32,
+    /// The words it reads for the row's first run and count: their indices (wrapping at 32 bits)
+    /// and values, `None` past the chunk.
+    pub reads: [(u32, Option<u32>); 2],
+    /// Under each bounds policy ("robust": a read past the chunk returns 0; "restrict": it
+    /// returns the chunk's last word).
+    pub policies: Vec<PolicyScan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyScan {
+    pub policy: &'static str,
+    pub first: u32,
+    pub count: u32,
+    /// Where its run scan starts (`runs + 2 rows + 6 first`, wrapping), and whether that lies in
+    /// the chunk.
+    pub at: u32,
+    pub at_in_chunk: bool,
+    /// The scan's comparisons over the columns of the box's quads, as runs `[x_from, x_to,
+    /// comparisons]` (inclusive): the loop's iterations a helper there makes before its colour.
+    pub scans: Vec<[u64; 3]>,
+}
+
+/// The comparisons `gradient_colour`'s run scan makes (`for (; i < count; i++) { if (chunk[at +
+/// 6u * i] > x) { break; } }`, its index wrapping at 32 bits, a read past the chunk returning
+/// `past`) at each column of `xa..=xb`, as runs `[x_from, x_to, comparisons]`.
+pub fn scan_runs(
+    words: &[u32],
+    at: u32,
+    count: u32,
+    past: u32,
+    (xa, xb): (u32, u32),
+) -> Vec<[u64; 3]> {
+    let len = words.len() as u64;
+    let (at, count) = (u64::from(at), u64::from(count));
+    // The iterations whose index lies in the chunk: per wrap k of the index, i in lo..hi.
+    let mut segments = Vec::new();
+    for k in 0..7u64 {
+        let base = k << 32;
+        let lo = if base > at { (base - at).div_ceil(6) } else { 0 };
+        let hi = if base + len > at { (base + len - at).div_ceil(6) } else { 0 };
+        let (lo, hi) = (lo.min(count), hi.min(count));
+        if lo < hi {
+            segments.push((lo, hi, base));
+        }
+    }
+    // The first iteration past the chunk: every later one reads the same word.
+    let mut first_past = 0;
+    for &(lo, hi, _) in &segments {
+        if lo > first_past {
+            break;
+        }
+        first_past = first_past.max(hi);
+    }
+    // A column x breaks at the first read above it: where the reads' running maximum first
+    // passes x. Past `xb` no column is left to decide.
+    let (xa, xb) = (u64::from(xa), u64::from(xb));
+    let mut steps: Vec<(u64, u64, u64)> = Vec::new();
+    let mut below = 0u64;
+    let mut read = |i: u64, v: u64| {
+        if v > below {
+            steps.push((below, v, i + 1));
+            below = v;
+        }
+        below > xb
+    };
+    let mut past_pending = first_past < count;
+    'scan: for &(lo, hi, base) in &segments {
+        for i in lo..hi {
+            if past_pending && first_past < i {
+                past_pending = false;
+                if read(first_past, u64::from(past)) {
+                    break 'scan;
+                }
+            }
+            if read(i, u64::from(words[(at + 6 * i - base) as usize])) {
+                break 'scan;
+            }
+        }
+    }
+    if past_pending {
+        read(first_past, u64::from(past));
+    }
+    steps.push((below, u64::MAX, count));
+    steps
+        .into_iter()
+        .filter_map(|(lo, hi, n)| {
+            let (from, to) = (lo.max(xa), (hi - 1).min(xb));
+            (from <= to).then_some([from, to, n])
+        })
+        .collect()
+}
+
+impl Drawer {
+    /// The frame's tables as this drawer packs them for a draw (its chunks' size included).
+    fn packed(&self, data: &PreparedData) -> Result<upload::Tables, DrawError> {
+        let binding = self.opened.limits.max_storage_buffer_binding_size;
+        let chunk_bytes = self.tuning.chunk_bytes.unwrap_or(binding).min(binding);
+        upload::pack(data, (chunk_bytes / 4) as usize, usize::MAX).map_err(unsupported)
+    }
+
+    /// Path layer `layer` of `data` as this drawer packs it, read on the CPU: its header, a
+    /// gradient's stops, row table and runs, and what `gradient_colour` reads at the rows a
+    /// helper invocation takes above and below its box ([`LayerDump`], [`BOUNDS_POLICY`]).
+    pub fn dump_layer(&self, data: &PreparedData, layer: usize) -> Result<LayerDump, DrawError> {
+        let tables = self.packed(data)?;
+        let found = tables.chunks.iter().enumerate().find(|(_, c)| {
+            c.kind == Kind::Layers
+                && (c.first as usize..c.first as usize + c.boxes.len()).contains(&layer)
+        });
+        let Some((chunk, c)) = found else {
+            return Err(unsupported(format!(
+                "path layer {layer}: the frame has {}",
+                data.layers.len()
+            )));
+        };
+        let mut words = c.words.clone();
+        words.resize(words.len().max(4), 0);
+        let k = layer - c.first as usize;
+        let lw = upload::LAYER_WORDS;
+        let header = c.words[k * lw..(k + 1) * lw].to_vec();
+        let end = if k + 1 < c.boxes.len() {
+            c.words[(k + 1) * lw + 9]
+        } else {
+            c.words.len() as u32
+        };
+        let b = c.boxes[k];
+        let mut dump = LayerDump {
+            layer,
+            chunk,
+            chunk_words: words.len() as u32,
+            last_word: words[words.len() - 1],
+            header_at: (k * lw) as u32,
+            header: header.clone(),
+            data: [header[9], end],
+            stops: Vec::new(),
+            rows: Vec::new(),
+            runs: Vec::new(),
+            outside: Vec::new(),
+        };
+        if header[2] & 255 != 1 {
+            return Ok(dump);
+        }
+        let (g, runs) = (header[4] as usize, header[5]);
+        let rows = b[3] - b[1];
+        dump.stops = words[g..g + 1 + 3 * words[g] as usize].to_vec();
+        let table = runs as usize;
+        dump.rows = (0..rows as usize)
+            .map(|r| [words[table + 2 * r], words[table + 2 * r + 1]])
+            .collect();
+        let run0 = table + 2 * rows as usize;
+        dump.runs = dump
+            .rows
+            .iter()
+            .map(|&[first, count]| {
+                (first..first + count)
+                    .map(|j| {
+                        let at = run0 + 6 * j as usize;
+                        std::array::from_fn(|w| words[at + w])
+                    })
+                    .collect()
+            })
+            .collect();
+        let read = |i: u32| words.get(i as usize).copied();
+        let columns = (b[0] & !1, ((b[2] + 1) & !1) - 1);
+        for row in [u32::MAX, rows] {
+            let first_at = runs.wrapping_add(2u32.wrapping_mul(row));
+            let count_at = first_at.wrapping_add(1);
+            let reads = [(first_at, read(first_at)), (count_at, read(count_at))];
+            let policies = [("robust", 0u32), ("restrict", dump.last_word)]
+                .into_iter()
+                .map(|(policy, past)| {
+                    let first = reads[0].1.unwrap_or(past);
+                    let count = reads[1].1.unwrap_or(past);
+                    let at = runs
+                        .wrapping_add(2u32.wrapping_mul(rows))
+                        .wrapping_add(6u32.wrapping_mul(first));
+                    let scans = if count == 0 {
+                        vec![[u64::from(columns.0), u64::from(columns.1), 0]]
+                    } else {
+                        scan_runs(&words, at, count, past, columns)
+                    };
+                    PolicyScan {
+                        policy,
+                        first,
+                        count,
+                        at,
+                        at_in_chunk: (at as usize) < words.len(),
+                        scans,
+                    }
+                })
+                .collect();
+            dump.outside.push(OutsideRow { row, reads, policies });
+        }
+        Ok(dump)
+    }
+
+    /// Each path layer of `data` (or those of `layers`, indices into its layers) replayed at the
+    /// pixels outside its box of the 2x2 quads touching it ([`halo`]: where a GPU runs helper
+    /// invocations) with gradient cut `cut`'s module ([`bounds_lists`]) in this drawer's arm, the
+    /// layers packed as this drawer packs them: what each such pixel reads of its chunk against
+    /// the layer's own words. One compute pass of its own; nothing of the drawer's changed.
+    pub fn replay_bounds(
+        &self,
+        data: &PreparedData,
+        cut: usize,
+        layers: Option<&[usize]>,
+    ) -> Result<Vec<LayerBounds>, DrawError> {
+        let tables = self.packed(data)?;
+        let device = &self.opened.device;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("drawer bounds replay"),
+            source: wgpu::ShaderSource::Wgsl(bounds_lists(cut).into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_bounds"),
+            layout: None,
+            module: &module,
+            entry_point: Some("cs_bounds"),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: &constants_of(self.arm),
+                zero_initialize_workgroup_memory: true,
+            },
+            cache: None,
+        });
+        let group_layout = pipeline.get_bind_group_layout(0);
+        let lw = upload::LAYER_WORDS;
+        let mut out: Vec<LayerBounds> = Vec::new();
+        for c in tables.chunks.iter().filter(|c| c.kind == Kind::Layers) {
+            let rows = c.boxes.len();
+            let mut items: Vec<[u32; 5]> = Vec::new();
+            let mut owners: Vec<(usize, usize, usize)> = Vec::new();
+            for k in 0..rows {
+                let layer = c.first as usize + k;
+                if layers.is_some_and(|keep| !keep.contains(&layer)) {
+                    continue;
+                }
+                let h = (k * lw) as u32;
+                let lo = c.words[k * lw + 9];
+                let hi = if k + 1 < rows {
+                    c.words[(k + 1) * lw + 9]
+                } else {
+                    c.words.len() as u32
+                };
+                let start = items.len();
+                items.extend(halo(c.boxes[k]).into_iter().map(|[x, y]| [h, x, y, lo, hi]));
+                out.push(LayerBounds {
+                    layer,
+                    bbox: c.boxes[k],
+                    paint: data.layers[layer].paint,
+                    pixels: (items.len() - start) as u32,
+                    ..Default::default()
+                });
+                owners.push((out.len() - 1, start, items.len()));
+            }
+            if items.is_empty() {
+                continue;
+            }
+            let n = items.len();
+            let mut io = Vec::with_capacity(1 + 13 * n);
+            io.push(n as u32);
+            io.extend(items.iter().flatten());
+            io.resize(1 + 13 * n, 0);
+            let chunk = self.storage("drawer chunk", &c.words)?;
+            let io_buffer = self.storage("drawer bounds replay", &io)?;
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("drawer bounds replay"),
+                layout: &group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: chunk.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: io_buffer.as_entire_binding(),
+                    },
+                ],
+            });
+            let mut encoder = self.encoder();
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("drawer bounds replay"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
+            }
+            let results = (1 + 5 * n as u64) * 4;
+            let read = self.read(encoder, &[(&io_buffer, results, 8 * n as u64 * 4)])?;
+            let words = &read[0];
+            for (slot, start, end) in owners {
+                let l = &mut out[slot];
+                for (k, item) in items.iter().enumerate().take(end).skip(start) {
+                    let r = &words[8 * k..8 * k + 8];
+                    let (reads, stray, first, past, rows_past) = (r[3], r[4], r[5], r[6], r[7]);
+                    let [x, y] = [item[1], item[2]];
+                    if reads > l.reads_most {
+                        l.reads_most = reads;
+                        l.reads_at = [x, y];
+                    }
+                    l.row_past += u32::from(rows_past > 0);
+                    l.stray += u32::from(stray > 0);
+                    l.past_chunk += u32::from(past > 0);
+                    if (stray > 0 || past > 0 || rows_past > 0) && l.offending.len() < BOUNDS_KEPT {
+                        l.offending.push([x, y, reads, stray, first, past, rows_past]);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 }

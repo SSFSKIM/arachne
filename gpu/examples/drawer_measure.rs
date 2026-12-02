@@ -2253,6 +2253,36 @@ pub(crate) fn piles(pile: u32, teeth: u32, width: u32, height: u32) -> Result<St
     stream_of(view, &items)
 }
 
+/// One thin path layer filled with a linear gradient, the shape of a frame's thinnest layers: a
+/// rectangle from 0.25 to 1.75 pixels below the top of an odd row near the frame's middle, so that
+/// its box is two rows tall from that odd row and every 2x2 quad touching it holds a pixel above
+/// or below it, and from column 40.25 to 55.25 short of the right side; red to an opaque green
+/// across it (the last stop's green and alpha make the words a row table read past its top lands
+/// on: the stop block's last two).
+#[allow(dead_code)]
+pub(crate) fn thin_gradient(width: u32, height: u32) -> Result<Stream, String> {
+    let view = flat_view(width, height, [0.0, 0.0, 0.0, 1.0]);
+    let px = view.frame_width / f64::from(width);
+    let (fw, fh) = (f64::from(width), f64::from(height));
+    let row = f64::from((height / 2) | 1);
+    let (top, bottom, left, right) = (row + 0.25, row + 1.75, 40.25, fw - 55.25);
+    // A point in pixels from the frame's top left corner, in units about its centre, y up.
+    let at = |x: f64, y: f64| [(x - 0.5 * fw) * px, (0.5 * fh - y) * px, 0.0];
+    let corners = [at(left, top), at(right, top), at(right, bottom), at(left, bottom)];
+    let mut points = Vec::new();
+    for k in 0..4 {
+        let (a, b) = (corners[k], corners[(k + 1) % 4]);
+        let lerp = |t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, 0.0];
+        points.extend([a, lerp(1.0 / 3.0), lerp(2.0 / 3.0), b]);
+    }
+    let shape = Shape::new(ShapeData::Path { points });
+    let mut r = Record::new(RecordKind::Path, 1, 101);
+    r.geometry.shape_a = Some(shape.key());
+    r.paint.fill = Paint::Two([[0.9, 0.1, 0.1, 1.0], [0.2, 0.6, 0.1, 1.0]]);
+    r.paint.gradient = Some([at(left, row + 1.0), at(right, row + 1.0)]);
+    stream_of(view, &[(shape, r)])
+}
+
 fn crossing_lines(frame: u32) -> Result<Stream, String> {
     const GRID: f64 = 1.0 / 16384.0;
     let mut view = probes::view(W, H, 0.0, -90f64.to_radians());

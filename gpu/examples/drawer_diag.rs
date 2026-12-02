@@ -7,15 +7,15 @@
 //!     drawer_diag compile --pipe <name> --door software|gpu [--draw]
 //!     drawer_diag warm --door software|gpu --out <dir> [--compare <command>] [--keep]
 //!         [--steps split,ladder,wg,peel,peel64,baseline,counts,empty-fragment,discard-first,
-//!                  iterations]
-//!         [--groups b,deep,official,kit,stress]
+//!                  iterations,gradient-c0,...,gradient-c5,bounds]
+//!         [--groups b,deep,official,kit,stress,piles,thin]
 //!         [--only <prefix>]... [--reps 3] [--arms exact,approximate] [--kit-sizes own,480x270]
 //!         [--depths 118,228,512] [--peel 1,2,4,8,16,32,0] [--official <name>=<file.xf>]...
 //!         [--frames 0,50,100] [--peel-frame 50] [--size 1920x1080] [--threads 2]
 //!         [--deadline <unix seconds>] [--expect-revision <sha>] [--expect-pin <json>]
-//!         [--expect-affinity <cpus>] [--probe empty-fragment|discard-first|iterations]...
+//!         [--expect-affinity <cpus>] [--probe <a probe step>]...
 //!         [--split-draws] [--chunk-bytes <n>] [--layers <ranges>|none] [--per-layer]
-//!         [--scissor x,y,w,h]
+//!         [--scissor x,y,w,h] [--dump-layer <ranges>]
 //!
 //! - **shape**: each pipeline the drawer makes and each controlled variant (`diag::variants`),
 //!   parsed and validated by naga as wgpu does, its overrides applied for each entry point as wgpu
@@ -56,7 +56,15 @@
 //!     (what the count and list passes cost outside their fragment stage's work); `iterations`,
 //!     one split draw with every loop of the list module counted, with the bounds a path layer's
 //!     loops read, the fragments by producer and by layer, and the vertex stages' quads
-//!     (`diag::counted_lists`; its frame checked equal to the arm's own).
+//!     (`diag::counted_lists`; its frame checked equal to the arm's own); `gradient-c0` to
+//!     `gradient-c5`, the split laps with a path layer's gradient colour cut short
+//!     (`diag::GRADIENT_CUTS`: a constant, the row's lookup and run scan, the run's position, the
+//!     walker's stop scan, the whole path, the whole behind the row's bound), the last two drawn
+//!     once more, their frame checked against the arm's own and the core's; `bounds`, each path
+//!     layer replayed at the pixels a 2x2 quad touching its box holds outside it, where a GPU
+//!     runs helper invocations (`Drawer::replay_bounds`), with the drawer's gradient path and
+//!     behind the row's bound, every read of its chunk checked against the layer's own words (a
+//!     read outside them behind the bound fails the run).
 //!
 //!   Every case records its frame's equality with the core's (`equality`: equal, the widest gap
 //!   in a channel, the pixels past 1/255) and each path layer's paint, box, edges and bands
@@ -65,6 +73,9 @@
 //!   draws only those of a frame's layers (its triangles and blocks kept; `none`, none);
 //!   `--per-layer` draws each layer alone (nothing else), one split lap each arm; `--scissor`
 //!   draws the count and list passes inside one rectangle. A frame drawn in part is not compared.
+//!   `--dump-layer` writes those layers (indices into the frame's) as the drawer packs the frame
+//!   drawn (`Drawer::dump_layer`): header, stops, row table, runs, and what the gradient's row
+//!   lookup reads at the rows above and below the box under each bounds policy.
 //!
 //!   The cases, in this order: `b` the parity kit's orbit at frame 0 at its own size and at the
 //!   `--kit-sizes` (every step); `deep` the loop bound's tiles and lone pixels (an ordinary tile,
@@ -74,7 +85,9 @@
 //!   other kit frame at its own size and `stress` the stress streams (peel only); `piles` the same
 //!   27 path layers at 854x480 in piles of 1, 6, 14 and 27, then 27 heavier ones (combs whose
 //!   every row of 8 or more edges takes the exact coverage) in piles of 1 and 27 (split only: how
-//!   the count and list passes go with a pixel's depth at the same coverage work). Each case writes
+//!   the count and list passes go with a pixel's depth at the same coverage work); `thin` one
+//!   thin layer of a linear gradient whose box is two rows tall from an odd row, its last stop
+//!   opaque (`measure::thin_gradient`; split and the probes). Each case writes
 //!   `<case>.json`; the run writes `device.json` first and `run.json` last, and exits nonzero
 //!   when a case failed (an error that is not a refusal) or its comparison did. Past
 //!   `--deadline` no case starts; each one not drawn is named in `run.json`.
@@ -118,9 +131,9 @@ const USAGE: &str = "usage: drawer_diag shape --out <file.json> | pipes | compil
                      [--peel 1,2,4,8,16,32,0] [--official <name>=<file.xf>]... [--frames 0,50,100] \
                      [--peel-frame 50] [--size 1920x1080] [--threads 2] [--deadline <unix s>] \
                      [--expect-revision <sha>] [--expect-pin <json>] [--expect-affinity <cpus>] \
-                     [--probe empty-fragment|discard-first|iterations]... [--split-draws] \
+                     [--probe <probe step>]... [--split-draws] \
                      [--chunk-bytes <n>] [--layers <ranges>|none] [--per-layer] \
-                     [--scissor x,y,w,h]";
+                     [--scissor x,y,w,h] [--dump-layer <ranges>]";
 
 /// The longest loop of a constant trip count the shape's estimate unrolls.
 const UNROLL_MOST: u64 = 64;
@@ -143,7 +156,7 @@ const LADDER: [(u32, &str); 9] = [
     (diag::ENUM, "enumerate"),
 ];
 
-const STEPS: [&str; 10] = [
+const STEPS: [&str; 17] = [
     "split",
     "ladder",
     "wg",
@@ -154,10 +167,35 @@ const STEPS: [&str; 10] = [
     "empty-fragment",
     "discard-first",
     "iterations",
+    "gradient-c0",
+    "gradient-c1",
+    "gradient-c2",
+    "gradient-c3",
+    "gradient-c4",
+    "gradient-c5",
+    "bounds",
 ];
-/// The steps drawn only when named: each makes list pipelines of its own (`diag::Probe`).
-const PROBE_STEPS: [&str; 3] = ["empty-fragment", "discard-first", "iterations"];
-const GROUPS: [&str; 6] = ["b", "deep", "official", "kit", "stress", "piles"];
+/// The steps drawn only when named: each makes pipelines of its own (`diag::Probe`, the bounds
+/// replay).
+const PROBE_STEPS: [&str; 10] = [
+    "empty-fragment",
+    "discard-first",
+    "iterations",
+    "gradient-c0",
+    "gradient-c1",
+    "gradient-c2",
+    "gradient-c3",
+    "gradient-c4",
+    "gradient-c5",
+    "bounds",
+];
+const GROUPS: [&str; 7] = ["b", "deep", "official", "kit", "stress", "piles", "thin"];
+/// The thin case's frame: its one layer's box two rows tall from an odd row
+/// (`measure::thin_gradient`).
+const THIN_SIZE: (u32, u32) = (256, 144);
+/// The gradient cuts whose frames are compared with the arm's own and the core's: the whole
+/// path, and the whole behind the row's bound (`diag::GRADIENT_CUTS`).
+const WHOLE_CUTS: [usize; 2] = [4, 5];
 
 fn main() {
     if let Err(e) = run() {
@@ -728,6 +766,9 @@ struct WarmOptions {
     layers: Option<Vec<usize>>,
     per_layer: bool,
     scissor: Option<[u32; 4]>,
+    /// These layers (indices into the frame's) dumped as the drawer packs the frame drawn
+    /// (`Drawer::dump_layer`).
+    dump_layers: Vec<usize>,
     /// The split laps' passes' draws stamped apart (`Tuning::split_draws`), each producer's
     /// chunk cut at these bytes (`Tuning::chunk_bytes`).
     split_draws: bool,
@@ -765,6 +806,7 @@ fn warm_options(args: &[String]) -> Result<WarmOptions, String> {
         layers: None,
         per_layer: false,
         scissor: None,
+        dump_layers: Vec::new(),
         split_draws: false,
         chunk_bytes: None,
     };
@@ -870,6 +912,7 @@ fn warm_options(args: &[String]) -> Result<WarmOptions, String> {
                 )
             }
             "--scissor" => o.scissor = Some(rect(&value(args, &mut i, &flag)?)?),
+            "--dump-layer" => o.dump_layers = layer_set(&value(args, &mut i, &flag)?)?,
             other => return Err(format!("warm: unknown argument {other}\n{USAGE}")),
         }
         i += 1;
@@ -1080,6 +1123,161 @@ fn probe_laps(
     let laps = split_laps(drawer, data, reps, tuning);
     drawer.set_probe(None, 0);
     Ok(json!(laps?))
+}
+
+/// `reps` split laps with gradient cut `cut`'s list pipelines (`diag::Probe::Gradient`); with
+/// `own`, one more draw, its frame against the arm's own and, with `core`, the core's.
+fn gradient_laps(
+    drawer: &mut Drawer,
+    data: &PreparedData,
+    reps: usize,
+    tuning: Tuning,
+    cut: usize,
+    own: Option<&[u8]>,
+    core: Option<&[u8]>,
+) -> Value {
+    drawer.set_probe(Some(diag::Probe::Gradient(cut as u8)), 0);
+    let laps = split_laps(drawer, data, reps, tuning);
+    let frame = own.map(|_| drawer.draw_data(data));
+    drawer.set_probe(None, 0);
+    let mut out = match laps {
+        Ok(laps) => json!({"cut": cut, "what": diag::GRADIENT_CUTS[cut], "laps": laps}),
+        Err(e) => return json!({"cut": cut, "error": e}),
+    };
+    match (frame, own) {
+        (Some(Ok(d)), Some(own)) => {
+            out["same_frame"] = json!(d.rgba == own);
+            if let Some(core) = core {
+                out["equality"] = equality(&d.rgba, core);
+            }
+        }
+        (Some(Err(e)), _) => out["frame_error"] = json!(e.to_string()),
+        _ => {}
+    }
+    out
+}
+
+/// The bounds replay (`Drawer::replay_bounds`) of the frame's layers in each arm, with the
+/// drawer's gradient path (cut 4) and behind the row's bound (cut 5): per arm and cut each layer
+/// whose replay read anything outside its own words, and the totals; and what breaks the bound
+/// the cut 5 module is to hold (a pixel reading outside its layer), one line each.
+fn bounds_replay(
+    drawer: &mut Drawer,
+    data: &PreparedData,
+    arms: &[Arm],
+    kept: Option<&[usize]>,
+) -> Result<(Value, Vec<String>), String> {
+    let mut out = serde_json::Map::new();
+    let mut broken = Vec::new();
+    for &arm in arms {
+        drawer.set_arm(arm);
+        let mut cuts = serde_json::Map::new();
+        for cut in WHOLE_CUTS {
+            let t = Instant::now();
+            let layers = drawer
+                .replay_bounds(data, cut, None)
+                .map_err(|e| format!("the bounds replay ({}, cut {cut}): {e}", arm_name(arm)))?;
+            let frame_layer = |k: usize| kept.map_or(k, |keep| keep[k]);
+            let total = |f: fn(&diag::LayerBounds) -> u32| -> u64 {
+                layers.iter().map(|l| u64::from(f(l))).sum()
+            };
+            let offending: Vec<Value> = layers
+                .iter()
+                .filter(|l| l.row_past + l.stray + l.past_chunk > 0)
+                .map(|l| {
+                    json!({"layer": frame_layer(l.layer), "box": l.bbox, "paint": l.paint,
+                           "pixels": l.pixels, "row_past": l.row_past, "stray": l.stray,
+                           "past_chunk": l.past_chunk, "reads_most": l.reads_most,
+                           "reads_at": l.reads_at,
+                           "pixels_kept": l.offending.iter().map(|p| json!({
+                               "x": p[0], "y": p[1], "reads": p[2], "stray": p[3],
+                               "first_stray": p[4], "past_chunk": p[5], "row_past": p[6],
+                           })).collect::<Vec<_>>()})
+                })
+                .collect();
+            let most = layers.iter().max_by_key(|l| l.reads_most);
+            if cut == 5 {
+                for l in layers.iter().filter(|l| l.row_past + l.stray + l.past_chunk > 0) {
+                    broken.push(format!(
+                        "the bounds replay ({}): layer {} read outside its words behind the \
+                         row's bound ({} row, {} stray, {} past the chunk of {} pixels)",
+                        arm_name(arm),
+                        frame_layer(l.layer),
+                        l.row_past,
+                        l.stray,
+                        l.past_chunk,
+                        l.pixels
+                    ));
+                }
+            }
+            cuts.insert(
+                format!("c{cut}"),
+                json!({
+                    "wall_s": secs(t.elapsed()), "layers": layers.len(),
+                    "pixels": total(|l| l.pixels), "row_past": total(|l| l.row_past),
+                    "stray": total(|l| l.stray), "past_chunk": total(|l| l.past_chunk),
+                    "reads_most": most.map(|l| json!({"reads": l.reads_most, "at": l.reads_at,
+                                                      "layer": frame_layer(l.layer)})),
+                    "offending": offending,
+                }),
+            );
+        }
+        out.insert(arm_name(arm).to_string(), Value::Object(cuts));
+    }
+    drawer.set_arm(Arm::Exact);
+    Ok((Value::Object(out), broken))
+}
+
+/// A layer's dump (`diag::LayerDump`), `layer` its index in the frame.
+fn dump_json(d: &diag::LayerDump, layer: usize) -> Value {
+    let h = &d.header;
+    let stops: Vec<Value> = d
+        .stops
+        .get(1..)
+        .unwrap_or_default()
+        .chunks(3)
+        .map(|s| {
+            json!({"position": s[0] as i32, "rgba16": [s[1] & 0xffff, s[1] >> 16, s[2] & 0xffff,
+                   s[2] >> 16], "words": s})
+        })
+        .collect();
+    let runs: Vec<Value> = d
+        .runs
+        .iter()
+        .map(|row| {
+            json!(row
+                .iter()
+                .map(|r| json!({
+                    "start": r[0], "t": (u64::from(r[1]) | u64::from(r[2]) << 32) as i64,
+                    "step_words": [r[3], r[4], r[5]],
+                }))
+                .collect::<Vec<_>>())
+        })
+        .collect();
+    let outside: Vec<Value> = d
+        .outside
+        .iter()
+        .map(|o| {
+            json!({
+                "row": o.row,
+                "reads": o.reads.iter().map(|(i, v)| json!({"index": i, "word": v}))
+                    .collect::<Vec<_>>(),
+                "policies": o.policies.iter().map(|p| json!({
+                    "policy": p.policy, "first": p.first, "count": p.count, "at": p.at,
+                    "at_in_chunk": p.at_in_chunk, "scans": p.scans,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({
+        "layer": layer, "drawn_as": d.layer, "chunk": d.chunk, "chunk_words": d.chunk_words,
+        "last_word": d.last_word, "header_at": d.header_at, "header": h,
+        "box": [h[0] & 0xffff, h[0] >> 16, h[1] & 0xffff, h[1] >> 16],
+        "kind": h[2] & 255, "opaque": (h[2] >> 8) & 255, "colour": h[3], "paint": h[4],
+        "runs_block": h[5], "band0": h[6], "bands": h[7], "bands_list": h[8], "edges": h[9],
+        "entries": h[10], "data": d.data, "stop_count": d.stops.first(), "stops": stops,
+        "rows": d.rows, "runs": runs, "outside": outside,
+    })
 }
 
 /// One stream state at one size, and the steps it is drawn for.
@@ -1299,6 +1497,13 @@ impl Warm {
         match self.case_inner(&case) {
             Ok((mut record, sides)) => {
                 record["case_wall_s"] = json!(secs(started.elapsed()));
+                if let Some(broken) = record["bounds_broken"].as_array() {
+                    for b in broken {
+                        let what = b.as_str().unwrap_or_default();
+                        eprintln!("case {name}: BOUND: {what}");
+                        self.failures.push(format!("{name}: {what}"));
+                    }
+                }
                 self.finish(&name, record, &sides)
             }
             Err(e) => {
@@ -1371,6 +1576,11 @@ impl Warm {
             case.baseline && self.step("baseline"),
         );
         let iterations = split && self.step("iterations");
+        let bounds = self.step("bounds");
+        let gradient_cuts: Vec<usize> = (0..diag::GRADIENT_CUTS.len())
+            .filter(|c| split && self.step(&format!("gradient-c{c}")))
+            .collect();
+        let dump_layers = self.o.dump_layers.clone();
         let probes: Vec<(&str, diag::Probe)> = [
             ("empty_fragment", "empty-fragment", diag::Probe::EmptyFragment),
             ("discard_first", "discard-first", diag::Probe::DiscardFirst),
@@ -1435,7 +1645,29 @@ impl Warm {
             write_bytes(&file("drawer.rgba"), &s0.rgba)?;
             sides.push("drawer".into());
         }
+        let core_rgba = (whole && gradient_cuts.iter().any(|c| WHOLE_CUTS.contains(c)))
+            .then(|| rendered.rgba.clone());
         drop(rendered);
+        if !dump_layers.is_empty() {
+            record["dump"] = json!(
+                dump_layers
+                    .iter()
+                    .map(|&n| {
+                        let drawn = kept.as_ref().map_or(Some(n), |keep| {
+                            keep.iter().position(|&k| k == n)
+                        });
+                        match drawn {
+                            None => json!({"layer": n, "error": "not among the layers drawn"}),
+                            Some(at) => match drawer.dump_layer(&data, at) {
+                                Ok(d) => dump_json(&d, n),
+                                Err(e) => json!({"layer": n, "error": e.to_string()}),
+                            },
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            );
+            record["dump_policy"] = json!(diag::BOUNDS_POLICY);
+        }
 
         if split {
             let mut out = serde_json::Map::new();
@@ -1459,6 +1691,13 @@ impl Warm {
                         Ok(laps) => laps,
                         Err(e) => json!({"error": e}),
                     };
+                }
+                for &cut in &gradient_cuts {
+                    let own = arm_frame.as_deref().unwrap_or(s0.rgba.as_slice());
+                    let compared = WHOLE_CUTS.contains(&cut).then_some(own);
+                    let core = compared.and(core_rgba.as_deref());
+                    entry[format!("gradient_c{cut}")] =
+                        gradient_laps(drawer, &data, reps, tuning, cut, compared, core);
                 }
                 if iterations {
                     let own = arm_frame.as_deref().unwrap_or(s0.rgba.as_slice());
@@ -1571,6 +1810,11 @@ impl Warm {
                 Ok(r) => baseline_json(&r),
                 Err(e) => return Err(format!("the baseline: {e}")),
             };
+        }
+        if bounds {
+            let (out, broken) = bounds_replay(drawer, &data, &arms, kept.as_deref())?;
+            record["bounds"] = out;
+            record["bounds_broken"] = json!(broken);
         }
         record["sides"] = json!(sides);
         Ok((record, sides))
@@ -2187,6 +2431,17 @@ fn warm_command(args: &[String]) -> Result<(), String> {
         }
     }
 
+    // thin: one thin layer of a linear gradient, its box two rows tall from an odd row (every
+    // quad touching it holds pixels above and below it), at its own size.
+    if groups.contains("thin") {
+        let (w, h) = THIN_SIZE;
+        let stream = measure::thin_gradient(w, h)?;
+        let mut c = case("thin-gradient".into(), "thin", stream, (w, h), false, false);
+        c.split = true;
+        c.peel = false;
+        warm.case(c)?;
+    }
+
     write_json(
         &warm.o.out.join("run.json"),
         &json!({"run": id, "written": warm.written, "skipped": warm.skipped,
@@ -2340,12 +2595,109 @@ fn fs() -> @location(0) vec4<u32> {
         }
         validated(&diag::discard_first_lists()).expect("discard-first");
         validated(&diag::empty_fragment_lists()).expect("empty fragment");
+        for cut in 0..diag::GRADIENT_CUTS.len() {
+            validated(&diag::gradient_cut_lists(cut))
+                .unwrap_or_else(|e| panic!("gradient cut {cut}: {e}"));
+        }
+        for cut in WHOLE_CUTS {
+            validated(&diag::bounds_lists(cut)).unwrap_or_else(|e| panic!("bounds {cut}: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_gradient_cut_redirects_layer_colour_s_one_call_and_the_bound_guards_the_fifth() {
+        for cut in 0..diag::GRADIENT_CUTS.len() {
+            let source = diag::gradient_cut_lists(cut);
+            assert_eq!(source.matches("gradient_cut(chunk[h + 4u]").count(), 1, "cut {cut}");
+            assert_eq!(source.matches("gradient_colour(chunk[").count(), 0, "cut {cut}");
+            assert_eq!(source.contains(diag::ROW_GUARD), cut == 5, "cut {cut}");
+        }
+    }
+
+    #[test]
+    fn every_read_of_the_chunk_becomes_a_checked_call_comments_and_other_names_kept() {
+        let text = "let a = chunk[chunk[i] + 1u]; // chunk[x] [y\nb[chunk[j]] = xchunk[2];\n";
+        assert_eq!(
+            diag::chunk_reads_called(text),
+            "let a = chunk_read(chunk_read(i) + 1u); // chunk[x] [y\nb[chunk_read(j)] = \
+             xchunk[2];\n"
+        );
+        let source = diag::bounds_lists(5);
+        let body = &source[..source.find("// The bounds replay (bench only)").expect("postlude")];
+        assert!(!body.contains("chunk["), "a read left unchecked");
+        assert_eq!(source.matches("bnd_row(row, rows);").count(), 1);
+    }
+
+    #[test]
+    fn a_helper_s_pixels_are_those_outside_the_box_of_the_quads_that_touch_it() {
+        // One column at x 1, rows 1 and 2: quads (0, 0) and (0, 2).
+        let mut h = diag::halo([1, 1, 2, 3]);
+        h.sort_unstable();
+        assert_eq!(h, vec![[0, 0], [0, 1], [0, 2], [0, 3], [1, 0], [1, 3]]);
+        // Even sides: no pixel outside the box.
+        assert!(diag::halo([2, 4, 6, 8]).is_empty());
+    }
+
+    #[test]
+    fn the_run_scan_s_comparisons_follow_its_reads_their_wrap_and_the_policy_past_the_chunk() {
+        let mut words = vec![0u32; 12];
+        words[0] = 5;
+        words[6] = 9;
+        // Reads 5, 9, then past the chunk: 0 (robust) or 20 (restricted to a last word of 20).
+        assert_eq!(
+            diag::scan_runs(&words, 0, 5, 0, (0, 30)),
+            vec![[0, 4, 1], [5, 8, 2], [9, 30, 5]]
+        );
+        assert_eq!(
+            diag::scan_runs(&words, 0, 5, 20, (0, 30)),
+            vec![[0, 4, 1], [5, 8, 2], [9, 19, 3], [20, 30, 5]]
+        );
+        // From six words below the index's wrap: past the chunk first, then words 0 and 6.
+        assert_eq!(
+            diag::scan_runs(&words, u32::MAX - 5, 1 << 20, 0, (0, 30)),
+            vec![[0, 4, 2], [5, 8, 3], [9, 30, 1 << 20]]
+        );
+        // A count of none: no comparison past it.
+        assert_eq!(diag::scan_runs(&words, 0, 1, 0, (6, 7)), vec![[6, 7, 1]]);
+    }
+
+    /// The thin layer (`measure::thin_gradient`) replayed at its quads' pixels outside its box on
+    /// the device the tests run on: the drawer's gradient path reads its row table past its rows
+    /// there; behind the row's bound no pixel reads a word outside its layer's, in either arm.
+    #[test]
+    fn behind_the_row_s_bound_no_helper_pixel_of_a_thin_gradient_reads_outside_its_layer() {
+        let (w, h) = THIN_SIZE;
+        let stream = measure::thin_gradient(w, h).expect("the thin layer's stream");
+        let data = stream.prepared(w, h).expect("the core's preparation").export();
+        assert_eq!(data.layers.len(), 1, "one path layer");
+        let l = &data.layers[0];
+        let stops = &data.gradients[l.paint_index as usize].stops;
+        let last = &data.gradient_stops[stops[1] as usize - 1];
+        println!("thin layer: box {:?}, last stop {:?}", l.bbox, last.colour);
+        assert_eq!(l.paint, 1, "a linear gradient");
+        assert_eq!((l.bbox[1] % 2, l.bbox[3] - l.bbox[1]), (1, 2), "box {:?}", l.bbox);
+        assert_eq!(last.colour[3], u16::MAX, "an opaque last stop");
+        let mut drawer = Drawer::open_timed(true, w, h).expect("a drawer on the software door");
+        let dump = drawer.dump_layer(&data, 0).expect("the dump");
+        println!("thin layer: outside its rows {:?}", dump.outside);
+        for arm in [Arm::Exact, Arm::Approximate] {
+            drawer.set_arm(arm);
+            let shipped = drawer.replay_bounds(&data, 4, None).expect("the drawer's path");
+            let bounded = drawer.replay_bounds(&data, 5, None).expect("behind the bound");
+            println!("thin layer ({}): drawer's path {:?}", arm_name(arm), shipped[0]);
+            println!("thin layer ({}): behind the bound {:?}", arm_name(arm), bounded[0]);
+            let halo = diag::halo(l.bbox).len() as u32;
+            assert_eq!((shipped[0].pixels, bounded[0].pixels), (halo, halo));
+            assert!(shipped[0].row_past > 0, "the rows above and below reach the row table");
+            let b = &bounded[0];
+            assert_eq!((b.row_past, b.stray, b.past_chunk), (0, 0, 0), "{b:?}");
+        }
     }
 
     #[test]
     fn the_drawer_s_own_module_carries_no_probe() {
         assert!(diag::files_are_the_drawers());
-        for probe in ["ctr", "_empty", "0xfffffffeu"] {
+        for probe in ["ctr", "_empty", "0xfffffffeu", "gradient_cut", "bnd_", "chunk_read"] {
             assert!(!arachne_gpu::drawer::diag::LIST_FILES
                 .iter()
                 .any(|(_, text)| text.contains(probe)), "{probe}");
@@ -2521,5 +2873,9 @@ fn fs() -> @location(0) vec4<u32> {
         assert!(o.split_draws);
         assert_eq!(o.chunk_bytes, Some(4096));
         assert!(warm_options(&args(&["--probe", "split"])).is_err());
+        let o = warm_options(&args(&["--probe", "gradient-c5", "--dump-layer", "16,0"]))
+            .expect("options");
+        assert!(o.steps.contains("gradient-c5") && !o.steps.contains("gradient-c4"));
+        assert_eq!(o.dump_layers, vec![0, 16]);
     }
 }
