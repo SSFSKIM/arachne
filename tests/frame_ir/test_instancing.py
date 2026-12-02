@@ -37,6 +37,7 @@ from arachne.frame_ir.affine import RECONSTRUCTION, placed
 from arachne.frame_ir.extract import FrameStream, batching
 from arachne.frame_ir.instancing import SLOT_BASE, Instancing
 from arachne.frame_ir.xf import Delta, Record, Shape, StreamState
+from tests.helpers.parity import assert_within_parity_tolerance
 
 SMALL = {"pixel_width": 192, "pixel_height": 108}
 
@@ -256,10 +257,7 @@ def test_a_factored_arrow_field_draws_within_the_parity_tolerance_of_its_leaves(
         outlines = painter.outlines()
     assert tally["factored"] == 2 * len(field.submobjects)
     for a, b in zip(on, off, strict=True):
-        off_by = np.abs(a.astype(int) - b.astype(int)).max(axis=-1)
-        # The coverage resolve's bound, two levels, at a few edge pixels.
-        assert off_by.max() <= 2, off_by.max()
-        assert (off_by > 0).mean() < 0.01
+        assert_within_parity_tolerance(a, b)
     # Cairo reads the members as the core placed them.
     assert len(outlines) == 2 * len(field.submobjects)
 
