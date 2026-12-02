@@ -31,8 +31,9 @@ use crate::device::{self, Door};
 
 /// `fs_diag`'s codes (`diag/diag.wgsl`): the resolve cut after its first steps, its list, its
 /// `setup`, its `orders` but their last step, `pair_orders`; the whole resolve; the 64-bit tier
-/// replaced by 32 bits; no pair decided by depth; a peel of the nearest K at each order point;
-/// the pairs' bare enumeration.
+/// replaced by 32 bits; no pair decided by depth; a peel of the nearest K at each order point
+/// (by the planes in 32 bits, or with [`OWN`] by the core's own 64-bit depths); the pairs' bare
+/// enumeration.
 pub const PROLOGUE: u32 = 1;
 pub const LIST: u32 = 2;
 pub const SETUP: u32 = 3;
@@ -43,6 +44,8 @@ pub const F32: u32 = 7;
 pub const FLAT: u32 = 8;
 pub const PEEL: u32 = 9;
 pub const ENUM: u32 = 10;
+/// With [`PEEL`]'s argument: order by the core's own 64-bit depths, not the planes in 32 bits.
+pub const OWN: u32 = 0x10000;
 /// `cs_diag_wg`: the resolve as a compute pass, a workgroup a pixel, its pairs a row a lane.
 pub const WORKGROUP: u32 = 100;
 

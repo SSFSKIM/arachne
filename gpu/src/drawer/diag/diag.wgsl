@@ -16,9 +16,12 @@
 //   read or flat test, and a relation the 32-bit tier leaves open decided by its 32-bit planes;
 // - DG_FLAT (timing only): DG_FULL with no pair decided by depth: the pixel taken as flat (paint
 //   order for every pair, `pair_orders`' own flat path), then `resolve`;
-// - DG_PEEL (not the core's order): each order point's K nearest covering fragments by their
-//   planes read in 32 bits at the point (`P.wy0` = K, 0 for all of them), the later drawn first
-//   where two read one depth, composited back to front and averaged as `composite_samples` does;
+// - DG_PEEL (not the core's order): each order point's K nearest covering fragments (`P.wy0`'s
+//   low 16 bits = K, 0 for all of them), the later drawn first where two read one depth,
+//   composited back to front and averaged as `composite_samples` does; nearest by their planes read
+//   in 32 bits at the point, or, with bit 16 of `P.wy0` (DG_OWN), by the core's own depths there
+//   (`setup`, every fragment's 64-bit depths read, `strokes_on_own_fills`: a curve's along its
+//   curve, a fringe's at its outline, a stroke's its fill's where it takes it);
 // - DG_ENUM (timing only): DG_LIST and the pairs' loop over the order points both cover, with no
 //   relation read: the bare enumeration.
 //
@@ -39,6 +42,7 @@ const DG_F32: u32 = 7u;
 const DG_FLAT: u32 = 8u;
 const DG_PEEL: u32 = 9u;
 const DG_ENUM: u32 = 10u;
+const DG_OWN: u32 = 0x10000u;
 
 // `fs_resolve`'s first steps for the pixel at (x, y): 0 drawn by this batch (`fbase`, `pxu`,
 // `pyu` set), 1 not this batch's or empty, 2 refused (the bound, the slots), reported.
@@ -346,8 +350,17 @@ fn dg_depth32(i: u32, k: u32) -> f32 {
     return pl.x + pl.y * x + pl.z * y;
 }
 
-// `a` before `b` in DG_PEEL's order at `k`: the nearer, then the later drawn.
-fn dg_peel_before(a: u32, b: u32, k: u32) -> bool {
+// `a` before `b` in DG_PEEL's order at `k`: the nearer, then the later drawn; with `own`, by the
+// core's own 64-bit depths.
+fn dg_peel_before(a: u32, b: u32, k: u32, own: bool) -> bool {
+    if (own) {
+        let oa = own_depth(a, k);
+        let ob = own_depth(b, k);
+        if (!d_eq(oa, ob)) {
+            return d_lt(oa, ob);
+        }
+        return painted(a, b) == 0u;
+    }
     let da = bitcast<f32>(work[P.scratch_at + depth_word(a, k)]);
     let db = bitcast<f32>(work[P.scratch_at + depth_word(b, k)]);
     if (da != db) {
@@ -358,11 +371,23 @@ fn dg_peel_before(a: u32, b: u32, k: u32) -> bool {
 
 // DG_PEEL: at each order point its `keep` nearest covering fragments (0: all), back to front over
 // the background; the pixel the mean of its order points.
-fn dg_peel(bg: vec4<u32>, keep: u32) -> vec4<u32> {
-    for (var i = 0u; i < n; i++) {
-        for (var k = 0u; k < 16u; k++) {
-            if (covers(i, k)) {
-                work[P.scratch_at + depth_word(i, k)] = bitcast<u32>(dg_depth32(i, k));
+fn dg_peel(bg: vec4<u32>, arg: u32) -> vec4<u32> {
+    let keep = arg & 0xffffu;
+    let own = (arg & DG_OWN) != 0u;
+    if (own) {
+        if (n > 1u) {
+            setup();
+            for (var i = 0u; i < n; i++) {
+                dg_read_depths(i);
+            }
+            strokes_on_own_fills();
+        }
+    } else {
+        for (var i = 0u; i < n; i++) {
+            for (var k = 0u; k < 16u; k++) {
+                if (covers(i, k)) {
+                    work[P.scratch_at + depth_word(i, k)] = bitcast<u32>(dg_depth32(i, k));
+                }
             }
         }
     }
@@ -383,7 +408,7 @@ fn dg_peel(bg: vec4<u32>, keep: u32) -> vec4<u32> {
         for (var r = 0u; r < lim; r++) {
             var best = r;
             for (var q = r + 1u; q < m; q++) {
-                if (dg_peel_before(lane(RK_IN, q), lane(RK_IN, best), k)) {
+                if (dg_peel_before(lane(RK_IN, q), lane(RK_IN, best), k, own)) {
                     best = q;
                 }
             }

@@ -128,18 +128,18 @@ def ladder_steps(ladder: dict) -> dict:
 
 
 def _peel_key(side: str) -> tuple[int, int]:
-    return (1, 0) if side == "peel-all" else (0, int(side.split("-")[1]))
+    k = side.rpartition("-")[2]
+    return (1, 0) if k == "all" else (0, int(k))
 
 
-def choose_k(verdicts: dict[str, dict[str, str]]) -> dict:
-    """The least K whose peel no case blocks at, of the cases that drew a peel; each peel's
-    blocking cases.
+def choose_k(verdicts: dict[str, dict[str, str]], family: str = "peel") -> dict:
+    """The least K whose peel of `family` (``peel``: by the planes in 32 bits; ``peel64``: by the
+    core's own depths) no case blocks at, of the cases that drew one; each peel's blocking cases.
     """
-    peeled = {
-        c: v for c, v in verdicts.items() if any(s.startswith("peel-") for s in v)
-    }
+    prefix = f"{family}-"
+    peeled = {c: v for c, v in verdicts.items() if any(s.startswith(prefix) for s in v)}
     sides = sorted(
-        {s for v in peeled.values() for s in v if s.startswith("peel-")}, key=_peel_key
+        {s for v in peeled.values() for s in v if s.startswith(prefix)}, key=_peel_key
     )
     blocking = {
         s: sorted(c for c, v in peeled.items() if v.get(s) == "block") for s in sides
@@ -148,16 +148,17 @@ def choose_k(verdicts: dict[str, dict[str, str]]) -> dict:
         (
             s
             for s in sides
-            if s != "peel-all"
+            if not s.endswith("-all")
             and not blocking[s]
             and all(s in v for v in peeled.values())
         ),
         None,
     )
     return {
+        "family": family,
         "order": sides,
         "blocking": blocking,
-        "k": int(k.split("-")[1]) if k else None,
+        "k": int(k.rpartition("-")[2]) if k else None,
         "cases": len(peeled),
     }
 
@@ -436,7 +437,11 @@ def summarize(
                 },
                 "cost": cost,
             }
-    measure["peel"] = {**choose_k(verdicts), "cases_table": peel_rows}
+    measure["peel"] = {
+        **choose_k(verdicts, "peel"),
+        "peel64": choose_k(verdicts, "peel64"),
+        "cases_table": peel_rows,
+    }
     measure["peel"]["drawer_blocks"] = sorted(
         c for c, v in verdicts.items() if v.get("drawer") == "block"
     )
@@ -622,44 +627,62 @@ def markdown(measure: dict) -> str:
         out.append("")
     peel = measure.get("peel")
     if peel and peel.get("cases"):
+        families = [
+            peel,
+            peel.get("peel64") or {"family": "peel64", "order": [], "blocking": {}},
+        ]
         out.append(
             f"### F(ii). Peels against the core, XJ's cross comparison ({label})"
         )
         out.append("")
         out.append(
-            f"K = {peel['k']} (the least peel no case blocks at, of {peel['cases']} cases); "
-            f"the drawer's own frame blocks in: {peel['drawer_blocks'] or 'none'}"
+            f"The drawer's own frame blocks in: {peel['drawer_blocks'] or 'none'}"
         )
         out.append("")
-        out.append("| peel | blocking cases |")
-        out.append("|---|---|")
-        out.extend(
-            f"| {side} | {', '.join(peel['blocking'][side]) or 'none'} |"
-            for side in peel["order"]
-        )
-        out.append("")
-        sides = ["drawer"] + peel["order"]
+        for fam in families:
+            if not fam["order"]:
+                continue
+            what = (
+                "by the planes read in 32 bits"
+                if fam["family"] == "peel"
+                else "by the core's own 64-bit depths"
+            )
+            out.append(
+                f"{fam['family']} ({what}): K = {fam['k']}, the least peel no case blocks at, of "
+                f"{fam.get('cases')} cases"
+            )
+            out.append("")
+            out.append("| peel | blocking cases |")
+            out.append("|---|---|")
+            out.extend(
+                f"| {side} | {', '.join(fam['blocking'][side]) or 'none'} |"
+                for side in fam["order"]
+            )
+            out.append("")
+        every = [side for fam in families for side in fam["order"]]
+        sides = ["drawer", *every]
         out.append("| case | deepest | " + " | ".join(sides) + " |")
         out.append("|---|---|" + "---|" * len(sides))
         for name, row in peel["cases_table"].items():
             cells = []
-            for s in sides:
-                v = row["verdicts"].get(s)
+            for side in sides:
+                v = row["verdicts"].get(side)
                 if v is None:
                     cells.append("")
                     continue
-                cells.append(
-                    f"{v} ({row['widest'].get(s)}; {','.join(row['codes'].get(s) or [])})"
-                )
+                codes = ",".join(row["codes"].get(side) or [])
+                cells.append(f"{v} ({row['widest'].get(side)}; {codes})")
             out.append(f"| {name} | {row['deepest']} | " + " | ".join(cells) + " |")
         out.append("")
-        last = peel["order"][-1] if peel["order"] else None
-        where = [
-            (name, row["where"][last])
-            for name, row in peel["cases_table"].items()
-            if last and last in row.get("where", {})
-        ]
-        if where:
+        for fam in families:
+            last = fam["order"][-1] if fam["order"] else None
+            where = [
+                (name, row["where"][last])
+                for name, row in peel["cases_table"].items()
+                if last and last in row.get("where", {})
+            ]
+            if not where:
+                continue
             out.append(
                 f"Where {last} still blocks (findings: object, box; the largest clusters):"
             )
@@ -683,17 +706,16 @@ def markdown(measure: dict) -> str:
         if costed:
             out.append(f"Peel cost, the resolve passes (ms, {label}):")
             out.append("")
-            out.append("| case | " + " | ".join(peel["order"]) + " |")
-            out.append("|---|" + "---|" * len(peel["order"]))
-            for name, r in costed.items():
-                out.append(
-                    f"| {name} | "
-                    + " | ".join(
-                        _ms((r["cost"].get(s) or {}).get("resolve_s"))
-                        for s in peel["order"]
-                    )
-                    + " |"
+            out.append("| case | " + " | ".join(every) + " |")
+            out.append("|---|" + "---|" * len(every))
+            out.extend(
+                f"| {name} | "
+                + " | ".join(
+                    _ms((r["cost"].get(side) or {}).get("resolve_s")) for side in every
                 )
+                + " |"
+                for name, r in costed.items()
+            )
             out.append("")
     if measure.get("baseline"):
         out.append(

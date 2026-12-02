@@ -1174,21 +1174,26 @@ impl Warm {
 
         if peel {
             let mut out = serde_json::Map::new();
-            for &keep in &keeps {
-                drawer.set_diag(Some((diag::PEEL, keep)));
-                let (first_s, d) = timed_draw(drawer, &data, "a peel")?;
-                let side = if keep == 0 {
-                    "peel-all".to_string()
-                } else {
-                    format!("peel-{keep}")
-                };
-                write_bytes(&file(&format!("{side}.rgba")), &d.rgba)?;
-                let mut entry = json!({"keep": keep, "first_s": first_s});
-                if case.split {
-                    entry["split"] = json!(split_laps(drawer, &data, 1)?);
+            // Each K ordered by the planes read in 32 bits (`peel-K`), then by the core's own
+            // 64-bit depths (`peel64-K`).
+            let families = [("peel", 0u32), ("peel64", diag::OWN)];
+            for (family, flag) in families {
+                for &keep in &keeps {
+                    drawer.set_diag(Some((diag::PEEL, keep | flag)));
+                    let (first_s, d) = timed_draw(drawer, &data, "a peel")?;
+                    let side = if keep == 0 {
+                        format!("{family}-all")
+                    } else {
+                        format!("{family}-{keep}")
+                    };
+                    write_bytes(&file(&format!("{side}.rgba")), &d.rgba)?;
+                    let mut entry = json!({"keep": keep, "first_s": first_s});
+                    if case.split {
+                        entry["split"] = json!(split_laps(drawer, &data, 1)?);
+                    }
+                    out.insert(side.clone(), entry);
+                    sides.push(side);
                 }
-                out.insert(side.clone(), entry);
-                sides.push(side);
             }
             drawer.set_diag(None);
             record["peel"] = Value::Object(out);

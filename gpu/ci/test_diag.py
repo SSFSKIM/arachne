@@ -95,6 +95,11 @@ def test_k_is_the_least_peel_no_case_blocks_at():
     assert found["blocking"]["peel-all"] == ["deep-b"]
     assert found["order"] == ["peel-1", "peel-4", "peel-8", "peel-all"]
     assert summary.choose_k({"x": {"peel-1": "block"}})["k"] is None
+    # The family read by the core's own depths, apart from the planes' family.
+    both = {"c": {"peel-1": "block", "peel64-1": "pass", "peel64-all": "pass"}}
+    assert summary.choose_k(both)["k"] is None
+    assert summary.choose_k(both, "peel64")["k"] == 1
+    assert summary.choose_k(both, "peel64")["order"] == ["peel64-1", "peel64-all"]
 
 
 def test_the_compile_contrasts_are_ratios_of_whole_compiles():
