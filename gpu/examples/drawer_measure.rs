@@ -2181,19 +2181,50 @@ pub(crate) const PILE_LAYERS: u32 = 27;
 #[allow(dead_code)]
 const PILE_HALF: f64 = 32.0;
 
-/// Path layers in piles, the shape of a frame whose path pixels lie deep: [`PILE_LAYERS`]
-/// see-through squares of [`PILE_HALF`] pixels' half side, turned so that every side is slanted
-/// (its pixels take the exact coverage), `pile` to a pile, each square of a pile moved and turned
-/// a little from the one before. Every arrangement draws the same squares, so the coverage work
-/// is the same in each; what changes is how many layers a pixel holds: up to `pile`.
+/// A pile layer's outline in pixels about its centre: the square of [`PILE_HALF`]'s half side, or,
+/// with `teeth`, a comb: that square with `teeth - 1` slots cut 85% of its height, each as wide as
+/// a tooth, so that every row through the slots crosses `2 * teeth` sides.
 #[allow(dead_code)]
-pub(crate) fn piles(pile: u32, width: u32, height: u32) -> Result<Stream, String> {
+fn pile_outline(teeth: u32) -> Vec<[f64; 2]> {
+    let h = PILE_HALF;
+    if teeth == 0 {
+        return vec![[-h, -h], [h, -h], [h, h], [-h, h]];
+    }
+    let w = 2.0 * h / f64::from(2 * teeth - 1);
+    let cut = -h + 2.0 * h * 0.85;
+    let mut out = vec![[-h, h], [-h, -h]];
+    for k in 0..teeth {
+        let x0 = -h + 2.0 * f64::from(k) * w;
+        let x1 = x0 + w;
+        if k > 0 {
+            out.extend([[x0, cut], [x0, -h]]);
+        }
+        out.push([x1, -h]);
+        if k + 1 < teeth {
+            out.push([x1, cut]);
+        }
+    }
+    out.push([h, h]);
+    out
+}
+
+/// Path layers in piles, the shape of a frame whose path pixels lie deep: [`PILE_LAYERS`]
+/// see-through layers, each [`pile_outline`]'s square (`teeth` 0) or comb, turned so that every
+/// side is slanted (its pixels take the exact coverage), `pile` to a pile, each layer of a pile
+/// moved and turned a little from the one before. Every arrangement of one outline draws the same
+/// layers, so the coverage work is the same in each; what changes is how many layers a pixel
+/// holds: up to `pile`. A comb of 5 teeth sends nearly every pixel of its box through the exact
+/// coverage (a row of 8 or more edges), each about 1,600 soft binary64 operations, against about
+/// 500 for the square's edge pixels alone.
+#[allow(dead_code)]
+pub(crate) fn piles(pile: u32, teeth: u32, width: u32, height: u32) -> Result<Stream, String> {
     let view = flat_view(width, height, [0.0, 0.0, 0.0, 1.0]);
     let px = view.frame_width / f64::from(width);
     let count = PILE_LAYERS.div_ceil(pile);
     let cols = count.min(9);
     let rows = count.div_ceil(cols);
     let (fw, fh) = (f64::from(width), f64::from(height));
+    let outline = pile_outline(teeth);
     let mut items = Vec::new();
     for i in 0..PILE_LAYERS {
         let (p, j) = (i / pile, i % pile);
@@ -2204,12 +2235,11 @@ pub(crate) fn piles(pile: u32, width: u32, height: u32) -> Result<Stream, String
         let (ox, oy) = (cx + 0.7 * shift, cy + 0.45 * shift);
         let turn = 0.5 + 0.037 * f64::from(j);
         let (c, s) = (libm::cos(turn), libm::sin(turn));
-        let corner = |u: f64, v: f64| [(ox + c * u - s * v) * px, (oy + s * u + c * v) * px, 0.0];
-        let h = PILE_HALF;
-        let corners = [corner(-h, -h), corner(h, -h), corner(h, h), corner(-h, h)];
+        let at = |[u, v]: [f64; 2]| [(ox + c * u - s * v) * px, (oy + s * u + c * v) * px, 0.0];
+        let n = outline.len();
         let mut points = Vec::new();
-        for k in 0..4 {
-            let (a, b) = (corners[k], corners[(k + 1) % 4]);
+        for k in 0..n {
+            let (a, b) = (at(outline[k]), at(outline[(k + 1) % n]));
             let lerp = |t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, 0.0];
             points.extend([a, lerp(1.0 / 3.0), lerp(2.0 / 3.0), b]);
         }

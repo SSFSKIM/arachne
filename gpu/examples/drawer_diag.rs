@@ -54,8 +54,9 @@
 //!   `LOOP_BOUND` alone; every step but the baseline); `official` each `--official` stream's
 //!   counts at `--frames` and its `--peel-frame` drawn (split once, peel, baseline); `kit` every
 //!   other kit frame at its own size and `stress` the stress streams (peel only); `piles` the same
-//!   27 path layers at 854x480 in piles of 1, 6, 14 and 27 (split only: how the count and list
-//!   passes go with a pixel's depth at the same coverage work). Each case writes
+//!   27 path layers at 854x480 in piles of 1, 6, 14 and 27, then 27 heavier ones (combs whose
+//!   every row of 8 or more edges takes the exact coverage) in piles of 1 and 27 (split only: how
+//!   the count and list passes go with a pixel's depth at the same coverage work). Each case writes
 //!   `<case>.json`; the run writes `device.json` first and `run.json` last, and exits nonzero
 //!   when a case failed (an error that is not a refusal) or its comparison did. Past
 //!   `--deadline` no case starts; each one not drawn is named in `run.json`.
@@ -1827,12 +1828,15 @@ fn warm_command(args: &[String]) -> Result<(), String> {
             warm.case(case(format!("stress-{name}"), "stress", stream, (w, h), false, false))?;
         }
     }
-    // piles: the same path layers at 854x480 in piles of each depth, their passes alone.
+    // piles: the same path layers at 854x480 in piles of each depth, their passes alone: squares
+    // (light) in piles of 1, 6, 14 and 27, then combs of 5 teeth (heavy) in piles of 1 and 27.
     if groups.contains("piles") {
         let at = (854, 480);
-        for pile in [1, 6, 14, PILE_LAYERS] {
-            let name = format!("piles-{PILE_LAYERS}x{pile}");
-            let mut c = case(name, "piles", piles(pile, at.0, at.1)?, at, false, false);
+        let piled = [(1, 0), (6, 0), (14, 0), (PILE_LAYERS, 0), (1, 5), (PILE_LAYERS, 5)];
+        for (pile, teeth) in piled {
+            let kind = if teeth == 0 { "" } else { "heavy-" };
+            let name = format!("piles-{kind}{PILE_LAYERS}x{pile}");
+            let mut c = case(name, "piles", piles(pile, teeth, at.0, at.1)?, at, false, false);
             c.split = true;
             c.peel = false;
             warm.case(c)?;
