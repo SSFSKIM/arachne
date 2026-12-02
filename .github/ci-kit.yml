@@ -332,19 +332,45 @@ gates:
     on: [dispatch]
     run: bash gpu/ci/drawer_diag.sh wg none --steps split,wg --groups b,deep
     timeout: 360
-  # The peel by the core's depths (fs_peel64) made and drawn alone: Mesa's compiler took the
-  # frames' process down with it, so `drawer-diag` leaves that step out (`--steps`).
+  # The peel by the core's depths (fs_peel64) made and drawn alone. `drawer-diag` leaves that
+  # step out: a frames process that drew it died twice on its first case.
   - name: drawer-diag-peel64
     setup: false
     on: [dispatch]
     run: DIAG_PIPES=diag-peel64 bash gpu/ci/drawer_diag.sh compile
     timeout: 360
-  # The same peel on the kit frame alone, each draw named as it starts and ends: where the
-  # frames' process died.
-  - name: drawer-diag-peel64-kit
+  # `drawer-diag`'s frames in four jobs side by side, each short enough to finish between other
+  # sessions' runs, each draw named as it starts and ends (DIAG_TRACE): a process that dies takes
+  # only its own job's cases with it. The kit frame's passes, ladder and baseline; the deep cases'
+  # passes and ladder; the spheres' frame's passes, baseline and depths; the peel by the core's
+  # depths where a curve can hold a fragment (the kit, the stress; the spheres are meshes alone).
+  # Run by name: `ci-gate --gates drawer-diag-kit,drawer-diag-deep,drawer-diag-official,
+  # drawer-diag-peel64-frames`.
+  - name: drawer-diag-kit
     setup: false
     on: [dispatch]
     run: >-
-      DIAG_TRACE=1 bash gpu/ci/drawer_diag.sh peel64 none --steps peel64 --groups b
-      --only kit-orbit-0 --kit-sizes own
-    timeout: 120
+      DIAG_TRACE=1 DIAG_BUDGET_S=7800 bash gpu/ci/drawer_diag.sh kit none
+      --steps split,ladder,baseline --groups b
+    timeout: 150
+  - name: drawer-diag-deep
+    setup: false
+    on: [dispatch]
+    run: >-
+      DIAG_TRACE=1 DIAG_BUDGET_S=7800 bash gpu/ci/drawer_diag.sh deep none
+      --steps split,ladder --groups deep
+    timeout: 150
+  - name: drawer-diag-official
+    setup: false
+    on: [dispatch]
+    run: >-
+      DIAG_TRACE=1 DIAG_BUDGET_S=7800 bash gpu/ci/drawer_diag.sh official spheres
+      --steps split,baseline,counts --groups official
+    timeout: 150
+  - name: drawer-diag-peel64-frames
+    setup: false
+    on: [dispatch]
+    run: >-
+      DIAG_TRACE=1 DIAG_BUDGET_S=7800 bash gpu/ci/drawer_diag.sh peel64 none
+      --steps peel64 --groups b,kit,stress --kit-sizes own
+    timeout: 150

@@ -149,9 +149,9 @@ if [ "$diag" = 1 ]; then
     line=$(sed -n 's/^COMPILE //p' "$out/compile-$pipe.log" | tail -1)
     "$python" -c "$merge" "$pipe" "$code" "$before" "$(cache_bytes)" "$line" >> "$out/compile.jsonl"
   done
-  # The peel by the core's depths is a pipeline of its own whose compile has crashed Mesa's (and
-  # the whole process with it, every case after it lost): the frames draw it only where it was
-  # made and drawn alone above. A forwarded `--steps` still decides.
+  # The peel by the core's depths is a step apart: a frames process that drew it died twice on
+  # its first case on lavapipe (every case after it lost), the cause not found. The frames draw it
+  # only where its pipeline was made and drawn alone above. A forwarded `--steps` still decides.
   steps=()
   if ! "$python" - "$out/compile.jsonl" <<'EOF'
 import json

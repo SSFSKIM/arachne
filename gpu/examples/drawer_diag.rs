@@ -40,8 +40,8 @@
 //!     read in 32 bits (`peel-K`), written beside the core's frame and leaves and the drawer's own
 //!     frame for `--compare`, run as `<command> <dir> <case>` (`gpu/ci/diag_compare.py`);
 //!   - `peel64`: the same, ordered by the core's own depths (`diag::OWN`, `peel64-K`, its own
-//!     pipeline: Mesa's LLVM has crashed this process compiling it, so a run that cannot afford
-//!     that leaves this step out);
+//!     pipeline; a step apart because a process that drew it died twice on its first case, the
+//!     cause not found, while the pipeline compiles and draws alone);
 //!   - `baseline`: the frame's triangles drawn the conventional way
 //!     (`arachne_gpu::bench::baseline`), a baseline, not a proposal;
 //!   - `counts`: each official frame's per-pixel fragment counts from the drawer's count pass
