@@ -2087,7 +2087,7 @@ impl Drawer {
                         let at = run0 + 6 * j as usize;
                         std::array::from_fn(|w| words[at + w])
                     })
-                    .collect()
+                    .collect::<Vec<[u32; 6]>>()
             })
             .collect();
         let read = |i: u32| words.get(i as usize).copied();
