@@ -383,3 +383,26 @@ gates:
       DIAG_TRACE=1 DIAG_BUDGET_S=7800 bash gpu/ci/drawer_diag.sh piles none
       --steps split --groups piles --arms exact,approximate
     timeout: 150
+  # The probes of the count and list passes, on the kit frame and the piles (path layers like the
+  # deep path frames'): the split laps with each pass's draws stamped apart; the same laps with
+  # an empty fragment entry and with each entry leaving on its first line; one draw with every
+  # loop of the list module counted, the bounds the layers' loops read, the fragments by producer
+  # and by layer and the vertex stages' quads (its frame checked against the arm's own); and each
+  # layer drawn alone. The shapes validate the probes' modules before anything is drawn.
+  - name: drawer-diag-probes
+    setup: false
+    on: [dispatch]
+    run: >-
+      DIAG_TRACE=1 DIAG_BUDGET_S=7800 bash gpu/ci/drawer_diag.sh probes none
+      --steps split,empty-fragment,discard-first,iterations --groups b,piles --kit-sizes own
+      --arms exact,approximate --reps 1 --split-draws --per-layer
+    timeout: 150
+  # The kit frame without its one path layer (the ring), its triangles kept: the resolve's
+  # ladder and the counted draw's fragments by producer, beside drawer-diag-probes' kit frame.
+  - name: drawer-diag-kit-kinds
+    setup: false
+    on: [dispatch]
+    run: >-
+      DIAG_TRACE=1 DIAG_BUDGET_S=7800 bash gpu/ci/drawer_diag.sh kit-kinds none
+      --steps split,ladder,iterations --groups b --kit-sizes own --layers none --reps 1
+    timeout: 150
