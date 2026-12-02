@@ -361,6 +361,83 @@ def probe_rows(record: dict) -> dict:
     return out
 
 
+#: The gradient cuts an arm's split laps are drawn with (``drawer_diag``'s gradient-cN steps).
+GRADIENT_CUTS = [f"gradient_c{c}" for c in range(6)]
+
+
+def gradient_rows(record: dict) -> dict:
+    """Per arm and gradient cut: its count, list and resolve steps, and where its frame was
+    drawn, whether it is the arm's own and the core's.
+    """
+    out = {}
+    for arm, a in (record.get("split") or {}).items():
+        row = {}
+        for key in GRADIENT_CUTS:
+            g = a.get(key)
+            if g is None:
+                continue
+            if "error" in g:
+                row[key] = {"error": g["error"]}
+                continue
+            laps = g.get("laps") or []
+            row[key] = {
+                "what": g.get("what"),
+                "steps": {
+                    step: step_time(laps, step)
+                    for step in ("count_pass", "list", "resolve")
+                },
+                "same_frame": g.get("same_frame"),
+                "equals_core": (g.get("equality") or {}).get("equals_core"),
+                "frame_error": g.get("frame_error"),
+            }
+        if row:
+            out[arm] = row
+    return out
+
+
+def dump_rows(record: dict, runs_kept: int = 8) -> list[dict]:
+    """Each dumped layer in brief: its header, stops and rows, and at the rows above and below
+    its box what the row lookup reads and the run scan's comparisons under each policy.
+    """
+    out = []
+    for d in record.get("dump") or []:
+        if "error" in d:
+            out.append({"layer": d.get("layer"), "error": d["error"]})
+            continue
+        rows = d.get("rows") or []
+        out.append(
+            {
+                "layer": d.get("layer"),
+                "box": d.get("box"),
+                "kind": d.get("kind"),
+                "chunk": d.get("chunk"),
+                "chunk_words": d.get("chunk_words"),
+                "header_at": d.get("header_at"),
+                "data": d.get("data"),
+                "runs_block": d.get("runs_block"),
+                "stops": d.get("stops"),
+                "rows": rows[:runs_kept],
+                "row_count": len(rows),
+                "outside": [
+                    {
+                        "row": o.get("row"),
+                        "reads": o.get("reads"),
+                        "policies": [
+                            {
+                                **{k: v for k, v in p.items() if k != "scans"},
+                                "scans": (p.get("scans") or [])[:runs_kept],
+                                "scan_runs": len(p.get("scans") or []),
+                            }
+                            for p in o.get("policies") or []
+                        ],
+                    }
+                    for o in d.get("outside") or []
+                ],
+            }
+        )
+    return out
+
+
 def _load(path: Path) -> dict | None:
     try:
         return json.loads(path.read_text())
@@ -383,6 +460,9 @@ def _trim(record: dict) -> dict:
         for key in PROBES:
             if isinstance(arm.get(key), list):
                 arm[key] = laps(arm[key])
+        for key in GRADIENT_CUTS:
+            if isinstance(arm.get(key), dict) and "laps" in arm[key]:
+                arm[key]["laps"] = laps(arm[key]["laps"])
     for e in out.get("per_layer") or []:
         if isinstance(e.get("split"), list):
             e["split"] = laps(e["split"])
@@ -453,6 +533,7 @@ def summarize(
     measure["baseline"], measure["counts"] = {}, {}
     measure["equality"], measure["probes"], measure["iterations"] = {}, {}, {}
     measure["per_layer"], measure["draws"] = {}, {}
+    measure["gradient"], measure["bounds"], measure["dump"] = {}, {}, {}
     verdicts: dict[str, dict[str, str]] = {}
     peel_rows: dict[str, dict] = {}
     for name, r in records.items():
@@ -481,6 +562,16 @@ def summarize(
         probes = probe_rows(r)
         if probes:
             measure["probes"][name] = probes
+        gradient = gradient_rows(r)
+        if gradient:
+            measure["gradient"][name] = gradient
+        if r.get("bounds"):
+            measure["bounds"][name] = r["bounds"]
+        if r.get("dump"):
+            measure["dump"][name] = {
+                "layers": dump_rows(r),
+                "policy": r.get("dump_policy"),
+            }
         for arm, a in (r.get("split") or {}).items():
             if a.get("iterations"):
                 measure["iterations"].setdefault(name, {})[arm] = iteration_summary(
@@ -970,6 +1061,103 @@ def markdown(measure: dict) -> str:
                     out.append(
                         f"| {name} | {arm} | {key} | " + " | ".join(cells) + " |"
                     )
+        out.append("")
+    if measure.get("gradient"):
+        out.append(
+            f"### The gradient path cut short ({label}; ms, the count, list and resolve steps "
+            "of each arm's split laps with each cut; c4 the whole path, c5 behind the row's "
+            "bound; their frames against the arm's own and the core's)"
+        )
+        out.append("")
+        out.append(
+            "| case | arm | cut | count pass | list | resolve | arm's own frame | the core's |"
+        )
+        out.append("|---|---|---|---|---|---|---|---|")
+        for name, arms in measure["gradient"].items():
+            for arm, row in arms.items():
+                for key, g in row.items():
+                    if "error" in g:
+                        out.append(f"| {name} | {arm} | {key} | {g['error']} | | | | |")
+                        continue
+                    cells = [
+                        f"{_ms(t)} ({clock})" if clock else "—"
+                        for t, clock in (
+                            g["steps"].get(k, (None, None))
+                            for k in ("count_pass", "list", "resolve")
+                        )
+                    ]
+                    same = g.get("frame_error") or g.get("same_frame")
+                    out.append(
+                        f"| {name} | {arm} | {key} | "
+                        + " | ".join(cells)
+                        + f" | {'—' if same is None else same} | "
+                        f"{'—' if g.get('equals_core') is None else g['equals_core']} |"
+                    )
+        out.append("")
+    if measure.get("bounds"):
+        out.append(
+            f"### The bounds replay ({label}): each layer's fragment at its quads' pixels outside "
+            "its box, with the drawer's gradient path (c4) and behind the row's bound (c5); the "
+            "pixels that read the row table past its rows, a word outside their layer's, or past "
+            "the chunk"
+        )
+        out.append("")
+        out.append(
+            "| case | arm | cut | layers | pixels | row past | stray | past chunk | "
+            "most reads (layer, x, y) | offending layers |"
+        )
+        out.append("|---|---|---|---|---|---|---|---|---|---|")
+        for name, arms in measure["bounds"].items():
+            for arm, cuts in arms.items():
+                for cut, b in cuts.items():
+                    most = b.get("reads_most") or {}
+                    worst = (
+                        f"{most.get('reads')} ({most.get('layer')}, "
+                        f"{', '.join(str(v) for v in most.get('at') or [])})"
+                        if most
+                        else "—"
+                    )
+                    offending = [o.get("layer") for o in b.get("offending") or []]
+                    out.append(
+                        f"| {name} | {arm} | {cut} | {b.get('layers')} | {b.get('pixels')} | "
+                        f"{b.get('row_past')} | {b.get('stray')} | {b.get('past_chunk')} | "
+                        f"{worst} | {offending[:12] or '—'} |"
+                    )
+        out.append("")
+    if measure.get("dump"):
+        out.append(
+            f"### Layers as packed ({label}): what the gradient's row lookup reads at the rows "
+            "above (4294967295) and below (rows) the box, and its run scan's comparisons per "
+            "column under each bounds policy"
+        )
+        out.append("")
+        for name, d in measure["dump"].items():
+            for layer in d["layers"]:
+                if "error" in layer:
+                    out.append(f"- {name}, layer {layer['layer']}: {layer['error']}")
+                    continue
+                out.append(
+                    f"- {name}, layer {layer['layer']}: box {layer['box']}, kind "
+                    f"{layer['kind']}, chunk {layer['chunk']} of {layer['chunk_words']} words, "
+                    f"header at {layer['header_at']}, data {layer['data']}, runs block "
+                    f"{layer['runs_block']}, {layer['row_count']} rows {layer['rows']}, "
+                    f"stops {layer['stops']}"
+                )
+                out.extend(
+                    f"  - row {o['row']}, {pol['policy']}: reads {o['reads']}, first "
+                    f"{pol['first']}, count {pol['count']}, at {pol['at']} (in the "
+                    f"chunk: {pol['at_in_chunk']}), comparisons [x from, x to, n] "
+                    f"{pol['scans']}"
+                    + (
+                        f" (of {pol['scan_runs']} runs)"
+                        if pol["scan_runs"] > len(pol["scans"])
+                        else ""
+                    )
+                    for o in layer["outside"]
+                    for pol in o["policies"]
+                )
+            if d.get("policy"):
+                out.append(f"- {d['policy']}")
         out.append("")
     if measure.get("draws"):
         out.append(

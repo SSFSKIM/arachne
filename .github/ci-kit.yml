@@ -397,6 +397,20 @@ gates:
       --steps split,empty-fragment,discard-first,iterations --groups b,piles --kit-sizes own
       --arms exact,approximate --reps 1 --split-draws --per-layer
     timeout: 150
+  # One thin layer of a linear gradient, its box two rows tall from an odd row (every 2x2 quad
+  # touching it holds pixels above and below it, where a GPU runs helper invocations): its split
+  # laps with the drawer's gradient path and behind the row's bound, those frames checked against
+  # the arm's own and the core's; the layer as packed; and the bounds replay of its quads' pixels
+  # outside it (a read outside its words behind the bound fails the run). The tool's unit tests
+  # replay the same layer on the device and assert the bound.
+  - name: drawer-diag-thin
+    setup: false
+    on: [dispatch]
+    run: >-
+      DIAG_TRACE=1 DIAG_BUDGET_S=3600 bash gpu/ci/drawer_diag.sh thin none
+      --steps split,gradient-c4,gradient-c5,bounds --groups thin --arms exact,approximate
+      --reps 3 --split-draws --dump-layer 0
+    timeout: 90
   # The kit frame without its one path layer (the ring), its triangles kept: the resolve's
   # ladder and the counted draw's fragments by producer, beside drawer-diag-probes' kit frame.
   - name: drawer-diag-kit-kinds

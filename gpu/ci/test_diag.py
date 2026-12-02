@@ -468,3 +468,112 @@ def test_the_summary_reads_the_probes_equality_and_the_sweep(tmp_path: Path):
     assert "Without the fragment stage's work" in md
     assert "coverage.wgsl:86" in md
     assert "Each layer alone" in md
+
+
+def test_the_summary_reads_the_gradient_cuts_the_bounds_replay_and_the_dumps(
+    tmp_path: Path,
+):
+    cases = tmp_path / "cases"
+    cases.mkdir()
+    (cases / "device.json").write_text(json.dumps({"run": "r1"}))
+    (cases / "run.json").write_text(json.dumps({"run": "r1", "failures": []}))
+    slow = lap({"count_pass": (0.2, 0.1), "list": (10.2, 10.1), "resolve": (0.4, 0.4)})
+    fast = lap({"count_pass": (0.2, 0.1), "list": (0.3, 0.002), "resolve": (0.4, 0.4)})
+    bounds = {
+        "layers": 1,
+        "pixels": 324,
+        "row_past": 324,
+        "stray": 162,
+        "past_chunk": 162,
+        "reads_most": {"reads": 40, "at": [40, 72], "layer": 0},
+        "offending": [{"layer": 0, "box": [40, 73, 202, 75]}],
+    }
+    clean = {**bounds, "row_past": 0, "stray": 0, "past_chunk": 0, "offending": []}
+    record = {
+        "run": "r1",
+        "name": "thin-gradient",
+        "group": "thin",
+        "split": {
+            "approximate": {
+                "plain_s": [1.0],
+                "split": [slow],
+                "gradient_c0": {"cut": 0, "what": "a constant", "laps": [fast]},
+                "gradient_c4": {
+                    "cut": 4,
+                    "laps": [slow],
+                    "same_frame": True,
+                    "equality": {"equals_core": True},
+                },
+                "gradient_c5": {
+                    "cut": 5,
+                    "laps": [fast],
+                    "same_frame": True,
+                    "equality": {"equals_core": True},
+                },
+                "gradient_c3": {"cut": 3, "error": "lost"},
+            }
+        },
+        "bounds": {"approximate": {"c4": bounds, "c5": clean}},
+        "dump": [
+            {
+                "layer": 0,
+                "box": [40, 73, 202, 75],
+                "kind": 1,
+                "chunk": 0,
+                "chunk_words": 120,
+                "header_at": 0,
+                "data": [12, 120],
+                "runs_block": 100,
+                "stops": [{"position": 0}, {"position": 65536}],
+                "rows": [[0, 1], [1, 1]],
+                "outside": [
+                    {
+                        "row": 4294967295,
+                        "reads": [{"index": 98, "word": 1}, {"index": 99, "word": 2}],
+                        "policies": [
+                            {
+                                "policy": "robust",
+                                "first": 1,
+                                "count": 2,
+                                "at": 110,
+                                "at_in_chunk": True,
+                                "scans": [[40, 201, 2]] * 10,
+                            }
+                        ],
+                    }
+                ],
+            },
+            {"layer": 7, "error": "not among the layers drawn"},
+        ],
+        "dump_policy": "Unchecked where robustBufferAccess2",
+    }
+    (cases / "thin-gradient.json").write_text(json.dumps(record))
+    measure, failures = summary.summarize(
+        label="lavapipe", cases=cases, shape=None, compile_lines=None
+    )
+    assert failures == []
+    g = measure["gradient"]["thin-gradient"]["approximate"]
+    assert g["gradient_c4"]["steps"]["list"] == (10.1, "gpu")
+    assert g["gradient_c5"]["steps"]["list"] == (0.002, "gpu")
+    assert (g["gradient_c5"]["same_frame"], g["gradient_c5"]["equals_core"]) == (
+        True,
+        True,
+    )
+    assert g["gradient_c0"]["same_frame"] is None
+    assert g["gradient_c3"] == {"error": "lost"}
+    assert measure["bounds"]["thin-gradient"]["approximate"]["c5"]["row_past"] == 0
+    dumped = measure["dump"]["thin-gradient"]
+    policy = dumped["layers"][0]["outside"][0]["policies"][0]
+    assert (len(policy["scans"]), policy["scan_runs"]) == (8, 10)
+    assert dumped["layers"][1] == {"layer": 7, "error": "not among the layers drawn"}
+    md = summary.markdown(measure)
+    assert "The gradient path cut short" in md
+    assert "| thin-gradient | approximate | gradient_c5 |" in md
+    assert "The bounds replay" in md
+    assert (
+        "| thin-gradient | approximate | c4 | 1 | 324 | 324 | 162 | 162 | 40 (0, 40, 72)"
+        in md
+    )
+    assert "Layers as packed" in md
+    assert "(of 10 runs)" in md
+    assert "robustBufferAccess2" in md
