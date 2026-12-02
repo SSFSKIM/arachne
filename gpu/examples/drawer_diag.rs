@@ -6,13 +6,16 @@
 //!     drawer_diag pipes
 //!     drawer_diag compile --pipe <name> --door software|gpu [--draw]
 //!     drawer_diag warm --door software|gpu --out <dir> [--compare <command>] [--keep]
-//!         [--steps split,ladder,wg,peel,peel64,baseline,counts]
+//!         [--steps split,ladder,wg,peel,peel64,baseline,counts,empty-fragment,discard-first,
+//!                  iterations]
 //!         [--groups b,deep,official,kit,stress]
 //!         [--only <prefix>]... [--reps 3] [--arms exact,approximate] [--kit-sizes own,480x270]
 //!         [--depths 118,228,512] [--peel 1,2,4,8,16,32,0] [--official <name>=<file.xf>]...
 //!         [--frames 0,50,100] [--peel-frame 50] [--size 1920x1080] [--threads 2]
 //!         [--deadline <unix seconds>] [--expect-revision <sha>] [--expect-pin <json>]
-//!         [--expect-affinity <cpus>]
+//!         [--expect-affinity <cpus>] [--probe empty-fragment|discard-first|iterations]...
+//!         [--split-draws] [--chunk-bytes <n>] [--layers <ranges>|none] [--per-layer]
+//!         [--scissor x,y,w,h]
 //!
 //! - **shape**: each pipeline the drawer makes and each controlled variant (`diag::variants`),
 //!   parsed and validated by naga as wgpu does, its overrides applied for each entry point as wgpu
@@ -46,7 +49,22 @@
 //!     (`arachne_gpu::bench::baseline`), a baseline, not a proposal;
 //!   - `counts`: each official frame's per-pixel fragment counts from the drawer's count pass
 //!     (`Drawer::pixel_counts`): their histogram, the deepest pixels, and of its deep pixels which
-//!     mesh triangles reach them, read on the CPU from the prepared frame.
+//!     mesh triangles reach them, read on the CPU from the prepared frame;
+//!   - the probes, drawn only when named (`--steps` or `--probe`), each after an arm's split laps
+//!     with list pipelines of its own (`diag::Probe`): `empty-fragment` and `discard-first`, the
+//!     split laps with every fragment discarded by an empty entry or on its own entry's first line
+//!     (what the count and list passes cost outside their fragment stage's work); `iterations`,
+//!     one split draw with every loop of the list module counted, with the bounds a path layer's
+//!     loops read, the fragments by producer and by layer, and the vertex stages' quads
+//!     (`diag::counted_lists`; its frame checked equal to the arm's own).
+//!
+//!   Every case records its frame's equality with the core's (`equality`: equal, the widest gap
+//!   in a channel, the pixels past 1/255) and each path layer's paint, box, edges and bands
+//!   (`layers`). `--split-draws` stamps each count and list pass's draws apart in the split laps
+//!   (`Tuning::split_draws`; `--chunk-bytes` cuts each producer into more draws); `--layers`
+//!   draws only those of a frame's layers (its triangles and blocks kept; `none`, none);
+//!   `--per-layer` draws each layer alone (nothing else), one split lap each arm; `--scissor`
+//!   draws the count and list passes inside one rectangle. A frame drawn in part is not compared.
 //!
 //!   The cases, in this order: `b` the parity kit's orbit at frame 0 at its own size and at the
 //!   `--kit-sizes` (every step); `deep` the loop bound's tiles and lone pixels (an ordinary tile,
@@ -99,7 +117,10 @@ const USAGE: &str = "usage: drawer_diag shape --out <file.json> | pipes | compil
                      [--reps 3] [--arms exact] [--kit-sizes own,480x270] [--depths 118,228,512] \
                      [--peel 1,2,4,8,16,32,0] [--official <name>=<file.xf>]... [--frames 0,50,100] \
                      [--peel-frame 50] [--size 1920x1080] [--threads 2] [--deadline <unix s>] \
-                     [--expect-revision <sha>] [--expect-pin <json>] [--expect-affinity <cpus>]";
+                     [--expect-revision <sha>] [--expect-pin <json>] [--expect-affinity <cpus>] \
+                     [--probe empty-fragment|discard-first|iterations]... [--split-draws] \
+                     [--chunk-bytes <n>] [--layers <ranges>|none] [--per-layer] \
+                     [--scissor x,y,w,h]";
 
 /// The longest loop of a constant trip count the shape's estimate unrolls.
 const UNROLL_MOST: u64 = 64;
@@ -122,9 +143,20 @@ const LADDER: [(u32, &str); 9] = [
     (diag::ENUM, "enumerate"),
 ];
 
-const STEPS: [&str; 7] = [
-    "split", "ladder", "wg", "peel", "peel64", "baseline", "counts",
+const STEPS: [&str; 10] = [
+    "split",
+    "ladder",
+    "wg",
+    "peel",
+    "peel64",
+    "baseline",
+    "counts",
+    "empty-fragment",
+    "discard-first",
+    "iterations",
 ];
+/// The steps drawn only when named: each makes list pipelines of its own (`diag::Probe`).
+const PROBE_STEPS: [&str; 3] = ["empty-fragment", "discard-first", "iterations"];
 const GROUPS: [&str; 6] = ["b", "deep", "official", "kit", "stress", "piles"];
 
 fn main() {
@@ -691,6 +723,15 @@ struct WarmOptions {
     expect_revision: Option<String>,
     expect_pin: Option<String>,
     expect_affinity: Option<String>,
+    /// Only these of each frame's layers drawn (its triangles and blocks kept); each layer
+    /// drawn alone after the split; the count and list passes inside this rectangle alone.
+    layers: Option<Vec<usize>>,
+    per_layer: bool,
+    scissor: Option<[u32; 4]>,
+    /// The split laps' passes' draws stamped apart (`Tuning::split_draws`), each producer's
+    /// chunk cut at these bytes (`Tuning::chunk_bytes`).
+    split_draws: bool,
+    chunk_bytes: Option<u64>,
 }
 
 fn warm_options(args: &[String]) -> Result<WarmOptions, String> {
@@ -700,7 +741,11 @@ fn warm_options(args: &[String]) -> Result<WarmOptions, String> {
         out: PathBuf::new(),
         compare: None,
         keep: false,
-        steps: all(&STEPS),
+        steps: STEPS
+            .iter()
+            .filter(|s| !PROBE_STEPS.contains(s))
+            .map(|s| s.to_string())
+            .collect(),
         groups: all(&GROUPS),
         only: Vec::new(),
         reps: 3,
@@ -717,8 +762,15 @@ fn warm_options(args: &[String]) -> Result<WarmOptions, String> {
         expect_revision: None,
         expect_pin: None,
         expect_affinity: None,
+        layers: None,
+        per_layer: false,
+        scissor: None,
+        split_draws: false,
+        chunk_bytes: None,
     };
     let (mut door_set, mut out_set) = (false, false);
+    // `--probe`'s steps, added to `--steps` wherever either stands.
+    let mut probe_steps = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let flag = args[i].clone();
@@ -800,6 +852,24 @@ fn warm_options(args: &[String]) -> Result<WarmOptions, String> {
             "--expect-revision" => o.expect_revision = Some(value(args, &mut i, &flag)?),
             "--expect-pin" => o.expect_pin = Some(value(args, &mut i, &flag)?),
             "--expect-affinity" => o.expect_affinity = Some(value(args, &mut i, &flag)?),
+            "--layers" => o.layers = Some(layer_set(&value(args, &mut i, &flag)?)?),
+            "--per-layer" => o.per_layer = true,
+            "--probe" => {
+                let p = value(args, &mut i, &flag)?;
+                if !PROBE_STEPS.contains(&p.as_str()) {
+                    return Err(format!("--probe {p}: one of {}", PROBE_STEPS.join(", ")));
+                }
+                probe_steps.push(p);
+            }
+            "--split-draws" => o.split_draws = true,
+            "--chunk-bytes" => {
+                o.chunk_bytes = Some(
+                    value(args, &mut i, &flag)?
+                        .parse()
+                        .map_err(|_| "--chunk-bytes".to_string())?,
+                )
+            }
+            "--scissor" => o.scissor = Some(rect(&value(args, &mut i, &flag)?)?),
             other => return Err(format!("warm: unknown argument {other}\n{USAGE}")),
         }
         i += 1;
@@ -807,10 +877,207 @@ fn warm_options(args: &[String]) -> Result<WarmOptions, String> {
     if !door_set || !out_set {
         return Err(format!("warm: --door and --out are required\n{USAGE}"));
     }
+    o.steps.extend(probe_steps);
     if o.reps == 0 {
         return Err("--reps: at least 1".into());
     }
     Ok(o)
+}
+
+/// `--layers`: `none`, or layer indices and inclusive ranges (`0-3,7`), ascending, once each.
+fn layer_set(text: &str) -> Result<Vec<usize>, String> {
+    if text == "none" {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in text.split(',') {
+        let bad = || format!("--layers {text}: indices and ranges (0-3,7), or none");
+        let (a, b) = match part.split_once('-') {
+            Some((a, b)) => (a, b),
+            None => (part, part),
+        };
+        let (a, b): (usize, usize) = (a.parse().map_err(|_| bad())?, b.parse().map_err(|_| bad())?);
+        if b < a {
+            return Err(bad());
+        }
+        out.extend(a..=b);
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
+/// `--scissor x,y,width,height`.
+fn rect(text: &str) -> Result<[u32; 4], String> {
+    let v: Vec<u32> = list(text, "--scissor")?;
+    match v[..] {
+        [x, y, w, h] if w > 0 && h > 0 => Ok([x, y, w, h]),
+        _ => Err(format!("--scissor {text}: x,y,width,height")),
+    }
+}
+
+/// `data` with only its layers `keep` (indices into its layers), its triangles and blocks kept
+/// unless `alone`.
+fn with_layers(data: &PreparedData, keep: &[usize], alone: bool) -> PreparedData {
+    let mut out = data.clone();
+    out.layers = keep.iter().filter_map(|&k| data.layers.get(k).cloned()).collect();
+    if alone {
+        out.triangles.clear();
+        out.blocks.clear();
+    }
+    out
+}
+
+/// Each layer's paint, box, outline and depth, as the drawer uploads it.
+fn layer_rows(data: &PreparedData) -> Value {
+    let rows: Vec<Value> = data
+        .layers
+        .iter()
+        .enumerate()
+        .map(|(k, l)| {
+            json!({
+                "layer": k, "order": l.order, "sub": l.sub,
+                "paint": ["solid", "gradient", "lit"].get(usize::from(l.paint)).copied()
+                    .unwrap_or("unknown"),
+                "box": l.bbox, "edges": l.edges[1] - l.edges[0], "flats": l.flats[1] - l.flats[0],
+                "bands": l.bands[1] - l.bands[0],
+                "depth": if l.depth == 0 { "plane" } else { "curve" }, "opaque": l.opaque,
+            })
+        })
+        .collect();
+    json!(rows)
+}
+
+/// The drawer's frame against the core's: equal, its widest gap in a channel, and its pixels a
+/// channel of which is more than 1 apart (past 1/255).
+fn equality(ours: &[u8], core: &[u8]) -> Value {
+    if ours.len() != core.len() {
+        return json!({"equals_core": false, "error": "frames of different sizes"});
+    }
+    let mut widest = 0u8;
+    let mut past = 0u64;
+    for (a, b) in ours.chunks_exact(4).zip(core.chunks_exact(4)) {
+        let gap = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
+        widest = widest.max(gap);
+        past += u64::from(gap > 1);
+    }
+    json!({"equals_core": ours == core, "widest_gap": widest, "pixels_past_1": past})
+}
+
+/// The split laps' tuning: every pass apart, and with `--split-draws` each pass's draws.
+fn split_tuning(o: &WarmOptions) -> Tuning {
+    Tuning {
+        split_passes: true,
+        split_draws: o.split_draws,
+        chunk_bytes: o.chunk_bytes,
+        ..Default::default()
+    }
+}
+
+/// A row of `names` and their `values`.
+fn named(names: &[&str], values: &[u32]) -> Value {
+    Value::Object(
+        names
+            .iter()
+            .zip(values)
+            .map(|(n, v)| (n.to_string(), json!(v)))
+            .collect(),
+    )
+}
+
+/// One pass's counts from a counted draw: per site its most and where, its sum and its
+/// invocations; per producer its fragments; its vertex stages' quads; each layer it reached
+/// (`layer`: its index in the frame, before `--layers`).
+fn counts_json(c: &diag::PassCounts, kept: Option<&[usize]>) -> Value {
+    let sites: serde_json::Map<String, Value> = c
+        .sites
+        .iter()
+        .map(|s| {
+            let v = json!({"max": s.max, "at": s.at, "sum": s.sum, "invocations": s.invocations});
+            (s.site.clone(), v)
+        })
+        .collect();
+    let fragments: serde_json::Map<String, Value> = diag::PRODUCERS
+        .iter()
+        .zip(&c.fragments)
+        .map(|(p, f)| (p.to_string(), named(&diag::KIND_WORDS, f)))
+        .collect();
+    let vertex = c.vertex.as_ref().map(|v| {
+        diag::PRODUCERS
+            .iter()
+            .zip(v)
+            .map(|(p, w)| (p.to_string(), named(&diag::VERTEX_WORDS, w)))
+            .collect::<serde_json::Map<String, Value>>()
+    });
+    let layers: Vec<Value> = c
+        .layers
+        .iter()
+        .map(|(k, w)| {
+            let mut row = named(&diag::LAYER_PROBE, w);
+            let k = *k as usize;
+            row["layer"] = json!(kept.map_or(Some(k), |keep| keep.get(k).copied()));
+            row
+        })
+        .collect();
+    json!({"sites": sites, "fragments": fragments, "vertex": vertex, "layers": layers})
+}
+
+/// Each split pass's draws' GPU times (`Drawer::take_draw_times`).
+fn draws_json(draws: &[(String, Vec<(String, Duration)>)]) -> Value {
+    json!(draws
+        .iter()
+        .map(|(pass, d)| json!({"pass": pass,
+                                "draws": d.iter().map(|(l, t)| json!([l, secs(*t)])).collect::<Vec<_>>()}))
+        .collect::<Vec<_>>())
+}
+
+/// One draw with the counted list pipelines (`diag::Probe::Counted`), every pass split: per pass,
+/// each loop site and bound reached, its most in one invocation and where, its sum; the
+/// fragments by producer; the vertex stages' quads; each layer's. `own`: this arm's frame, which
+/// the counted pipelines must draw unchanged.
+fn iteration_draw(
+    drawer: &mut Drawer,
+    data: &PreparedData,
+    own: &[u8],
+    tuning: Tuning,
+    kept: Option<&[usize]>,
+) -> Result<Value, String> {
+    drawer.set_probe(Some(diag::Probe::Counted), data.layers.len());
+    let vertex = drawer.counts_vertices();
+    drawer.tune(tuning);
+    let drawn = timed_draw(drawer, data, "counted");
+    let counts = drawer.take_counts();
+    let draws = drawer.take_draw_times();
+    drawer.set_probe(None, 0);
+    drawer.tune(Tuning::default());
+    let (wall, d) = drawn?;
+    let mut passes = serde_json::Map::new();
+    for c in &counts {
+        let key = if passes.contains_key(&c.pass) {
+            format!("{} ({})", c.pass, passes.len())
+        } else {
+            c.pass.clone()
+        };
+        passes.insert(key, counts_json(c, kept));
+    }
+    Ok(json!({"wall_s": wall, "same_frame": d.rgba == own, "vertex_counted": vertex,
+              "lap": lap_json(Duration::from_secs_f64(wall), &d.stats),
+              "draws": draws_json(&draws), "passes": passes}))
+}
+
+/// `reps` split laps with a probe's list pipelines (`diag::Probe::DiscardFirst` or
+/// `EmptyFragment`): what the count and list passes cost without their fragment stage's work.
+fn probe_laps(
+    drawer: &mut Drawer,
+    data: &PreparedData,
+    reps: usize,
+    tuning: Tuning,
+    probe: diag::Probe,
+) -> Result<Value, String> {
+    drawer.set_probe(Some(probe), 0);
+    let laps = split_laps(drawer, data, reps, tuning);
+    drawer.set_probe(None, 0);
+    Ok(json!(laps?))
 }
 
 /// One stream state at one size, and the steps it is drawn for.
@@ -918,18 +1185,29 @@ fn lap_json(wall: Duration, stats: &DrawStats) -> Value {
     })
 }
 
-/// `reps` draws of `data` under `split_passes`, each a [`lap_json`].
-fn split_laps(drawer: &mut Drawer, data: &PreparedData, reps: usize) -> Result<Vec<Value>, String> {
-    drawer.tune(Tuning {
-        split_passes: true,
-        ..Default::default()
-    });
+/// `reps` draws of `data` under `tuning` (`split_passes`), each a [`lap_json`] with its draws'
+/// times where `split_draws` stamped them apart.
+fn split_laps(
+    drawer: &mut Drawer,
+    data: &PreparedData,
+    reps: usize,
+    tuning: Tuning,
+) -> Result<Vec<Value>, String> {
+    drawer.tune(tuning);
+    drawer.take_draw_times();
     let mut laps = Vec::new();
     let mut result = Ok(());
     for _ in 0..reps {
         let t = Instant::now();
         match drawer.draw_data(data) {
-            Ok(d) => laps.push(lap_json(t.elapsed(), &d.stats)),
+            Ok(d) => {
+                let mut lap = lap_json(t.elapsed(), &d.stats);
+                let draws = drawer.take_draw_times();
+                if !draws.is_empty() {
+                    lap["draws"] = draws_json(&draws);
+                }
+                laps.push(lap);
+            }
             Err(e) => {
                 result = Err(format!("a split lap: {e}"));
                 break;
@@ -1059,9 +1337,15 @@ impl Warm {
             .rasterize(self.o.threads)
             .map_err(|e| format!("the core's draw: {e}"))?;
         let rasterize = t.elapsed();
-        let data = prepared.export();
+        let mut data = prepared.export();
         let preparation = prepared.preparation();
         drop(prepared);
+        record["layers"] = layer_rows(&data);
+        if let Some(keep) = &self.o.layers {
+            data = with_layers(&data, keep, false);
+            record["kept_layers"] = json!(keep);
+        }
+        let whole = self.o.layers.is_none() && self.o.scissor.is_none();
         record["core"] = json!({
             "preparation_s": secs(preparation), "prepare_wall_s": secs(prepare_wall),
             "rasterize_s": secs(rasterize), "whole_s": secs(preparation + rasterize),
@@ -1084,12 +1368,30 @@ impl Warm {
             case.wg && self.step("wg"),
             case.baseline && self.step("baseline"),
         );
+        let iterations = split && self.step("iterations");
+        let probes: Vec<(&str, diag::Probe)> = [
+            ("empty_fragment", "empty-fragment", diag::Probe::EmptyFragment),
+            ("discard_first", "discard-first", diag::Probe::DiscardFirst),
+        ]
+        .into_iter()
+        .filter(|(_, step, _)| split && self.step(step))
+        .map(|(key, _, probe)| (key, probe))
+        .collect();
+        let tuning = split_tuning(&self.o);
+        let plain = Tuning {
+            split_passes: true,
+            ..Default::default()
+        };
+        let per_layer = self.o.per_layer;
+        let kept = self.o.layers.clone();
+        let scissor = self.o.scissor;
         // An official frame's draws on a software adapter take minutes: one lap of each.
         let reps = if case.group == "official" { 1 } else { reps };
         let drawer = self.drawer(w, h)?;
         drawer.set_diag(None);
         drawer.tune(Tuning::default());
         drawer.set_arm(Arm::Exact);
+        drawer.set_scissor(scissor);
 
         // The drawer's own frame, its first draw on this drawer untimed by the laps.
         let t = Instant::now();
@@ -1106,6 +1408,11 @@ impl Warm {
             }
         };
         record["drawer"] = json!({"first_s": secs(t.elapsed()), "stats": stats_json(&s0.stats)});
+        record["equality"] = if whole {
+            equality(&s0.rgba, &rendered.rgba)
+        } else {
+            json!({"equals_core": null, "why": "a part of the frame drawn (--layers or --scissor)"})
+        };
         // The core's leaves only once the drawer has drawn the frame (as the measurement reads
         // them): a frame the drawer refuses, a pixel past its bound, can hold more leaves than
         // the runner's memory.
@@ -1133,20 +1440,55 @@ impl Warm {
             for &arm in &arms {
                 drawer.set_arm(arm);
                 let mut entry = json!({});
+                let mut arm_frame = None;
                 if !matches!(arm, Arm::Exact) {
-                    let (s, _) = timed_draw(drawer, &data, "the first draw")?;
+                    let (s, first) = timed_draw(drawer, &data, "the first draw")?;
                     entry["first_s"] = json!(s);
+                    arm_frame = Some(first.rgba);
                 }
-                let mut plain = Vec::new();
+                let mut whole_laps = Vec::new();
                 for _ in 0..reps {
-                    plain.push(timed_draw(drawer, &data, "a timed lap")?.0);
+                    whole_laps.push(timed_draw(drawer, &data, "a timed lap")?.0);
                 }
-                entry["plain_s"] = json!(plain);
-                entry["split"] = json!(split_laps(drawer, &data, reps)?);
+                entry["plain_s"] = json!(whole_laps);
+                entry["split"] = json!(split_laps(drawer, &data, reps, tuning)?);
+                for &(key, probe) in &probes {
+                    entry[key] = match probe_laps(drawer, &data, reps, tuning, probe) {
+                        Ok(laps) => laps,
+                        Err(e) => json!({"error": e}),
+                    };
+                }
+                if iterations {
+                    let own = arm_frame.as_deref().unwrap_or(s0.rgba.as_slice());
+                    entry["iterations"] =
+                        iteration_draw(drawer, &data, own, tuning, kept.as_deref())?;
+                }
                 out.insert(arm_name(arm).to_string(), entry);
             }
             drawer.set_arm(Arm::Exact);
             record["split"] = Value::Object(out);
+        }
+
+        if per_layer && !data.layers.is_empty() {
+            let trace = std::env::var_os("DIAG_TRACE").is_some();
+            let mut sweep = Vec::new();
+            for &arm in &arms {
+                drawer.set_arm(arm);
+                for k in 0..data.layers.len() {
+                    let layer = kept.as_ref().map_or(k, |keep| keep[k]);
+                    if trace {
+                        eprintln!("  layer {layer} alone ({}) ...", arm_name(arm));
+                    }
+                    let one = with_layers(&data, &[k], true);
+                    let laps = match split_laps(drawer, &one, 1, plain) {
+                        Ok(laps) => json!(laps),
+                        Err(e) => json!({"error": e}),
+                    };
+                    sweep.push(json!({"arm": arm_name(arm), "layer": layer, "split": laps}));
+                }
+            }
+            drawer.set_arm(Arm::Exact);
+            record["per_layer"] = json!(sweep);
         }
 
         if ladder {
@@ -1159,7 +1501,7 @@ impl Warm {
                     entry["equals_drawer"] =
                         json!(first.rgba == s0.rgba && first.resolves == s0.resolves);
                 }
-                entry["split"] = json!(split_laps(drawer, &data, reps)?);
+                entry["split"] = json!(split_laps(drawer, &data, reps, plain)?);
                 out.insert(label.to_string(), entry);
             }
             drawer.set_diag(None);
@@ -1189,7 +1531,7 @@ impl Warm {
                     mismatched += 1;
                 }
             }
-            let laps = split_laps(drawer, &data, reps)?;
+            let laps = split_laps(drawer, &data, reps, plain)?;
             drawer.set_diag(None);
             record["workgroup"] = json!({"first_s": first_s, "compared": compared,
                                          "mismatched": mismatched, "first_apart": first_apart,
@@ -1212,7 +1554,7 @@ impl Warm {
                     write_bytes(&file(&format!("{side}.rgba")), &d.rgba)?;
                     let mut entry = json!({"keep": keep, "first_s": first_s});
                     if case.split {
-                        entry["split"] = json!(split_laps(drawer, &data, 1)?);
+                        entry["split"] = json!(split_laps(drawer, &data, 1, plain)?);
                     }
                     out.insert(side.clone(), entry);
                     sides.push(side);
@@ -1986,5 +2328,196 @@ fn fs() -> @location(0) vec4<u32> {
         ] {
             assert_eq!(category(name), step, "{name}");
         }
+    }
+
+    #[test]
+    fn the_probe_modules_validate_as_wgpu_validates_them() {
+        for vertex in [true, false] {
+            let c = diag::counted_lists(vertex);
+            validated(&c.source).unwrap_or_else(|e| panic!("counted (vertex {vertex}): {e}"));
+        }
+        validated(&diag::discard_first_lists()).expect("discard-first");
+        validated(&diag::empty_fragment_lists()).expect("empty fragment");
+    }
+
+    #[test]
+    fn the_drawer_s_own_module_carries_no_probe() {
+        assert!(diag::files_are_the_drawers());
+        for probe in ["ctr", "_empty", "0xfffffffeu"] {
+            assert!(!arachne_gpu::drawer::diag::LIST_FILES
+                .iter()
+                .any(|(_, text)| text.contains(probe)), "{probe}");
+        }
+    }
+
+    #[test]
+    fn every_loop_header_is_a_site_named_by_its_file_and_line_its_lines_kept_in_place() {
+        let c = diag::counted_lists(true);
+        let loops = c.sites.len() - diag::BOUND_SITES.len();
+        assert_eq!(loops, 57);
+        assert_eq!(&c.sites[loops..], &diag::BOUND_SITES.map(String::from)[..]);
+        for site in &c.sites[..loops] {
+            let (file, line) = site.split_once(':').expect("file:line");
+            let line: usize = line.parse().expect("a line");
+            let text = diag::LIST_FILES
+                .iter()
+                .find(|(n, _)| *n == file)
+                .expect("a list file")
+                .1;
+            let head = text.lines().nth(line - 1).expect("the line").trim_start();
+            assert!(
+                ["for", "loop", "while"].iter().any(|k| head.starts_with(k)),
+                "{site}: {head}"
+            );
+        }
+        // Each of the drawer's lines is its counted module's line of the same number, as it was
+        // or with a hook added; the module's own declarations follow them.
+        let own: Vec<&str> = arachne_gpu::drawer::diag::LIST_FILES
+            .iter()
+            .flat_map(|(_, text)| text.lines())
+            .collect();
+        let counted: Vec<&str> = c.source.lines().collect();
+        assert!(counted.len() > own.len());
+        let mut changed = 0;
+        for (a, b) in own.iter().zip(&counted) {
+            if a != b {
+                changed += 1;
+                assert!(b.contains("ctr_"), "{a} became {b}");
+            }
+        }
+        // The 57 loops, 16 hooked lines of lists.wgsl and its three vertex returns.
+        assert_eq!(changed, 57 + 16 + 3);
+        let fragment = diag::counted_lists(false);
+        assert_eq!(fragment.source.matches("ctr_vertex(KIND_").count(), 0);
+        assert_eq!(c.source.matches("ctr_vertex(KIND_").count(), 3);
+    }
+
+    #[test]
+    fn each_hook_meets_its_lines_as_often_as_it_expects() {
+        let lists = diag::LIST_FILES
+            .iter()
+            .find(|(n, _)| *n == "lists.wgsl")
+            .expect("lists.wgsl")
+            .1;
+        for (from, _, n) in diag::COUNTED_HOOKS {
+            assert_eq!(lists.matches(from).count(), n, "{from}");
+        }
+        for (entry, from, _) in diag::VERTEX_HOOKS {
+            assert_eq!(lists.matches(entry).count(), 1, "{entry}");
+            assert!(lists.contains(from), "{from}");
+        }
+        let first = diag::discard_first_lists();
+        assert_eq!(first.matches(diag::DISCARD_FIRST).count(), 3);
+    }
+
+    #[test]
+    fn the_counted_words_lie_where_the_module_writes_them() {
+        // The postlude writes these by their offsets: a reordering must move both.
+        assert_eq!(diag::VERTEX_WORDS[3], "extent_item");
+        assert_eq!(diag::VERTEX_WORDS[10], "quads");
+        let at = |name: &str| diag::LAYER_PROBE.iter().position(|n| *n == name);
+        assert_eq!(
+            [
+                "vertices", "row_max", "quads", "in_scope", "band_edges_max", "runs_max",
+                "stops_max", "paint_kinds", "emitted", "partial"
+            ]
+            .map(at),
+            [0, 8, 9, 10, 11, 12, 13, 14, 15, 16].map(Some)
+        );
+        let c = diag::counted_lists(true);
+        let n = c.sites.len();
+        let s = diag::SITE_WORDS;
+        let mut words = vec![0u32; c.layers_at() + 3 * diag::LAYER_PROBE.len()];
+        // Site 1: most 9 at (4, 5, item 6), its sum past 32 bits, 3 invocations.
+        words[s..2 * s].copy_from_slice(&[9, 4, 5, 6, 7, 2, 3]);
+        // The last bound.
+        words[(n - 1) * s..n * s].copy_from_slice(&[2, 0, 0, 1, 2, 0, 1]);
+        // The layers' fragments: 10 emitted, 4 of them partial.
+        let k = c.kinds_at() + diag::KIND_WORDS.len();
+        words[k..k + 2].copy_from_slice(&[10, 4]);
+        // The blocks' vertex stage: 6 vertices, one quad.
+        let v = c.vertex_at() + 2 * diag::VERTEX_WORDS.len();
+        words[v] = 6;
+        words[v + 10] = 1;
+        // Layer 2's fragments in scope.
+        words[c.layers_at() + 2 * diag::LAYER_PROBE.len() + 10] = 8;
+        let p = diag::pass_counts(&c, "count pass", &words);
+        assert_eq!(p.pass, "count pass");
+        assert_eq!(p.sites.len(), 2);
+        assert_eq!(p.sites[0].site, c.sites[1]);
+        assert_eq!((p.sites[0].max, p.sites[0].at), (9, [4, 5, 6]));
+        assert_eq!(p.sites[0].sum, 7 + (2u64 << 32));
+        assert_eq!(p.sites[0].invocations, 3);
+        assert_eq!(p.sites[1].site, diag::BOUND_SITES[3]);
+        assert_eq!(p.fragments, [[0, 0], [10, 4], [0, 0]]);
+        let vertex = p.vertex.expect("vertex counts");
+        assert_eq!((vertex[2][0], vertex[2][10]), (6, 1));
+        assert_eq!(vertex[0], [0; 11]);
+        assert_eq!(p.layers.len(), 1);
+        assert_eq!((p.layers[0].0, p.layers[0].1[10]), (2, 8));
+        let json = counts_json(&p, Some(&[5, 6, 7]));
+        assert_eq!(json["layers"][0]["layer"], json!(7));
+        assert_eq!(json["layers"][0]["in_scope"], json!(8));
+        assert_eq!(json["fragments"]["layers"], json!({"emitted": 10, "partial": 4}));
+        assert_eq!(json["sites"][&c.sites[1]]["sum"], json!(7 + (2u64 << 32)));
+        // A module without vertex counts reads none.
+        let f = diag::counted_lists(false);
+        assert!(diag::pass_counts(&f, "x", &words).vertex.is_none());
+    }
+
+    #[test]
+    fn equality_reads_the_widest_gap_and_the_pixels_past_one() {
+        let core = [10u8, 20, 30, 255, 0, 0, 0, 0];
+        assert_eq!(
+            equality(&core, &core),
+            json!({"equals_core": true, "widest_gap": 0, "pixels_past_1": 0})
+        );
+        let ours = [11u8, 20, 30, 255, 0, 5, 0, 0];
+        assert_eq!(
+            equality(&ours, &core),
+            json!({"equals_core": false, "widest_gap": 5, "pixels_past_1": 1})
+        );
+        assert_eq!(equality(&ours[..4], &core)["equals_core"], json!(false));
+    }
+
+    #[test]
+    fn layer_ranges_and_scissors_parse() {
+        assert_eq!(layer_set("none"), Ok(vec![]));
+        assert_eq!(layer_set("3,0-2,2"), Ok(vec![0, 1, 2, 3]));
+        assert!(layer_set("2-1").is_err());
+        assert!(layer_set("a").is_err());
+        assert_eq!(rect("1,2,3,4"), Ok([1, 2, 3, 4]));
+        assert!(rect("1,2,0,4").is_err());
+        assert!(rect("1,2,3").is_err());
+    }
+
+    #[test]
+    fn the_probe_steps_are_drawn_only_when_named() {
+        let args = |extra: &[&str]| -> Vec<String> {
+            ["--door", "software", "--out", "o"]
+                .iter()
+                .chain(extra)
+                .map(|s| s.to_string())
+                .collect()
+        };
+        let o = warm_options(&args(&[])).expect("options");
+        for p in PROBE_STEPS {
+            assert!(!o.steps.contains(p), "{p}");
+        }
+        assert!(o.steps.contains("split"));
+        let o = warm_options(&args(&[
+            "--probe",
+            "discard-first",
+            "--steps",
+            "split",
+            "--split-draws",
+            "--chunk-bytes",
+            "4096",
+        ]))
+        .expect("options");
+        assert!(o.steps.contains("discard-first") && o.steps.contains("split"));
+        assert!(o.split_draws);
+        assert_eq!(o.chunk_bytes, Some(4096));
+        assert!(warm_options(&args(&["--probe", "split"])).is_err());
     }
 }
