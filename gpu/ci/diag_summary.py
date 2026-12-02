@@ -227,6 +227,140 @@ def shape_table(shape: dict) -> dict:
     }
 
 
+#: A counted draw's sites that are bounds read, not loops (``diag::BOUND_SITES``).
+BOUND_PREFIX = "bound: "
+
+#: The layer words a counted draw keeps whose most, and the layer holding it, the summary names.
+LAYER_MAXIMA = [
+    "band_edges_max",
+    "runs_max",
+    "stops_max",
+    "extent_max",
+    "row_max",
+    "in_scope",
+    "bad_vertices",
+    "inverted_quads",
+]
+
+
+def iteration_summary(it: dict, top: int = 8) -> dict:
+    """A counted draw read per pass: its ``top`` loop sites by their most iterations in one
+    invocation, its bounds apart, its fragments by producer, each layer word's most and the layer
+    holding it, and the quads past the frame or built inverted (by producer, and the layers).
+    """
+    out = {k: it.get(k) for k in ("wall_s", "same_frame", "vertex_counted")}
+    passes = {}
+    for name, p in (it.get("passes") or {}).items():
+        sites = [dict(v, site=k) for k, v in (p.get("sites") or {}).items()]
+        sites.sort(key=lambda x: (-x.get("max", 0), x["site"]))
+        layers = p.get("layers") or []
+        maxima = {}
+        for word in LAYER_MAXIMA:
+            best = max(layers, key=lambda r: r.get(word, 0), default=None)
+            if best is not None and best.get(word, 0) > 0:
+                maxima[word] = [best[word], best.get("layer")]
+        odd_vertices = {
+            producer: {
+                k: v.get(k, 0) for k in ("bad_vertices", "inverted_quads", "extent_max")
+            }
+            for producer, v in (p.get("vertex") or {}).items()
+            if v.get("bad_vertices", 0) or v.get("inverted_quads", 0)
+        }
+        passes[name] = {
+            "sites": [x for x in sites if not x["site"].startswith(BOUND_PREFIX)][:top],
+            "bounds": [x for x in sites if x["site"].startswith(BOUND_PREFIX)],
+            "fragments": p.get("fragments"),
+            "layer_maxima": maxima,
+            "odd_vertices": odd_vertices,
+            "odd_layers": [
+                r
+                for r in layers
+                if r.get("bad_vertices", 0) or r.get("inverted_quads", 0)
+            ],
+        }
+    out["passes"] = passes
+    return out
+
+
+def per_layer_table(record: dict) -> list[dict]:
+    """The per-layer sweep (each layer drawn alone), slowest first by its count and list passes,
+    each row with its layer's paint, box, edges, bands and depth.
+    """
+    rows_of = {r.get("layer"): r for r in record.get("layers") or []}
+    rows = []
+    for e in record.get("per_layer") or []:
+        laps = e.get("split")
+        row = {"arm": e.get("arm"), "layer": e.get("layer")}
+        info = rows_of.get(e.get("layer")) or {}
+        row.update(
+            {k: info.get(k) for k in ("paint", "box", "edges", "bands", "depth")}
+        )
+        if isinstance(laps, dict):
+            row["error"] = laps.get("error")
+        else:
+            clocks = set()
+            for key, step in (
+                ("count_s", "count_pass"),
+                ("list_s", "list"),
+                ("resolve_s", "resolve"),
+            ):
+                t, clock = step_time(laps, step)
+                row[key] = t
+                if clock:
+                    clocks.add(clock)
+            row["clock"] = "gpu" if clocks == {"gpu"} else ("wall" if clocks else None)
+        rows.append(row)
+
+    def cost(r):
+        return -((r.get("count_s") or 0) + (r.get("list_s") or 0))
+
+    rows.sort(key=lambda r: (r.get("error") is not None, cost(r)))
+    return rows
+
+
+def draw_table(laps: list[dict]) -> list[dict]:
+    """Each pass's draws stamped apart (``--split-draws``): per pass and draw its median GPU time
+    over the laps, slowest first.
+    """
+    times: dict[tuple[str, str], list[float]] = {}
+    for lap in laps:
+        for p in lap.get("draws") or []:
+            for label, t in p.get("draws") or []:
+                times.setdefault((p.get("pass"), label), []).append(t)
+    rows = [
+        {"pass": k[0], "draw": k[1], "gpu_s": median(v), "laps": len(v)}
+        for k, v in times.items()
+    ]
+    rows.sort(key=lambda r: -(r["gpu_s"] or 0))
+    return rows
+
+
+#: The probes an arm's split laps are drawn with besides its own (``drawer_diag``'s probe steps).
+PROBES = ["empty_fragment", "discard_first"]
+
+
+def probe_rows(record: dict) -> dict:
+    """Per arm, the count, list and resolve steps of its own split laps and of each probe's."""
+    out = {}
+    for arm, a in (record.get("split") or {}).items():
+        if not any(k in a for k in PROBES):
+            continue
+        row = {}
+        for key in ["split"] + PROBES:
+            laps = a.get(key)
+            if laps is None:
+                continue
+            if isinstance(laps, dict):
+                row[key] = {"error": laps.get("error")}
+                continue
+            row[key] = {
+                step: step_time(laps, step)
+                for step in ("count_pass", "list", "resolve")
+            }
+        out[arm] = row
+    return out
+
+
 def _load(path: Path) -> dict | None:
     try:
         return json.loads(path.read_text())
@@ -246,6 +380,12 @@ def _trim(record: dict) -> dict:
     out = json.loads(json.dumps(record))
     for arm in (out.get("split") or {}).values():
         arm["split"] = laps(arm.get("split", []))
+        for key in PROBES:
+            if isinstance(arm.get(key), list):
+                arm[key] = laps(arm[key])
+    for e in out.get("per_layer") or []:
+        if isinstance(e.get("split"), list):
+            e["split"] = laps(e["split"])
     for entry in list((out.get("ladder") or {}).values()) + list(
         (out.get("peel") or {}).values()
     ):
@@ -311,6 +451,8 @@ def summarize(
         {},
     )
     measure["baseline"], measure["counts"] = {}, {}
+    measure["equality"], measure["probes"], measure["iterations"] = {}, {}, {}
+    measure["per_layer"], measure["draws"] = {}, {}
     verdicts: dict[str, dict[str, str]] = {}
     peel_rows: dict[str, dict] = {}
     for name, r in records.items():
@@ -334,6 +476,21 @@ def summarize(
                     "steps": split_table(laps),
                 }
             measure["deep" if group == "deep" else "b"][name] = entry
+        if "equality" in r:
+            measure["equality"][name] = r["equality"]
+        probes = probe_rows(r)
+        if probes:
+            measure["probes"][name] = probes
+        for arm, a in (r.get("split") or {}).items():
+            if a.get("iterations"):
+                measure["iterations"].setdefault(name, {})[arm] = iteration_summary(
+                    a["iterations"]
+                )
+            draws = draw_table(a.get("split") or [])
+            if draws:
+                measure["draws"].setdefault(name, {})[arm] = draws
+        if r.get("per_layer"):
+            measure["per_layer"][name] = per_layer_table(r)
         if "ladder" in r:
             measure["ladder"][name] = ladder_steps(r["ladder"])
         if "workgroup" in r:
@@ -778,6 +935,112 @@ def markdown(measure: dict) -> str:
                     f"{p['slivers']} | {'—' if area is None else f'{area:.3f}'} | {p['class']} |"
                 )
             out.append("")
+    if measure.get("equality"):
+        out.append(f"### Equality with the core ({label})")
+        out.append("")
+        out.append("| case | equal | widest gap | pixels past 1/255 |")
+        out.append("|---|---|---|---|")
+        for name, e in measure["equality"].items():
+            out.append(
+                f"| {name} | {e.get('equals_core', '—')} | {e.get('widest_gap', '—')} | "
+                f"{e.get('pixels_past_1', e.get('why', e.get('error', '—')))} |"
+            )
+        out.append("")
+    if measure.get("probes"):
+        out.append(
+            f"### Without the fragment stage's work ({label}; ms, the count, list and resolve "
+            "steps of each arm's split laps, its own and with each probe's list pipelines)"
+        )
+        out.append("")
+        out.append("| case | arm | laps | count pass | list | resolve |")
+        out.append("|---|---|---|---|---|---|")
+        for name, arms in measure["probes"].items():
+            for arm, row in arms.items():
+                for key, steps in row.items():
+                    if "error" in steps:
+                        out.append(f"| {name} | {arm} | {key} | {steps['error']} | | |")
+                        continue
+                    cells = [
+                        f"{_ms(t)} ({clock})" if clock else "—"
+                        for t, clock in (
+                            steps.get(k, (None, None))
+                            for k in ("count_pass", "list", "resolve")
+                        )
+                    ]
+                    out.append(
+                        f"| {name} | {arm} | {key} | " + " | ".join(cells) + " |"
+                    )
+        out.append("")
+    if measure.get("draws"):
+        out.append(
+            f"### Each pass's draws, stamped apart ({label}; ms on the GPU, slowest first)"
+        )
+        out.append("")
+        out.append("| case | arm | pass | draw | ms | laps |")
+        out.append("|---|---|---|---|---|---|")
+        for name, arms in measure["draws"].items():
+            for arm, rows in arms.items():
+                out.extend(
+                    f"| {name} | {arm} | {r['pass']} | {r['draw']} | {_ms(r['gpu_s'])} | {r['laps']} |"
+                    for r in rows[:12]
+                )
+        out.append("")
+    if measure.get("iterations"):
+        out.append(
+            f"### The counted draw ({label}): per pass its loops by their most iterations in one "
+            "invocation, the bounds its layers' loops read, its fragments, its odd quads"
+        )
+        out.append("")
+        for name, arms in measure["iterations"].items():
+            for arm, it in arms.items():
+                out.append(
+                    f"**{name}, {arm}**: {_s(it.get('wall_s'))} s, its frame the arm's own: "
+                    f"{it.get('same_frame')}, vertex stage counted: {it.get('vertex_counted')}"
+                )
+                out.append("")
+                out.append("| pass | site | most | at x, y, item | sum | invocations |")
+                out.append("|---|---|---|---|---|---|")
+                for pname, p in it["passes"].items():
+                    out.extend(
+                        f"| {pname} | {x['site']} | {x.get('max')} | {x.get('at')} | "
+                        f"{x.get('sum')} | {x.get('invocations')} |"
+                        for x in p["sites"] + p["bounds"]
+                    )
+                out.append("")
+                for pname, p in it["passes"].items():
+                    out.append(
+                        f"- {pname}: fragments {p.get('fragments')}; the layers' most "
+                        f"(value, layer) {p.get('layer_maxima')}; odd quads "
+                        f"{p.get('odd_vertices') or 'none'}"
+                        + (
+                            f"; layers {[r.get('layer') for r in p['odd_layers']]}"
+                            if p.get("odd_layers")
+                            else ""
+                        )
+                    )
+                out.append("")
+    if measure.get("per_layer"):
+        out.append(
+            f"### Each layer alone ({label}; ms, one split lap, slowest first by count and list)"
+        )
+        out.append("")
+        out.append(
+            "| case | arm | layer | paint | box | edges | bands | depth | count pass | list | resolve |"
+        )
+        out.append("|---|---|---|---|---|---|---|---|---|---|---|")
+        for name, rows in measure["per_layer"].items():
+            for r in rows[:16]:
+                if r.get("error"):
+                    out.append(
+                        f"| {name} | {r['arm']} | {r['layer']} | {r['error']} |||||||"
+                    )
+                    continue
+                out.append(
+                    f"| {name} | {r['arm']} | {r['layer']} | {r.get('paint')} | {r.get('box')} | "
+                    f"{r.get('edges')} | {r.get('bands')} | {r.get('depth')} | {_ms(r.get('count_s'))} | "
+                    f"{_ms(r.get('list_s'))} | {_ms(r.get('resolve_s'))} |"
+                )
+        out.append("")
     run = measure.get("run") or {}
     if run.get("skipped"):
         out.append(f"Not drawn (the deadline): {', '.join(run['skipped'])}")
