@@ -52,7 +52,9 @@ that time, and the record's bakes by tick): it never restores a play and
 never runs the scene. A time before the scene, after it, or outside the
 stay of the bake a source reads answers ``outside``, ``time``; a position
 outside the object's domain ``outside``, ``domain``; an unknown object or
-channel ``unknown``. Each value is dated by the instant it is of.
+channel ``unknown``. Each value is dated by the instant it is of. Scene
+code that needs a value now, while the scene runs (a readout), reads it
+with :func:`value_now`: the same read, at the scene's present instant.
 """
 
 from __future__ import annotations
@@ -79,6 +81,7 @@ __all__ = [
     "register_unit",
     "source",
     "value_at",
+    "value_now",
 ]
 
 import bisect
@@ -97,6 +100,7 @@ from .timeline.clock import TICK_RATE, exact
 
 if TYPE_CHECKING:
     from .mobject.mobject import Mobject
+    from .scene.scene import Scene
     from .session import Session
     from .timeline.bake import Bakes
     from .timeline.record import Capture, Record
@@ -630,6 +634,71 @@ def value_at(
     held = _held_at(record, _kept_capture(record, t), {probe.id for probe in probes})
     at = At.of(t, record.bakes)
     return tuple(_read_point(held, at, probe) for probe in probes)
+
+
+def value_now(
+    scene: Scene,
+    mobject: Mobject,
+    channel: str,
+    position: Sequence[float],
+    space: str = "scene",
+) -> PointRead:
+    """``mobject``'s value in ``channel`` at ``position`` (in ``space``, as
+    a :class:`PointProbe`'s), read at ``scene``'s present instant
+    (:attr:`~.Scene.time`), during a play or between plays: the answer
+    :func:`value_at` gives at that instant once the scene has run, for
+    scene code that needs it now, a readout's updater. :func:`value_at`
+    cannot be asked during a play: the record's duration reaches a play's
+    instants only when the play ends.
+
+    It reads what :func:`value_at` reads, from the scene as it stands: the
+    point source handed ``mobject``'s attributes now, the request's instant
+    and its tick, and the record's bakes; nothing runs. A field drawing that
+    runs is read at the source time of the present tick, ``rate * (tick -
+    start)``, from its clock, exactly where its source answers exactly. A
+    readout reads this, not the drawing's driven state (``drawing.time``,
+    its values): the drawing's driver writes those once an instant, last
+    among the updaters it runs with, so a mobject's updater, a scene
+    updater registered before the drawing, and every updater of a scene
+    with stepped timing would see them one tick old. This read does not
+    depend on the order the updaters run in.
+
+    A mobject that is not in the family of the scene's mobjects answers
+    ``unknown``, ``id``, as one the record does not reach.
+    """
+    held: dict[str, tuple[type, Mapping[str, Any]]] = {}
+    if _in_scene(scene, mobject):
+        held[_NOW] = (type(mobject), _frozen(vars(mobject)))
+    record = scene._arachne_timeline.record
+    at = At.of(scene.time, None if record is None else record.bakes)
+    probe = PointProbe(_NOW, channel, tuple(float(x) for x in position), space)
+    return _read_point(held, at, probe)
+
+
+#: The id :func:`value_now` asks for its one mobject by.
+_NOW = "now"
+
+
+def _in_scene(scene: Scene, mobject: Mobject) -> bool:
+    """Whether a capture of ``scene`` now would reach ``mobject``: through
+    the submobject lists and capture dependencies of its mobjects,
+    foreground mobjects and moving mobjects.
+    """
+    from .timeline.record import DEPENDENCIES
+
+    seen: set[int] = set()
+    stack = [*scene.mobjects, *scene.foreground_mobjects, *scene.moving_mobjects]
+    while stack:
+        member = stack.pop()
+        if member is mobject:
+            return True
+        if id(member) in seen:
+            continue
+        seen.add(id(member))
+        own = member.__dict__
+        stack.extend(own.get("submobjects", ()))
+        stack.extend(own.get(DEPENDENCIES, ()))
+    return False
 
 
 def _kept_capture(record: Record, t: Fraction) -> Capture:
