@@ -19,11 +19,15 @@
 // - DG_PEEL (not the core's order): each order point's K nearest covering fragments (`P.wy0`'s
 //   low 16 bits = K, 0 for all of them), the later drawn first where two read one depth,
 //   composited back to front and averaged as `composite_samples` does; nearest by their planes read
-//   in 32 bits at the point, or, with bit 16 of `P.wy0` (DG_OWN), by the core's own depths there
-//   (`setup`, every fragment's 64-bit depths read, `strokes_on_own_fills`: a curve's along its
-//   curve, a fringe's at its outline, a stroke's its fill's where it takes it);
+//   in 32 bits at the point (`fs_peel64`, an entry of its own, orders by the core's own depths:
+//   below);
 // - DG_ENUM (timing only): DG_LIST and the pairs' loop over the order points both cover, with no
 //   relation read: the bare enumeration.
+//
+// `fs_peel64` is DG_PEEL ordered by the core's own depths at each order point (`setup`, every
+// fragment's 64-bit depths read, `strokes_on_own_fills`: a curve's along its curve, a fringe's at
+// its outline, a stroke's its fill's where it takes it), still without the core's pair decisions.
+// It is an entry of its own so that `fs_diag` stays the size its cuts are timed at.
 //
 // `cs_diag_wg` (timing only) is DG_FULL with a pixel a workgroup: the per-fragment steps a fragment
 // a lane, the pairs' decisions a row of pairs a lane, each pair decided once by the resolve's own
@@ -42,7 +46,6 @@ const DG_F32: u32 = 7u;
 const DG_FLAT: u32 = 8u;
 const DG_PEEL: u32 = 9u;
 const DG_ENUM: u32 = 10u;
-const DG_OWN: u32 = 0x10000u;
 
 // `fs_resolve`'s first steps for the pixel at (x, y): 0 drawn by this batch (`fbase`, `pxu`,
 // `pyu` set), 1 not this batch's or empty, 2 refused (the bound, the slots), reported.
@@ -371,26 +374,30 @@ fn dg_peel_before(a: u32, b: u32, k: u32, own: bool) -> bool {
 
 // DG_PEEL: at each order point its `keep` nearest covering fragments (0: all), back to front over
 // the background; the pixel the mean of its order points.
-fn dg_peel(bg: vec4<u32>, arg: u32) -> vec4<u32> {
-    let keep = arg & 0xffffu;
-    let own = (arg & DG_OWN) != 0u;
-    if (own) {
-        if (n > 1u) {
-            setup();
-            for (var i = 0u; i < n; i++) {
-                dg_read_depths(i);
-            }
-            strokes_on_own_fills();
-        }
-    } else {
-        for (var i = 0u; i < n; i++) {
-            for (var k = 0u; k < 16u; k++) {
-                if (covers(i, k)) {
-                    work[P.scratch_at + depth_word(i, k)] = bitcast<u32>(dg_depth32(i, k));
-                }
+// DG_PEEL's depths: each covering fragment's plane in 32 bits at each order point.
+fn dg_peel_depths32() {
+    for (var i = 0u; i < n; i++) {
+        for (var k = 0u; k < 16u; k++) {
+            if (covers(i, k)) {
+                work[P.scratch_at + depth_word(i, k)] = bitcast<u32>(dg_depth32(i, k));
             }
         }
     }
+}
+
+// `fs_peel64`'s depths: the core's own, as `orders` reads them before its pairs.
+fn dg_peel_depths_own() {
+    if (n > 1u) {
+        setup();
+        for (var i = 0u; i < n; i++) {
+            dg_read_depths(i);
+        }
+        strokes_on_own_fills();
+    }
+}
+
+// The peel itself, its depths read: `keep` = K (0 for every fragment); `own`, by the core's depths.
+fn dg_peel(bg: vec4<u32>, keep: u32, own: bool) -> vec4<u32> {
     var sum = vec4<u32>(0u);
     for (var k = 0u; k < 16u; k++) {
         var m = 0u;
@@ -466,7 +473,8 @@ fn fs_diag(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
     }
     if (code == DG_PEEL) {
         pix[2u * P.width * P.height + p] = 3u;
-        return dg_peel(bg, P.wy0);
+        dg_peel_depths32();
+        return dg_peel(bg, P.wy0, false);
     }
     if (n > 1u) {
         if (code == DG_F32) {
@@ -493,6 +501,20 @@ fn fs_diag(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
     let r = resolve(bg);
     pix[2u * P.width * P.height + p] = r.code;
     return r.colour;
+}
+
+@fragment
+fn fs_peel64(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {
+    let x = u32(pos.x);
+    let y = u32(pos.y);
+    if (dg_claim(x, y) != 0u) {
+        discard;
+    }
+    let bg = dg_background();
+    dg_list();
+    pix[2u * P.width * P.height + y * P.width + x] = 3u;
+    dg_peel_depths_own();
+    return dg_peel(bg, P.wy0, true);
 }
 
 // ---- cs_diag_wg: a pixel a workgroup -----------------------------------------------------------

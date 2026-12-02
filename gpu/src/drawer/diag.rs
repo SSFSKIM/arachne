@@ -44,7 +44,8 @@ pub const F32: u32 = 7;
 pub const FLAT: u32 = 8;
 pub const PEEL: u32 = 9;
 pub const ENUM: u32 = 10;
-/// With [`PEEL`]'s argument: order by the core's own 64-bit depths, not the planes in 32 bits.
+/// With [`PEEL`]'s argument: order by the core's own 64-bit depths, not the planes in 32 bits
+/// (`fs_peel64`, a pipeline of its own).
 pub const OWN: u32 = 0x10000;
 /// `cs_diag_wg`: the resolve as a compute pass, a workgroup a pixel, its pairs a row a lane.
 pub const WORKGROUP: u32 = 100;
@@ -269,6 +270,16 @@ pub fn variants() -> Vec<Variant> {
         bound(LOOP_BOUND),
         with_diag.clone(),
         "fs_diag",
+        vec![("STRIDE", 12.0), ("RANK_STEP", 0.0)],
+        Layout::Resolve,
+    ));
+    out.push(resolve_variant(
+        "diag-peel64",
+        "the diagnosis's peel by the core's own depths (fs_peel64), exact arm",
+        false,
+        bound(LOOP_BOUND),
+        with_diag.clone(),
+        "fs_peel64",
         vec![("STRIDE", 12.0), ("RANK_STEP", 0.0)],
         Layout::Resolve,
     ));
@@ -538,6 +549,7 @@ pub fn compile(name: &str, software: bool, draw: bool) -> Result<CompileReading,
 struct Pipes {
     module: wgpu::ShaderModule,
     render: [OnceLock<wgpu::RenderPipeline>; 2],
+    peel64: [OnceLock<wgpu::RenderPipeline>; 2],
     compute_layout: wgpu::BindGroupLayout,
     compute_pipeline_layout: wgpu::PipelineLayout,
     compute: [OnceLock<wgpu::ComputePipeline>; 2],
@@ -597,6 +609,7 @@ impl Drawer {
         let p = Arc::new(Pipes {
             module,
             render: [OnceLock::new(), OnceLock::new()],
+            peel64: [OnceLock::new(), OnceLock::new()],
             compute_layout,
             compute_pipeline_layout,
             compute: [OnceLock::new(), OnceLock::new()],
@@ -635,20 +648,26 @@ impl Drawer {
                 compute: Some((p.clone(), pipes.compute_layout.clone())),
             });
         }
-        let p = pipes.render[self.arm.index()].get_or_init(|| {
+        let own = code == PEEL && arg & OWN != 0;
+        let (slot, entry) = if own {
+            (&pipes.peel64[self.arm.index()], "fs_peel64")
+        } else {
+            (&pipes.render[self.arm.index()], "fs_diag")
+        };
+        let p = slot.get_or_init(|| {
             pipeline(
                 device,
                 &self.pipes.resolve_pipeline_layout,
                 &pipes.module,
                 "vs_full",
-                "fs_diag",
+                entry,
                 &constants,
                 wgpu::ColorWrites::ALL,
             )
         });
         Ok(BenchDraw {
             resolve: Some(p.clone()),
-            window,
+            window: [code, arg & !OWN, 0, 0],
             compute: None,
         })
     }

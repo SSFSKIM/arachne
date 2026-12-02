@@ -35,8 +35,9 @@
 //!     checked equal to the drawer's own frame;
 //!   - `wg`: the resolve as a compute pass, a workgroup a pixel (`diag::WORKGROUP`), its colours
 //!     checked against the drawer's own frame and timed;
-//!   - `peel`: each `--peel` K's frame (`diag::PEEL`, 0 for every fragment), written beside the
-//!     core's frame and leaves and the drawer's own frame for `--compare`, run as
+//!   - `peel`: each `--peel` K's frame (`diag::PEEL`, 0 for every fragment), ordered by the planes
+//!     read in 32 bits (`peel-K`) and by the core's own depths (`diag::OWN`, `peel64-K`), written
+//!     beside the core's frame and leaves and the drawer's own frame for `--compare`, run as
 //!     `<command> <dir> <case>` (`gpu/ci/diag_compare.py`);
 //!   - `baseline`: the frame's triangles drawn the conventional way
 //!     (`arachne_gpu::bench::baseline`), a baseline, not a proposal;

@@ -76,7 +76,7 @@ if [ "$part" = compile ]; then
   order=(resolve-exact resolve-nof64 resolve-116 private-116 private-512 resolve-counting
     lists-layer-exact lists-tri-exact lists-block-exact lists-layer-exact-nof64
     resolve-approximate lists-tri-approximate lists-layer-approximate lists-block-approximate
-    diag diag-wg)
+    diag diag-peel64 diag-wg)
   known=$("$tool" pipes | cut -f1 | sort | tr '\n' ' ')
   listed=$(printf '%s\n' "${order[@]}" | sort | tr '\n' ' ')
   if [ "$known" != "$listed" ]; then
