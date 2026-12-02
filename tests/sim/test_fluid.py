@@ -408,6 +408,49 @@ def test_a_malformed_declaration_is_a_value_error():
         fluid_scenes.channel(viscosity="thin")
 
 
+def test_a_dye_below_0_is_refused_where_it_is_declared():
+    """Dye is a concentration: an inflow's, a band's and a region's value
+    below 0 are refused, naming the value; 0 is taken.
+    """
+    concentration = "is a concentration, 0 or more, not"
+    with pytest.raises(ValueError, match=f"left side's dye {concentration} -0.5"):
+        fluid_scenes.channel(left=Inflow(1.0, dye=-0.5))
+    bands = [(0.0, 0.5, 1.0), (0.5, 1.0, -0.25)]
+    with pytest.raises(ValueError, match=f"left side's dye {concentration} -0.25"):
+        fluid_scenes.channel(left=Inflow(1.0, dye=bands))
+    disc = fluid_module.BallShape(0.1, at=(0.5, 0.5))
+    with pytest.raises(ValueError, match=f"dye region's value {concentration} -1"):
+        fluid_scenes.channel().dye(disc, value=-1)
+    fluid_scenes.channel(left=Inflow(1.0, dye=0.0)).dye(disc, value=0.0)
+
+
+def test_a_circle_is_a_ball_and_an_ellipse_as_wide_as_it_is_high_a_hull():
+    """An Ellipse, and a stretched Circle, are Circles, and turned by 45
+    degrees each is as wide as it is high: still an outline's hull, while a
+    Circle, turned or not, is a ball.
+    """
+    from arachne.mobject.geometry.arc import Circle, Ellipse
+
+    middle = np.array([0.5, 0.5, 0.0])
+    quarter = np.pi / 4
+    given = {
+        "circle": Circle(radius=0.15).rotate(0.3).move_to(middle),
+        "ellipse": Ellipse(width=0.4, height=0.16).rotate(quarter).move_to(middle),
+        "stretched": Circle(radius=0.1).stretch(2, 0).rotate(quarter).move_to(middle),
+    }
+    for name in ("ellipse", "stretched"):
+        assert given[name].width == pytest.approx(given[name].height, rel=1e-9)
+    obstacles = {}
+    for name, mobject in given.items():
+        flow = fluid_scenes.channel().obstacle(mobject)
+        ((kind, size, position, _),) = flow._declaration.obstacles
+        assert position == pytest.approx((0.5, 0.5))
+        obstacles[name] = (kind, size)
+    assert obstacles["circle"] == ("ball", (pytest.approx(0.15, rel=1e-6),))
+    assert obstacles["ellipse"][0] == "convex_hull"
+    assert obstacles["stretched"][0] == "convex_hull"
+
+
 def test_a_region_the_crate_refuses_never_calls_the_start_in_motion():
     calls = []
 

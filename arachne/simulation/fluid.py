@@ -31,7 +31,8 @@ than the scene's methods) is refused.
 non-finite, in its lead or its stay, is refused as it enters
 (``sim.unstable``, signal ``flow_non_finite``, raised) and leaves the record
 as it was, so no row of a record holds a NaN. A speed above the declared
-``speed_limit`` (``flow_speed``) and a divergence above the solver's
+``speed_limit`` (``flow_speed``: the fastest through a cell's face or at
+its centre, whichever is faster) and a divergence above the solver's
 tolerance (``flow_divergence``) are kept in the occurrence at the row of the
 tick they rose above it, and the lint reports them (:mod:`arachne.lint.bakes`);
 one found in the lead, which has no row, is kept at row 0, once a signal,
@@ -171,7 +172,7 @@ class Inflow:
     carrying ``dye``: one value along the whole side, or bands
     ``(low, high, value)``, ``low`` and ``high`` along the side in scene
     units (y on the left and right sides, x on the bottom and top), a later
-    band over an earlier one.
+    band over an earlier one. Dye is a concentration, 0 or more.
     """
 
     speed: float
@@ -586,13 +587,14 @@ class Fluid(Mobject):
         return self
 
     def dye(self, shape: Any, *, value: float = 1.0, at: Any = None) -> Fluid:
-        """Paint dye of ``value`` over a shape or a mobject's outline, as
-        :meth:`obstacle` takes them, at the start; a later region over an
-        earlier one.
+        """Paint dye of ``value`` (a concentration, 0 or more) over a shape
+        or a mobject's outline, as :meth:`obstacle` takes them, at the start;
+        a later region over an earlier one.
         """
         self._closed("dye")
         region = _region(shape, at, "A dye region")
-        painted = (*region, stored(value, "A dye region's value"))
+        what = "A dye region's value"
+        painted = (*region, _concentration(stored(value, what), value, what))
         self._declare(
             dataclasses.replace(
                 self._declaration, dye=(*self._declaration.dye, painted)
@@ -990,6 +992,13 @@ def _ticks(seconds: Any, what: str) -> int:
     return int(near)
 
 
+def _concentration(value: float, given: Any, what: str) -> float:
+    """A stored dye ``value``, refused below 0: dye is a concentration."""
+    if value < 0.0:
+        raise ValueError(f"{what} is a concentration, 0 or more, not {given!r}.")
+    return value
+
+
 def _side(
     given: Any, name: str, x: tuple[float, float], y: tuple[float, float]
 ) -> tuple[Any, ...]:
@@ -1014,9 +1023,13 @@ def _side(
                     raise ValueError(
                         f"{what}'s dye bands are (low, high, value) each, not {band!r}."
                     )
-                bands.append(tuple(stored(n, f"{what}'s dye band") for n in numbers))
+                *edges, value = (stored(n, f"{what}'s dye band") for n in numbers)
+                value = _concentration(value, numbers[2], f"{what}'s dye")
+                bands.append((*edges, value))
             return ("inflow", speed, tuple(bands))
-        value = stored(given.dye, f"{what}'s dye")
+        value = _concentration(
+            stored(given.dye, f"{what}'s dye"), given.dye, f"{what}'s dye"
+        )
         if value == 0.0:
             return ("inflow", speed, ())
         edges = tuple(stored(edge, f"{what}'s extent") for edge in along)
@@ -1074,23 +1087,33 @@ def _region(shape: Any, at: Any, what: str) -> tuple[Any, ...]:
 
 def _outline(mobject: Mobject, what: str) -> tuple[Any, np.ndarray]:
     """The shape a mobject outlines, about its centre, and its centre: a
-    ball for a circle, else the convex hull of its points.
+    ball for a circle that is round, else the convex hull of its points.
+
+    A :class:`Circle` is round when the ends of all its curves lie at one
+    distance from its centre, within a relative ``1e-6``, and that distance
+    is its radius: an :class:`Ellipse`, or a circle stretched, is a
+    :class:`Circle` too, and one turned by 45 degrees is as wide as it is
+    high. Its curves' handles lie off the circle (a turned circle's reach
+    past it), so only their ends are read.
     """
     from arachne.mobject.geometry.arc import Circle
 
     centre = np.asarray(mobject.get_center(), dtype=float)
-    width, height = mobject.width, mobject.height
-    if isinstance(mobject, Circle) and math.isclose(
-        width, height, rel_tol=1e-9, abs_tol=1e-12
-    ):
-        return BallShape(width / 2), centre[:2]
     members = stay.drawn_members(mobject)
     if not members:
         raise ValueError(
             f"{what}'s mobject has no points to take an outline from: declare a"
             " shape instead."
         )
-    points = np.concatenate([stay.own_points(member) for member in members])
+    own = [stay.own_points(member) for member in members]
+    if isinstance(mobject, Circle):
+        ends = np.concatenate([points[k::4] for points in own for k in (0, 3)])
+        offsets = ends[:, :2] - centre[:2]
+        distances = np.hypot(offsets[:, 0], offsets[:, 1])
+        radius = float(distances.max())
+        if radius > 0 and distances.min() >= (1 - 1e-6) * radius:
+            return BallShape(radius), centre[:2]
+    points = np.concatenate(own)
     return HullShape(points[:, :2] - centre[:2]), centre[:2]
 
 
