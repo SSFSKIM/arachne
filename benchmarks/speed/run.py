@@ -50,6 +50,8 @@ from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
+#: The checkout whose engine every run times.
+CHECKOUT = HERE.parents[1]
 SCENES_FILE = HERE / "scenes.py"
 SCENES = ("Chapter2D", "Heavy3D", "LongScene")
 #: What the edit adds to the last play's ``run_time``, as source text.
@@ -170,6 +172,7 @@ SESSION_NUMBERS = (
     "vmhwm_mib",
     "maxrss_mib",
     "forward_runs",
+    "lint_forward_runs",
 )
 
 
@@ -252,9 +255,40 @@ def maxrss_mib() -> float:
     return peak / MIB if sys.platform == "darwin" else peak / 1024
 
 
+def packaged_defaults(config: Any) -> Any:
+    """``config`` set back to the engine's packaged defaults alone
+    (``default.cfg``), whatever a user-wide or folder-wide ``arachne.cfg``
+    set as the engine was imported.
+    """
+    import configparser
+
+    from arachne._config import utils
+
+    parser = configparser.ConfigParser()
+    library_wide = utils.config_file_paths()[0]
+    with library_wide.open() as file:
+        parser.read_file(file)
+    return config.digest_parser(parser)
+
+
+def engine_from_checkout() -> None:
+    """Refuse to time an engine imported from anywhere but :data:`CHECKOUT`."""
+    import arachne
+
+    found = Path(arachne.__file__).resolve()
+    if not found.is_relative_to(CHECKOUT):
+        raise RuntimeError(
+            f"The engine was imported from {found}, not from the checkout"
+            f" {CHECKOUT} whose benchmark this is."
+        )
+
+
 def configure(media_dir: str, *, dry_run: bool, workers: int = 1) -> None:
+    """The run's settings, over the packaged defaults."""
     from arachne import config
 
+    engine_from_checkout()
+    packaged_defaults(config)
     config.quality = QUALITY
     config.disable_caching = True
     config.progress_bar = "none"
@@ -283,20 +317,26 @@ def session_run(file: Path, scene: str, media_dir: str) -> dict[str, Any]:
     session, open_s = _timed(lambda: Session.open(file, scene))
     rss_after = rss_mib()
     record = session.record
+    duration = record.duration
+    plays = len(record.plays)
     routes = Counter(play.route for play in record.plays)
     samples = sum(len(play.samples) for play in record.plays)
+    schedule = frame_schedule(duration, sampled_instants(record))
+    # Nothing of this generation is held past the reload but by the session.
+    del record
 
     _, frame0_s = _timed(lambda: session.answers([Fraction(0)], QUALITY))
-    schedule = frame_schedule(record.duration, sampled_instants(record))
     frames_s = []
     answered = []
     for t in schedule:
         session.clear_draws()
-        (answer,), took = _timed(lambda t=t: session.answers([t], QUALITY))
+        answers, took = _timed(lambda t=t: session.answers([t], QUALITY))
         frames_s.append(took)
-        answered.append(answer.state.answer)
+        answered.append(answers[0].state.answer)
+        del answers
+    # The forward runs the frames took: a reload starts the next generation's.
+    frame_forward_runs = len(session.forward_runs)
     record_json_bytes = len(json.dumps(api_json.inspect(session)))
-    duration = record.duration
 
     edited = edit_last_run_time(file.read_text(), scene)
     _, write_s = _timed(lambda: file.write_text(edited))
@@ -313,14 +353,15 @@ def session_run(file: Path, scene: str, media_dir: str) -> dict[str, Any]:
         "schedule": [str(t) for t in schedule],
         "frames_s": frames_s,
         "answered": answered,
-        "forward_runs": len(session.forward_runs),
+        "forward_runs": frame_forward_runs,
+        "lint_forward_runs": len(session.forward_runs),
         "write_s": write_s,
         "reload_s": reload_s,
         "lint_s": lint_s,
         "floor_s": write_s + reload_s + lint_s,
         "duration": str(duration),
         "duration_s": float(duration),
-        "plays": len(record.plays),
+        "plays": plays,
         "samples": samples,
         "routes": dict(routes),
         "record_json_bytes": record_json_bytes,
@@ -367,7 +408,13 @@ def render_run(file: Path, scene: str, media_dir: str, workers: int) -> dict[str
 
 
 def child_env() -> dict[str, str]:
+    """The environment of a run: no ``ARACHNE_`` variable, the engine of
+    :data:`CHECKOUT` first on the import path, and :data:`CHILD_ENV`.
+    """
     env = {k: v for k, v in os.environ.items() if not k.startswith("ARACHNE_")}
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (str(CHECKOUT), env.get("PYTHONPATH")) if p
+    )
     env.update(CHILD_ENV)
     return env
 
@@ -474,6 +521,8 @@ def print_session(scene: str, agg: dict[str, Any]) -> None:
     print(f"    instants {', '.join(agg['schedule'])}")
     if agg["forward_runs"]:
         print(f"    forward runs answered frames: {agg['forward_runs']:g}")
+    if agg["lint_forward_runs"]:
+        print(f"    forward runs the lint took: {agg['lint_forward_runs']:g}")
 
 
 def print_render(scene: str, agg: dict[str, Any], pinned: bool) -> None:
@@ -503,13 +552,24 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--skip-render", action="store_true")
     parser.add_argument("--json", type=Path)
     args = parser.parse_args(argv)
+    if args.reps < 1:
+        parser.error(f"--reps must be at least 1, not {args.reps}")
     scenes = [s for s in args.scenes.split(",") if s]
     unknown = sorted(set(scenes) - set(SCENES))
     if unknown:
         parser.error(f"unknown scenes {unknown}: one of {', '.join(SCENES)}")
     cpus = usable_cpus()
     available = len(cpus) if cpus is not None else (os.cpu_count() or 1)
-    workers = [int(w) for w in args.workers.split(",") if w]
+    refused = (
+        f"--workers must be counts of at least 1 separated by commas,"
+        f" not {args.workers!r}"
+    )
+    try:
+        workers = [int(w) for w in args.workers.split(",") if w]
+    except ValueError:
+        parser.error(refused)
+    if not workers or min(workers) < 1:
+        parser.error(refused)
     skipped = [w for w in workers if w > available]
     workers = [w for w in workers if w <= available]
 
