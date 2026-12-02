@@ -1049,22 +1049,6 @@ impl Warm {
                      "blocks": data.blocks.len()},
         });
         let peel = case.peel && self.step("peel");
-        if peel {
-            write_bytes(&file("core.rgba"), &rendered.rgba)?;
-            let (objects, groups) = held(&case.stream);
-            let mut bytes = Vec::with_capacity(objects.len() * 4);
-            for o in &objects {
-                bytes.extend_from_slice(&o.to_le_bytes());
-            }
-            write_bytes(&file("held"), &bytes)?;
-            record["objects"] = json!(objects.len());
-            record["groups"] = json!(groups.iter().map(|(o, p)| json!([o, p])).collect::<Vec<_>>());
-            let t = Instant::now();
-            let leaves = core_leaves(&case.stream, w, h)?;
-            record["core"]["leaves_s"] = json!(secs(t.elapsed()));
-            write_leaves(&file("core.leaves"), &leaves)?;
-        }
-        drop(rendered);
 
         let reps = self.o.reps;
         let arms = self.o.arms.clone();
@@ -1098,10 +1082,27 @@ impl Warm {
             }
         };
         record["drawer"] = json!({"first_s": secs(t.elapsed()), "stats": stats_json(&s0.stats)});
+        // The core's leaves only once the drawer has drawn the frame (as the measurement reads
+        // them): a frame the drawer refuses, a pixel past its bound, can hold more leaves than
+        // the runner's memory.
         if peel {
+            write_bytes(&file("core.rgba"), &rendered.rgba)?;
+            let (objects, groups) = held(&case.stream);
+            let mut bytes = Vec::with_capacity(objects.len() * 4);
+            for o in &objects {
+                bytes.extend_from_slice(&o.to_le_bytes());
+            }
+            write_bytes(&file("held"), &bytes)?;
+            record["objects"] = json!(objects.len());
+            record["groups"] = json!(groups.iter().map(|(o, p)| json!([o, p])).collect::<Vec<_>>());
+            let t = Instant::now();
+            let leaves = core_leaves(&case.stream, w, h)?;
+            record["core"]["leaves_s"] = json!(secs(t.elapsed()));
+            write_leaves(&file("core.leaves"), &leaves)?;
             write_bytes(&file("drawer.rgba"), &s0.rgba)?;
             sides.push("drawer".into());
         }
+        drop(rendered);
 
         if split {
             let mut out = serde_json::Map::new();

@@ -420,6 +420,20 @@ def summarize(
                     s: (found.get(s, {}).get("gaps") or {}).get("past_16")
                     for s in sides
                 },
+                # Where a side blocks: its findings' objects and boxes, its largest clusters.
+                "where": {
+                    s: {
+                        "findings": [
+                            {k: f.get(k) for k in ("code", "object", "box", "detail")}
+                            for f in found.get(s, {}).get("findings", [])[:4]
+                        ],
+                        "clusters": (
+                            (found.get(s, {}).get("cheap") or {}).get("clusters") or []
+                        )[:3],
+                    }
+                    for s in sides
+                    if found.get(s, {}).get("verdict") == "block"
+                },
                 "cost": cost,
             }
     measure["peel"] = {**choose_k(verdicts), "cases_table": peel_rows}
@@ -639,6 +653,28 @@ def markdown(measure: dict) -> str:
                 )
             out.append(f"| {name} | {row['deepest']} | " + " | ".join(cells) + " |")
         out.append("")
+        last = peel["order"][-1] if peel["order"] else None
+        where = [
+            (name, row["where"][last])
+            for name, row in peel["cases_table"].items()
+            if last and last in row.get("where", {})
+        ]
+        if where:
+            out.append(
+                f"Where {last} still blocks (findings: object, box; the largest clusters):"
+            )
+            out.append("")
+            out.extend(
+                f"- {name}: "
+                + "; ".join(f"{f['object']} {f['box']}" for f in w["findings"])
+                + " | "
+                + "; ".join(
+                    f"{c['box']} {c['pixels']} px peak {c['peak']}"
+                    for c in w["clusters"]
+                )
+                for name, w in where
+            )
+            out.append("")
         costed = {
             n: r
             for n, r in peel["cases_table"].items()
