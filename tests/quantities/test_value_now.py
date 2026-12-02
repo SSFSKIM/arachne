@@ -17,7 +17,7 @@ from arachne.session import Session
 from arachne.timeline import admission
 
 from . import now_scenes
-from .now_scenes import PROBE, RATE, START, level
+from .now_scenes import JOIN, MOVE_START, PROBE, RATE, SHIFT, START, level
 
 SCENES = Path(now_scenes.__file__)
 SMALL = {"pixel_width": 96, "pixel_height": 54, "frame_rate": 15}
@@ -145,4 +145,76 @@ def test_value_at_asked_before_the_first_capture_names_value_now():
         with pytest.raises(ValueError, match=r"quantities\.value_now\(scene, mobject"):
             Session.open(SCENES, "EarlyValueAt", config=SMALL)
     finally:
+        admission.DEMOTED.clear()
+
+
+def test_a_drawing_placed_by_its_members_is_read_where_the_play_moved_it():
+    """Level curves and arrows hold the placement their members are moved
+    to only once their driver settles them: read before it, from a mobject's
+    updater, a point is still where the play has moved them.
+    """
+    session = _open("MovedComposites")
+    try:
+        scene = session.scene
+        moving = [r for r in scene.readings if MOVE_START < r[0] < MOVE_START + 1]
+        assert len(moving) >= 10
+        levels = _probe(session, scene.contours, "level", PROBE)
+        flows = _probe(session, scene.arrows, "flow", PROBE)
+        for t, level_now, flow_now in scene.readings:
+            moved = SHIFT * min(max(t - MOVE_START, 0), 1)
+            x = PROBE[0] - float(moved)
+            tick = Fraction(int(t * 60), 60)
+            assert level_now.value == pytest.approx(x + 10 * float(tick), abs=1e-9), t
+            assert flow_now.value == pytest.approx((x, 0.0, 0.0), abs=1e-9), t
+            after = value_at(session.record, t, [levels, flows])
+            assert (level_now, flow_now) == after, t
+    finally:
+        session.close()
+        admission.DEMOTED.clear()
+
+
+def test_a_drawing_removed_after_a_play_and_one_never_added_are_not_in_the_scene():
+    session = _open("Removed")
+    try:
+        removed, never = session.scene.after_removal
+        assert removed == PointRead("unknown", why="id")
+        assert never == PointRead("unknown", why="id")
+    finally:
+        session.close()
+        admission.DEMOTED.clear()
+
+
+def test_a_join_between_kept_instants_is_read_now_and_by_value_at_from_the_next():
+    """The documented difference: put into a group on a tick the record
+    keeps no capture at, the picture answers here at once (held at the
+    source time it was made with, as it is until its driver runs), while
+    ``value_at`` there reads the last kept capture, which does not hold it.
+    From the next kept instant on, the two agree, but at the play's end:
+    read there, as the play ends, the picture is still held, and
+    ``value_at`` reads the instant's last capture, the next play's, where
+    its driver has run on it.
+    """
+    session = _open("LateJoin")
+    try:
+        scene = session.scene
+        probe = _probe(session, scene.late, "level", PROBE)
+        t, joined = scene.joined
+        assert t == JOIN
+        assert joined == PointRead("value", PROBE[0], "K", "exact", (), JOIN)
+        assert value_at(session.record, JOIN, [probe]) == (
+            PointRead("unknown", why="id"),
+        )
+        after = [(t, found) for t, found in scene.readings if t > JOIN]
+        assert after[0][0] == Fraction(16, 15)
+        for t, found in after:
+            assert found.result == "value", t
+            if t != 2:
+                assert value_at(session.record, t, [probe]) == (found,), t
+        ends = {found.value for t, found in after if t == 2}
+        # Held as the play ends; running from the next play's start.
+        assert ends == {PROBE[0], PROBE[0] + 20}
+        (kept,) = value_at(session.record, 2, [probe])
+        assert kept.value == PROBE[0] + 20
+    finally:
+        session.close()
         admission.DEMOTED.clear()

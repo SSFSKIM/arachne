@@ -586,6 +586,7 @@ _INTERPOLATIONS = ("nearest", "linear", "exact")
 class _PointReads:
     channels: Callable[[Mapping[str, Any]], Mapping[str, str]]
     value_at: Callable[[Mapping[str, Any], At, str, tuple[float, ...], str], PointRead]
+    now: Callable[[Any], Mapping[str, Any]] | None = None
 
 
 def point_source(
@@ -593,19 +594,25 @@ def point_source(
     *,
     channels: Callable[[Mapping[str, Any]], Mapping[str, str]],
     value_at: Callable[[Mapping[str, Any], At, str, tuple[float, ...], str], PointRead],
+    now: Callable[[Any], Mapping[str, Any]] | None = None,
 ) -> None:
     """Register, for the engine class ``cls`` and its subclasses, how a value
     at a point is read: ``channels(held)``, each channel's unit by name, and
     ``value_at(held, at, channel, position, space)``, a :class:`PointRead`:
     a value read from samples ``"nearest"`` or ``"linear"`` with its cells,
     one evaluated from the declaration ``"exact"`` with none. Both read what
-    they are handed, as a provider does.
+    they are handed, as a provider does. ``now(mobject)``, optional, gives
+    the attributes :func:`value_now` hands them, for a class whose live
+    attributes can lag what a capture at the instant holds (by default the
+    mobject's own).
     """
     _engine_function(channels, "point source's channels")
     _engine_function(value_at, "point source's value_at")
+    if now is not None:
+        _engine_function(now, "point source's now")
     if cls in _POINT_SOURCES:
         raise ValueError(f"{cls.__qualname__} has a point source already.")
-    _POINT_SOURCES[cls] = _PointReads(channels, value_at)
+    _POINT_SOURCES[cls] = _PointReads(channels, value_at, now)
     _FOUND_POINTS.clear()
 
 
@@ -645,30 +652,46 @@ def value_now(
 ) -> PointRead:
     """``mobject``'s value in ``channel`` at ``position`` (in ``space``, as
     a :class:`PointProbe`'s), read at ``scene``'s present instant
-    (:attr:`~.Scene.time`), during a play or between plays: the answer
-    :func:`value_at` gives at that instant once the scene has run, for
-    scene code that needs it now, a readout's updater. :func:`value_at`
-    cannot be asked during a play: the record's duration reaches a play's
-    instants only when the play ends.
+    (:attr:`~.Scene.time`), during a play or between plays, for scene code
+    that needs it now: a readout's updater. :func:`value_at` cannot be asked
+    during a play: the record's duration reaches a play's instants only when
+    the play ends.
 
-    It reads what :func:`value_at` reads, from the scene as it stands: the
-    point source handed ``mobject``'s attributes now, the request's instant
-    and its tick, and the record's bakes; nothing runs. A field drawing that
-    runs is read at the source time of the present tick, ``rate * (tick -
-    start)``, from its clock, exactly where its source answers exactly. A
-    readout reads this, not the drawing's driven state (``drawing.time``,
-    its values): the drawing's driver writes those once an instant, last
-    among the updaters it runs with, so a mobject's updater, a scene
-    updater registered before the drawing, and every updater of a scene
-    with stepped timing would see them one tick old. This read does not
-    depend on the order the updaters run in.
+    It reads live state: the point source is handed ``mobject``'s attributes
+    as they are now (as its class settles them, where it registered how,
+    :func:`point_source`), the request's instant and its tick, and the
+    record's bakes; nothing runs. A field drawing that runs is read at the
+    source time of the present tick, ``rate * (tick - start)``, from its
+    clock, exactly where its source answers exactly. A readout reads this,
+    not the drawing's driven state (``drawing.time``, its values): the
+    drawing's driver writes those once an instant, last among the updaters
+    it runs with, so a mobject's updater, a scene updater registered before
+    the drawing, and every updater of a scene with stepped timing would see
+    them one tick old. This read does not depend on the order the updaters
+    run in.
 
-    A mobject that is not in the family of the scene's mobjects answers
-    ``unknown``, ``id``, as one the record does not reach.
+    It answers what :func:`value_at` answers at the same instant once the
+    scene has run where the capture :func:`value_at` reads there, the last
+    one kept at or before it, holds the state the read depends on as it is
+    at the call. Where it does not, they differ. Between kept instants: a
+    drawing put into a group on a tick the record keeps no capture at
+    answers here at once, and :func:`value_at` answers ``unknown`` until
+    the next kept capture. And at an instant kept more than once: read as
+    a play ends, that drawing is still held (its driver first runs on it
+    as the scene is told it joined, after the play), while
+    :func:`value_at` reads the instant's last capture, the next play's.
+
+    A mobject that is not in the scene now, in the family of its mobjects
+    or foreground mobjects, answers ``unknown``, ``id``, as one the record
+    does not reach.
     """
     held: dict[str, tuple[type, Mapping[str, Any]]] = {}
     if _in_scene(scene, mobject):
-        held[_NOW] = (type(mobject), _frozen(vars(mobject)))
+        reads = _point_source_of(type(mobject))
+        live = (
+            vars(mobject) if reads is None or reads.now is None else reads.now(mobject)
+        )
+        held[_NOW] = (type(mobject), _frozen(live))
     record = scene._arachne_timeline.record
     at = At.of(scene.time, None if record is None else record.bakes)
     probe = PointProbe(_NOW, channel, tuple(float(x) for x in position), space)
@@ -680,14 +703,15 @@ _NOW = "now"
 
 
 def _in_scene(scene: Scene, mobject: Mobject) -> bool:
-    """Whether a capture of ``scene`` now would reach ``mobject``: through
-    the submobject lists and capture dependencies of its mobjects,
-    foreground mobjects and moving mobjects.
+    """Whether ``mobject`` is in ``scene`` now: in the family of one of its
+    mobjects or foreground mobjects, through submobject lists and capture
+    dependencies. A play's moving mobjects are not asked: the list keeps a
+    mobject the script removed after the play until the next play.
     """
     from .timeline.record import DEPENDENCIES
 
     seen: set[int] = set()
-    stack = [*scene.mobjects, *scene.foreground_mobjects, *scene.moving_mobjects]
+    stack = [*scene.mobjects, *scene.foreground_mobjects]
     while stack:
         member = stack.pop()
         if member is mobject:

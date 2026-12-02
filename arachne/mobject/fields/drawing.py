@@ -779,9 +779,20 @@ class FieldDrawing:
         own["_field_shown_key"] = rows.key
 
     def _field_settle(self) -> None:
-        """What a drawing does after its time is set: nothing, unless it has
-        no points of its own (:class:`~.vectors.FieldVectors`).
+        """What a drawing does after its time is set: take the placement
+        :meth:`_field_settled_place` gives, when it is not the one held.
         """
+        place = self._field_settled_place()
+        if place is not self._field_place:
+            self.__dict__["_field_place"] = place
+
+    def _field_settled_place(self) -> np.ndarray:
+        """The placement the drawing holds once settled: its own, unless it
+        has no points of its own (:class:`~.vectors.FieldVectors`), when it
+        is a member's. A move of the drawing moves its members at once, and
+        the drawing itself as it is next settled.
+        """
+        return self._field_place
 
     def _field_derived_at(self) -> Fraction:
         """The source time the drawing's geometry is derived at, the key of
@@ -1154,7 +1165,19 @@ def _point_value(
     )
 
 
-quantities.point_source(FieldDrawing, channels=_point_channels, value_at=_point_value)
+def _point_now(drawing: FieldDrawing) -> Mapping[str, Any]:
+    """The drawing's attributes as a read now takes them: its placement as
+    settled, which a drawing with no points of its own holds only once its
+    driver has run at the instant.
+    """
+    held = dict(vars(drawing))
+    held["_field_place"] = drawing._field_settled_place()
+    return held
+
+
+quantities.point_source(
+    FieldDrawing, channels=_point_channels, value_at=_point_value, now=_point_now
+)
 
 
 @quantities.provider(FieldDrawing)

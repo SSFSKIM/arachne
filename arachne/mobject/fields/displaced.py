@@ -283,18 +283,16 @@ class Displaced(PlacedPoints, FieldDrawing, VGroup):
             return np.zeros((0, 3))
         return _moved_shape(self)
 
-    def _field_settle(self) -> None:
+    def _field_settled_place(self) -> np.ndarray:
         """A row, with no points of its own, takes its placement from its
         first member that has points.
         """
-        if self._field_rest is not None:
-            return
-        for member in self.get_family()[1:]:
-            if isinstance(member, _Moved):
-                place = member._field_place
-                if place is not self._field_place:
-                    self.__dict__["_field_place"] = place
-                return
+        if self._field_rest is None:
+            for member in self.get_family()[1:]:
+                if isinstance(member, _Moved):
+                    place: np.ndarray = member._field_place
+                    return place
+        return self._field_place
 
 
 def _check_mark(mobject: Mobject) -> None:

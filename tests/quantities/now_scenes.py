@@ -13,7 +13,24 @@ from fractions import Fraction
 
 import numpy as np
 
-from arachne import DOWN, LEFT, RIGHT, UP, Dot, FieldPicture, Formula, Scene, T, X
+from arachne import (
+    DOWN,
+    LEFT,
+    RIGHT,
+    UP,
+    Dot,
+    FieldContours,
+    FieldPicture,
+    FieldVectors,
+    Formula,
+    Group,
+    Scene,
+    T,
+    X,
+    Y,
+    linear,
+    vec,
+)
 from arachne.assets.timing import set_timing
 from arachne.fields import ArraySource, Grid
 from arachne.quantities import PointProbe, value_at, value_now
@@ -125,3 +142,107 @@ class EarlyValueAt(Scene):
         record = self.record
         probe = PointProbe(record.origin(picture).id, "level", PROBE)
         value_at(record, self.time, [probe])
+
+
+#: ``x + 10 s`` and the vector ``(x, 0)``, for the drawings that have no
+#: points of their own.
+SLOPE = Formula(
+    dimension=2,
+    level=X + 10 * T,
+    flow=vec(X, 0 * Y),
+    units={"level": "K", "flow": "u"},
+)
+#: The composites' move: right by ``SHIFT`` units, linearly, from
+#: ``MOVE_START`` for 1 s.
+SHIFT = 2
+MOVE_START = Fraction(1, 4)
+
+
+class MovedComposites(Scene):
+    """Level curves and arrows of ``SLOPE`` (drawings whose placement is
+    their members') shifted right together by a linear play, read at
+    ``PROBE`` by a mobject's updater, which runs before their driver.
+    """
+
+    def construct(self):
+        self.readings = []
+        contours = FieldContours(
+            SLOPE, "level", (-1, 1), (-1, 1), levels=[0.0], resolution=(9, 9)
+        )
+        arrows = FieldVectors(SLOPE, "flow", (-1, 1), (-1, 1), step=0.5)
+        meter = Dot(DOWN * 2)
+        self.contours, self.arrows = contours, arrows
+
+        def note(m):
+            self.readings.append(
+                (
+                    self.time,
+                    value_now(self, contours, "level", PROBE),
+                    value_now(self, arrows, "flow", PROBE),
+                )
+            )
+
+        meter.add_updater(note)
+        self.add(meter, contours, arrows)
+        self.wait(MOVE_START)
+        self.play(
+            contours.animate.shift(RIGHT * SHIFT),
+            arrows.animate.shift(RIGHT * SHIFT),
+            rate_func=linear,
+            run_time=1,
+        )
+        self.wait(0.25)
+
+
+class Removed(Scene):
+    """A picture moved by a play and removed by the script after it, and a
+    picture never added, each read after the removal.
+    """
+
+    def construct(self):
+        picture = FieldPicture(LEVEL, "level", (-1, 1), (-1, 1), resolution=(4, 4))
+        never = FieldPicture(LEVEL, "level", (-1, 1), (-1, 1), resolution=(4, 4))
+        self.add(picture)
+        self.play(picture.animate.shift(RIGHT), run_time=0.5)
+        self.remove(picture)
+        self.after_removal = (
+            value_now(self, picture, "level", PROBE),
+            value_now(self, never, "level", PROBE),
+        )
+        self.wait(0.25)
+
+
+#: The tick ``late`` joins at: between two frames at 15 frames a second.
+JOIN = Fraction(61, 60)
+
+
+class LateJoin(Scene):
+    """A picture of ``LEVEL`` made at 0 (source time 0) and put into a group
+    already in the scene by a scene updater that reads ``dt``, so runs at
+    every tick: at ``JOIN``, inside a play from 1 to 2. It is read there,
+    and by a mobject's updater at each instant it runs at.
+    """
+
+    def construct(self):
+        self.readings = []
+        late = FieldPicture(LEVEL, "level", (-1, 1), (-1, 1), resolution=(4, 4))
+        group = Group(Dot(DOWN * 2))
+        dot = Dot(UP * 3)
+        self.late = late
+
+        def join(dt):
+            if dt >= 0 and self.time >= JOIN and late not in group.submobjects:
+                group.add(late)
+                self.joined = (self.time, value_now(self, late, "level", PROBE))
+
+        dot.add_updater(
+            lambda m: self.readings.append(
+                (self.time, value_now(self, late, "level", PROBE))
+            )
+        )
+        self.add(group, dot)
+        self.wait(1)
+        self.add_updater(join)
+        self.play(dot.animate.shift(RIGHT), run_time=1)
+        self.remove_updater(join)
+        self.wait(0.25)

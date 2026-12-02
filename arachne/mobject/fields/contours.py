@@ -354,15 +354,15 @@ class FieldContours(FieldDrawing, VGroup):
         """The values the curves are drawn at, one member each."""
         return self._field_levels
 
-    def _field_settle(self) -> None:
+    def _field_settled_place(self) -> np.ndarray:
         """A drawing with no points of its own takes its placement from its
         first member.
         """
         members = self.__dict__.get("submobjects", ())
         if members and isinstance(members[0], _LevelCurve):
-            place = members[0]._field_place
-            if place is not self._field_place:
-                self.__dict__["_field_place"] = place
+            place: np.ndarray = members[0]._field_place
+            return place
+        return self._field_place
 
 
 def _levels(
