@@ -9,7 +9,9 @@
 //! limiter, and diffuses it by the centred second difference; advances it by the two-step
 //! Adams-Bashforth form; sets the sides' values; removes the divergence by a fixed number of
 //! multigrid cycles; and moves the dye as limited fluxes through the faces with the projected
-//! velocities, so that what leaves one cell enters its neighbour.
+//! velocities, so that what leaves one cell enters its neighbour; each face's flux is limited
+//! along its axis and then by the cell it leaves, which keeps every cell within the values it
+//! can be brought.
 //!
 //! No convergence test runs in the stepping path: a tick's work depends on the declaration
 //! alone, and what it leaves is measured ([`Fluid::divergence`]) and reported.
@@ -25,6 +27,10 @@
 #[cfg(feature = "python")]
 pub(crate) mod python;
 
+// The dye's limit in the plane, on a stencil whose faces' limits alone leave the bounds.
+#[cfg(test)]
+mod dye_limit;
+
 use crate::encode::{CONTENT_LAYOUT, Identity, Writer};
 use crate::spec::{Error, ShapeKind, error};
 
@@ -34,8 +40,9 @@ pub const CELL_LIMIT: usize = 65_536;
 pub const MAX_SUBSTEPS: u32 = 32;
 /// The version of a fluid's declaration bytes, its own, apart from a world's.
 pub const DECLARATION_LAYOUT: u32 = 2;
-/// The fraction of a cell the speed limit may cross in a step (the substep rule's first term).
-pub const CFL: f32 = 0.5;
+/// The fraction of a cell the speed limit may cross in a step (the substep rule's first term),
+/// under the 0.41 the scheme holds for a flow at 45 degrees ([`substeps`]).
+pub const CFL: f32 = 0.4;
 /// The largest `viscosity * step / cell^2` (its second term), under the time scheme's 1/8.
 pub const DIFF: f32 = 0.1;
 /// Multigrid cycles of the projection a step.
@@ -62,6 +69,7 @@ const NONE: u32 = u32::MAX;
 const LEFT: usize = 0;
 const RIGHT: usize = 1;
 const BOTTOM: usize = 2;
+const TOP: usize = 3;
 const SIDE_NAMES: [&str; 4] = ["left", "right", "bottom", "top"];
 
 /// What a fluid's tick can find, as the kinds of its findings ([`Fluid::findings`]); apart
@@ -69,7 +77,8 @@ const SIDE_NAMES: [&str; 4] = ["left", "right", "bottom", "top"];
 pub mod finding {
     /// A number of the state is not finite.
     pub const FLOW_NON_FINITE: u32 = 16;
-    /// The largest speed at a tick is above the declared speed limit.
+    /// The fastest speed at a tick, through a face or at a centre ([`Fluid::max_speed`]), is
+    /// above the declared speed limit.
     pub const FLOW_SPEED: u32 = 17;
     /// The divergence left at a tick is above the tolerance.
     pub const FLOW_DIVERGENCE: u32 = 18;
@@ -85,7 +94,8 @@ pub enum Side {
     Slip,
     /// Fluid enters at `speed` across the whole side, carrying dye: each band `[low, high,
     /// value]` gives the dye entering where the face's centre is in `[low, high)` (along the
-    /// side, in the region's coordinates); a later band wins; elsewhere 0.
+    /// side, in the region's coordinates), a concentration from 0 up; a later band wins;
+    /// elsewhere 0.
     Inflow { speed: f32, dye: Vec<[f32; 3]> },
     /// Fluid leaves: each face carries out what reaches it, then one velocity, the same on every
     /// outflow face of a connected set of cells, is added so that the set's outflow equals its
@@ -149,7 +159,8 @@ pub struct Spec {
     /// Left, right, bottom, top.
     pub sides: [Side; 4],
     pub obstacles: Vec<Region>,
-    /// Dye at the start: each region's cells take its value; a later region wins.
+    /// Dye at the start: each region's cells take its value, a concentration from 0 up; a later
+    /// region wins.
     pub dye: Vec<(Region, f32)>,
     /// A start in motion, on the faces: the x velocities `(nx + 1) * ny`, at `i * ny + j`, and
     /// the y velocities `nx * (ny + 1)`, at `i * (ny + 1) + j`.
@@ -162,11 +173,16 @@ pub struct Spec {
 /// The steps a tick takes: `max(1, ceil((speed_limit / (cfl cell) + viscosity / (diff cell^2))
 /// / 60))`.
 ///
-/// The two terms are added, not compared: the scheme's fastest decaying mode, at two cells'
-/// wavelength, is where the advection's upwind bias (4/3 of the cell's flow per axis) and the
-/// diffusion (8 `viscosity * step / cell^2` in the plane) add on the negative real axis, and the
-/// Adams-Bashforth form is stable there only to -1. With `cfl` 1/2 and `diff` at most 1/8 the
-/// sum stays inside it for any flow up to the speed limit.
+/// The two-step Adams-Bashforth form with the third-order upwind face value is stable only
+/// inside a bound on the speed's Courant number (`speed * step / cell`) that depends on the
+/// flow's direction: 0.58 along an axis, and for a flow at 45 degrees 0.41 (0.29 per axis), past
+/// which a mode about four cells long along each axis grows. The two terms are added, not
+/// compared: the fastest decaying mode, at two cells' wavelength, is where the upwind bias (4/3
+/// of a step's cell crossing per axis) and the diffusion (8 `viscosity * step / cell^2` in the
+/// plane) add on the negative real axis, where the form holds only to -1. With `cfl` 0.4 and
+/// `diff` at most 1/8 every direction and every share of the two terms stays inside, for any
+/// flow up to the speed limit (`tests/fluid.rs` evaluates the scheme's amplification at the
+/// rule's edge).
 pub fn substeps(spec: &Spec) -> Result<u32, Error> {
     let h = spec.cell as f64;
     let cfl = spec.settings.cfl as f64;
@@ -791,6 +807,8 @@ pub struct Fluid {
     started: bool,
     fa: Vec<f32>,
     fb: Vec<f32>,
+    /// Each cell's factor on the corrections its outgoing dye fluxes add to the upwind ones.
+    limit: Vec<f32>,
 
     /// Fluid cells, false outside the region.
     cell: Vec<bool>,
@@ -898,6 +916,12 @@ impl Fluid {
                     if dye.iter().flatten().any(|x| !x.is_finite()) {
                         return error("an inflow's dye bands are finite numbers");
                     }
+                    if let Some(band) = dye.iter().find(|band| band[2] < 0.0) {
+                        let value = band[2];
+                        return error(format!(
+                            "an inflow's dye is a concentration, 0 or more, not {value}"
+                        ));
+                    }
                 }
                 _ => {}
             }
@@ -925,6 +949,11 @@ impl Fluid {
             check_shape(&format!("dye region {n}"), r)?;
             if !value.is_finite() {
                 return error(format!("dye region {n}'s value is finite, not {value}"));
+            }
+            if *value < 0.0 {
+                return error(format!(
+                    "dye region {n}'s value is a concentration, 0 or more, not {value}"
+                ));
             }
         }
         let substeps = substeps(&spec)?;
@@ -1290,6 +1319,7 @@ impl Fluid {
             started: false,
             fa: vec![0.0; len],
             fb: vec![0.0; len],
+            limit: vec![1.0; len],
             cell,
             open_u,
             open_v,
@@ -1475,7 +1505,10 @@ impl Fluid {
         self.scale
     }
 
-    /// The largest speed of a cell at the last tick; NaN once the state is not finite.
+    /// The fastest speed at the last tick, the larger of the fastest through a fluid cell's face
+    /// and the fastest at a cell's centre (the mean of its faces); NaN once the state is not
+    /// finite. A face's is the one the dye is carried by; a centre's alone would miss two
+    /// opposite faces fast in opposite directions, and a face's alone a flow along a diagonal.
     pub fn max_speed(&self) -> f32 {
         self.max_speed
     }
@@ -2027,7 +2060,9 @@ impl Fluid {
     }
 
     /// The dye moved by limited fluxes through the faces, with the projected velocities, and
-    /// the step's balance taken.
+    /// the step's balance taken. A face's value is van Leer's along its axis; the corrections
+    /// a cell's outgoing faces add to the upwind fluxes are then scaled by one factor of that
+    /// cell's, so that it stays between its own value and the values entering it can bring.
     fn carry_dye(&mut self) {
         let (nx, ny, w) = (self.nx, self.ny, self.w);
         let c = self.dt / self.h;
@@ -2105,6 +2140,111 @@ impl Fluid {
                     entered += into;
                 } else {
                     self.dye_left -= into * (self.h as f64) * (self.h as f64) * c as f64;
+                }
+            }
+        }
+        // Each face's limit is one-dimensional, so a cell's faces together could give more
+        // than it holds, or leave it past what it can be brought. So each cell scales the
+        // corrections its outgoing faces add to the upwind flux (its own value carried) by one
+        // factor, the largest at which its new value stays between the smallest and the
+        // largest of its own and those entering it can bring, whatever its neighbours give.
+        // A face's flux stays one number, set by the cell it leaves, and no factor depends on
+        // the order the cells are visited in. A side's flux has no correction, so the sides'
+        // sums above stand.
+        let c64 = c as f64;
+        let edge = |s: usize, n: usize| match self.sides[s] {
+            Side::Inflow { .. } => self.inflow_dye[s][n],
+            _ => 0.0,
+        };
+        let (open_u, open_v) = (&self.open_u, &self.open_v);
+        let xv = |k: usize, i: usize| {
+            if i == 0 || i == nx || open_u[k] {
+                u[k]
+            } else {
+                0.0
+            }
+        };
+        let yv = |k: usize, j: usize| {
+            if j == 0 || j == ny || open_v[k] {
+                v[k]
+            } else {
+                0.0
+            }
+        };
+        let limit = &mut self.limit;
+        for j in 0..ny {
+            let row = (j + G) * w + G;
+            for i in 0..nx {
+                let k = row + i;
+                if !cell[k] {
+                    continue;
+                }
+                let own = d[k] as f64;
+                // Each face: the velocity out of the cell, the flux out of it, and the value
+                // beyond it. What enters by a face is carried at a value between the one beyond
+                // and the cell's own, whatever the factor of the cell it leaves.
+                let left = if i > 0 { d[k - 1] } else { edge(LEFT, j) };
+                let right = if i + 1 < nx { d[k + 1] } else { edge(RIGHT, j) };
+                let below = if j > 0 { d[k - w] } else { edge(BOTTOM, i) };
+                let above = if j + 1 < ny { d[k + w] } else { edge(TOP, i) };
+                let faces = [
+                    (-xv(k, i), -fa[k], left),
+                    (xv(k + 1, i + 1), fa[k + 1], right),
+                    (-yv(k, j), -fb[k], below),
+                    (yv(k + w, j + 1), fb[k + w], above),
+                ];
+                let (mut low, mut high, mut entering) = (own, own, 0.0f64);
+                let (mut upwind, mut given) = (0.0f64, 0.0f64);
+                for (out, flux, beyond) in faces {
+                    if out > 0.0 {
+                        upwind += out as f64 * own;
+                        given += flux as f64;
+                    } else if out < 0.0 {
+                        entering -= out as f64;
+                        low = low.min(beyond as f64);
+                        high = high.max(beyond as f64);
+                    }
+                }
+                let (upwind, given) = (c64 * upwind, c64 * given);
+                // Its new value is `own + brought - given`, `brought` between `low` and `high`
+                // times the share of the cell that enters: at or above `low` while it gives at
+                // most `most`, at or below `high` while it gives at least `least`. The upwind
+                // fluxes alone meet both where as much enters as leaves and no more than the
+                // whole cell leaves in a step; where they do not, the factor is 0 and the bounds
+                // hold up to the divergence the projection left.
+                let keep = 1.0 - c64 * entering;
+                let (most, least) = (own - low * keep, own - high * keep);
+                let factor = if given > most && given > upwind {
+                    (most - upwind) / (given - upwind)
+                } else if given < least && given < upwind {
+                    (least - upwind) / (given - upwind)
+                } else {
+                    1.0
+                };
+                limit[k] = factor.clamp(0.0, 1.0) as f32;
+            }
+        }
+        for j in 0..ny {
+            let row = (j + G) * w + G;
+            for k in row + 1..row + nx {
+                if self.open_u[k] {
+                    let from = if u[k] >= 0.0 { k - 1 } else { k };
+                    if limit[from] < 1.0 {
+                        let upwind = u[k] * d[from];
+                        fa[k] = upwind + limit[from] * (fa[k] - upwind);
+                    }
+                }
+            }
+        }
+        for j in 1..ny {
+            let row = (j + G) * w + G;
+            for k in row..row + nx {
+                if self.open_v[k] {
+                    let from = if v[k] >= 0.0 { k - w } else { k };
+                    if limit[from] < 1.0 {
+                        let upwind = v[k] * d[from];
+                        fb[k] = upwind + limit[from] * (fb[k] - upwind);
+                    }
                 }
             }
         }
@@ -2191,15 +2331,21 @@ impl Fluid {
         }
     }
 
-    /// A tick's checks, of a state that is not finite, a speed over the limit and a divergence
-    /// over the tolerance: what they found, as kinds and values. In the lead every tick above a
-    /// limit is returned, so that the worst is kept; in the stay only one that rises above it.
+    /// A tick's checks, of a state that is not finite, a speed over the limit (the fastest of a
+    /// fluid cell's faces and of its centre, [`Fluid::max_speed`]) and a divergence over the
+    /// tolerance: what they found, as kinds and values. In the lead every tick above a limit is
+    /// returned, so that the worst is kept; in the stay only one that rises above it.
     fn check(&mut self) -> Vec<(u32, f32)> {
         if self.broken {
             return Vec::new();
         }
         let (nx, ny, w) = (self.nx, self.ny, self.w);
+        // The squares of the fastest speed at a centre and through a face. A face's is what
+        // carries the dye and bounds the step; a centre's, the mean of its faces, can cancel
+        // between opposite faces that are both fast, and holds a flow along a diagonal at its
+        // whole speed, which the substep rule bounds.
         let mut top = 0.0f32;
+        let mut through = 0.0f32;
         let mut div = 0.0f32;
         let mut finite = true;
         for j in 0..ny {
@@ -2213,6 +2359,9 @@ impl Fluid {
                 let dv = self.u[k + 1] - self.u[k] + self.v[k + w] - self.v[k];
                 finite &= a.is_finite() && b.is_finite() && self.dye[k].is_finite();
                 top = top.max(a * a + b * b);
+                for x in [self.u[k], self.u[k + 1], self.v[k], self.v[k + w]] {
+                    through = through.max(x * x);
+                }
                 div = div.max(dv.abs());
             }
         }
@@ -2222,7 +2371,7 @@ impl Fluid {
             self.divergence = f32::NAN;
             return vec![(finding::FLOW_NON_FINITE, f32::NAN)];
         }
-        self.max_speed = top.sqrt();
+        self.max_speed = top.max(through).sqrt();
         self.divergence = div / self.speed;
         let in_lead = self.tick < self.lead as u64;
         let mut found = Vec::new();

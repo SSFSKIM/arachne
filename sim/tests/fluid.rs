@@ -311,6 +311,92 @@ fn a_diffusion_constant_past_the_time_scheme_s_limit_lets_the_same_mode_grow() {
     assert!(rose >= 15, "the control did not grow: {energies:?}");
 }
 
+/// The momentum scheme's symbols at a wavenumber `t` per cell along one axis: the third-order
+/// upwind face value's (`up3`, `(2 c + 5 b - a) / 6` at a face for a flow to +x, so a cell's
+/// difference of its two faces is `(2 e^{it} + 3 - 6 e^{-it} + e^{-2it}) / 6` of its value), as
+/// its real and imaginary parts; and the centred second difference's, `4 sin^2(t / 2)`.
+fn symbols(t: f64) -> (f64, f64, f64) {
+    let (c, s) = (libm::cos(t), libm::sin(t));
+    let (c2, s2) = (libm::cos(2.0 * t), libm::sin(2.0 * t));
+    let half = libm::sin(t / 2.0);
+    (
+        (3.0 - 4.0 * c + c2) / 6.0,
+        (8.0 * s - s2) / 6.0,
+        4.0 * half * half,
+    )
+}
+
+/// The largest modulus of the roots of the two-step Adams-Bashforth form, `r^2 - (1 + 1.5 z) r
+/// + 0.5 z = 0`, for the linearised momentum scheme at a mode whose symbols along x and y are
+/// `x` and `y`: `z = -(cx S(tx) + cy S(ty)) - nu (L(tx) + L(ty))`, `cx` and `cy` the cell
+/// crossings of a step along each axis, `nu` the step's `viscosity * step / cell^2`.
+fn amplification(cx: f64, cy: f64, nu: f64, x: (f64, f64, f64), y: (f64, f64, f64)) -> f64 {
+    let (zr, zi) = (
+        -(cx * x.0 + cy * y.0) - nu * (x.2 + y.2),
+        -(cx * x.1 + cy * y.1),
+    );
+    let (br, bi) = (1.0 + 1.5 * zr, 1.5 * zi);
+    let (dr, di) = (br * br - bi * bi - 2.0 * zr, 2.0 * br * bi - 2.0 * zi);
+    let m = (dr * dr + di * di).sqrt();
+    let (qr, qi) = (
+        ((m + dr) / 2.0).max(0.0).sqrt(),
+        ((m - dr) / 2.0).max(0.0).sqrt(),
+    );
+    let qi = if di < 0.0 { -qi } else { qi };
+    let modulus = |a: f64, b: f64| (a * a + b * b).sqrt();
+    modulus((br + qr) / 2.0, (bi + qi) / 2.0).max(modulus((br - qr) / 2.0, (bi - qi) / 2.0))
+}
+
+#[test]
+fn the_substep_rule_keeps_the_momentum_scheme_stable_in_every_direction() {
+    // At the rule's edge a step crosses `cfl f` of a cell at the speed limit and takes `diff (1
+    // - f)` of the viscous bound, for `f` from 0 to 1; a slower flow crosses less. Every mode
+    // of 64 by 64 wavenumbers, every direction from +x to +y by 5 degrees (the others are the
+    // same modes turned), and speeds from 0 to the limit by fifths.
+    let n = 64;
+    let modes: Vec<_> = (0..n)
+        .map(|p| symbols(2.0 * PI * p as f64 / n as f64))
+        .collect();
+    let worst = |cfl: f64| {
+        let mut worst = (0.0f64, 0.0, 0.0);
+        for tenth in 0..=10 {
+            let part = tenth as f64 / 10.0;
+            let nu = DIFF as f64 * (1.0 - part);
+            for fifth in 0..=5 {
+                let speed = cfl * part * fifth as f64 / 5.0;
+                for step in 0..=18 {
+                    let angle = PI / 2.0 * step as f64 / 18.0;
+                    let (cx, cy) = (speed * libm::cos(angle), speed * libm::sin(angle));
+                    for x in &modes {
+                        for y in &modes {
+                            let r = amplification(cx, cy, nu, *x, *y);
+                            if r > worst.0 {
+                                worst = (r, part, angle.to_degrees());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        worst
+    };
+    let (held, at_half) = (worst(CFL as f64), worst(0.5));
+    // A mode four cells long along each axis, in a flow at 45 degrees at a step's crossing of
+    // half a cell.
+    let quarter = symbols(PI / 2.0);
+    let diagonal = 0.5 * std::f64::consts::FRAC_1_SQRT_2;
+    let grows = amplification(diagonal, diagonal, 0.0, quarter, quarter);
+    println!(
+        "the momentum scheme's largest root: {:.12} at cfl {CFL} (bound 1 + 1e-9); {:.4} at \
+         cfl 0.5, at {:.0} degrees with f {}; the four-cell mode at 45 degrees at 0.5 grows by \
+         {grows:.4} a step",
+        held.0, at_half.0, at_half.2, at_half.1
+    );
+    assert!(held.0 <= 1.0 + 1e-9, "unstable at cfl {CFL}: {held:?}");
+    assert!(at_half.0 > 1.0, "stable at cfl 0.5: {at_half:?}");
+    assert!(grows > 1.0, "the four-cell diagonal mode at 0.5: {grows}");
+}
+
 #[test]
 fn a_taylor_green_vortex_decays_at_the_viscous_rate() {
     // A square of side 2 with slip walls, U = 1, nu = 0.01: its kinetic energy falls as
@@ -367,9 +453,9 @@ fn the_substep_count_follows_the_rule_from_the_declaration() {
     let closed = |cell: f64, nu: f64, limit: f64| base([32, 32], cell, nu, 1.0, limit, slip());
     for (what, spec, expected) in [
         ("slow and thin", closed(0.1, 1e-4, 0.1), 1),
-        // The advection term the larger: 160 against 43.
-        ("set by its speed", closed(0.025, 0.4 / 150.0, 2.0), 4),
-        // The diffusion term the larger: 102.4 against 5.12.
+        // The advection term the larger: 200 against 43 (the round obstacle's flow at 150).
+        ("set by its speed", closed(0.025, 0.4 / 150.0, 2.0), 5),
+        // The diffusion term the larger: 102.4 against 6.4.
         ("set by its viscosity", closed(1.0 / 32.0, 0.01, 0.08), 2),
     ] {
         let steps = fluid(spec.clone()).substeps();
@@ -384,7 +470,7 @@ fn the_substep_count_follows_the_rule_from_the_declaration() {
         "{message}"
     );
     assert!(message.contains("speed limit 10"), "{message}");
-    assert_eq!((CFL, DIFF), (0.5, 0.1));
+    assert_eq!((CFL, DIFF), (0.4, 0.1));
 }
 
 #[test]
@@ -438,6 +524,33 @@ fn what_a_fluid_cannot_compute_is_refused_with_its_numbers() {
                 ..closed()
             },
             "1 inflow sides and 0 outflow sides",
+        ),
+        (
+            "an inflow's dye below 0",
+            Spec {
+                sides: [
+                    Side::Inflow {
+                        speed: 1.0,
+                        dye: vec![[0.0, 0.5, 1.0], [0.5, 1.0, -0.25]],
+                    },
+                    Side::Outflow,
+                    Side::Slip,
+                    Side::Slip,
+                ],
+                ..closed()
+            },
+            "an inflow's dye is a concentration, 0 or more, not -0.25",
+        ),
+        (
+            "a dye region's value below 0",
+            Spec {
+                dye: vec![
+                    (region(ball(0.1), 0.5, 0.5), 1.0),
+                    (region(ball(0.1), 0.25, 0.5), -0.5),
+                ],
+                ..closed()
+            },
+            "dye region 1's value is a concentration, 0 or more, not -0.5",
         ),
         (
             "an obstacle on an open side",
@@ -558,7 +671,7 @@ fn the_declaration_bytes_hold_every_number_given() {
         ("speed", |s| s.speed = 1.5),
         ("length", |s| s.length = 0.3),
         ("speed limit", |s| s.speed_limit = 3.0),
-        ("cfl", |s| s.settings.cfl = 0.4),
+        ("cfl", |s| s.settings.cfl = 0.3),
         ("diff", |s| s.settings.diff = 0.09),
         ("cycles", |s| s.settings.cycles = 3),
         ("tolerance", |s| s.settings.tolerance = 1e-3),
@@ -1033,6 +1146,72 @@ fn a_speed_over_the_limit_in_the_lead_is_found_at_row_0_once_at_its_worst() {
 }
 
 #[test]
+fn a_flow_fast_through_its_faces_and_slow_at_its_centres_is_found_over_the_limit() {
+    // A divergence-free start from a checkerboard stream function under a hump that is zero
+    // on the walls: each face is fast, about 1 at the middle, and turns from one face to the
+    // next, so the mean of a cell's opposite faces, its centre's velocity, nearly cancels.
+    let n = 32usize;
+    let (h, fast, limit) = (1.0 / n as f64, 1.0, 0.5);
+    let a = fast * h / 2.0;
+    let psi = |i: usize, j: usize| {
+        let hump = libm::sin(PI * i as f64 / n as f64) * libm::sin(PI * j as f64 / n as f64);
+        if (i + j).is_multiple_of(2) {
+            a * hump
+        } else {
+            -a * hump
+        }
+    };
+    let mut us = vec![0.0f32; (n + 1) * n];
+    let mut vs = vec![0.0f32; n * (n + 1)];
+    for i in 0..=n {
+        for j in 0..n {
+            us[i * n + j] = f((psi(i, j + 1) - psi(i, j)) / h);
+        }
+    }
+    for i in 0..n {
+        for j in 0..=n {
+            vs[i * (n + 1) + j] = f(-(psi(i + 1, j) - psi(i, j)) / h);
+        }
+    }
+    let faces = us.iter().chain(&vs).fold(0.0f32, |m, x| m.max(x.abs()));
+    let fl = fluid(Spec {
+        velocity: Some((us, vs)),
+        ..base([32, 32], h, 0.001, 0.5, limit, slip())
+    });
+    let mut centres = 0.0f32;
+    for i in 0..n {
+        for j in 0..n {
+            let [x, y] = fl.cell_velocity(i, j);
+            centres = centres.max((x * x + y * y).sqrt());
+        }
+    }
+    let found: Vec<([u32; 4], f32)> = fl
+        .findings()
+        .iter()
+        .copied()
+        .zip(fl.finding_values().iter().copied())
+        .collect();
+    println!(
+        "fast faces, slow centres: the fastest face given {faces}, the fastest centre \
+         {centres}, the speed read {}, limit {limit}; found {found:?}",
+        fl.max_speed()
+    );
+    assert!(
+        centres < 0.1 * limit as f32,
+        "the centres do not cancel: {centres}"
+    );
+    assert!(
+        (fl.max_speed() - faces).abs() <= 1e-3 * faces,
+        "the speed read is {}, the fastest face {faces}",
+        fl.max_speed()
+    );
+    assert_eq!(
+        found,
+        vec![([0, finding::FLOW_SPEED, 0, 0], fl.max_speed())]
+    );
+}
+
+#[test]
 fn a_divergence_over_the_tolerance_is_found_at_the_tick_it_rises_above_it() {
     let tolerance = 1e-12;
     let seen = readings(30, 10.0, tolerance, 0);
@@ -1179,7 +1358,7 @@ fn the_flow_past_a_round_obstacle_is_steady_at_a_reynolds_number_of_20() {
         "obstacle at 20: amplitude {amplitude:.2e} U over the last 20 D/U (bound 0.01); {steps} \
          steps a tick; largest speed {fastest:.3}; divergence {divergence:.2e}"
     );
-    assert_eq!(steps, 8);
+    assert_eq!(steps, 9);
     assert!(amplitude < 0.01, "the flow is not steady: {amplitude}");
     assert!(
         w.fluid.findings().is_empty(),
@@ -1232,7 +1411,7 @@ fn the_flow_past_a_round_obstacle_sheds_eddies_at_a_reynolds_number_of_150() {
          {fastest:.3}; divergence {divergence:.2e}",
         100.0 * spread
     );
-    assert_eq!(steps, 4);
+    assert_eq!(steps, 5);
     assert!(amplitude > 0.1, "the flow does not shed: {amplitude}");
     assert!(spread <= 0.02, "the periods do not agree: {periods:?}");
     assert!((0.16..=0.22).contains(&strouhal), "St {strouhal}");

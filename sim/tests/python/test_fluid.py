@@ -79,6 +79,12 @@ def test_what_a_fluid_refuses_is_a_value_error_that_says_why():
         channel(obstacles=[("ball", f32(0.2), vec(-2.0, 0.0), f32(0.0))])
     with pytest.raises(ValueError, match="obstacle 0 covers no cell's centre"):
         channel(obstacles=[("ball", f32(0.01), vec(0.0, 0.0), f32(0.0))])
+    concentration = "is a concentration, 0 or more, not"
+    with pytest.raises(ValueError, match=f"region 0's value {concentration} -0.75"):
+        channel(dye=[("ball", f32(0.15), vec(-1.5, 0.2), f32(0.0), f32(-0.75))])
+    negative = ("inflow", f32(1.0), vec(-0.25, 0.0, -1.0))
+    with pytest.raises(ValueError, match=f"an inflow's dye {concentration} -1"):
+        channel(sides=[negative, ("outflow",), ("wall", f32(0.25)), ("slip",)])
 
 
 def test_a_bake_is_bytes_of_the_declared_sizes_and_a_fluid_bakes_once():
